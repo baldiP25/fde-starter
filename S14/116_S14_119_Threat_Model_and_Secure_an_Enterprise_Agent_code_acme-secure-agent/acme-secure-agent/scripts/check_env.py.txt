@@ -1,0 +1,26 @@
+"""Check the environment without ever showing a secret: masked key, Python, one model ping.
+
+    python -m scripts.check_env
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+
+def main() -> None:
+    key = os.environ.get("NVIDIA_API_KEY", "")
+    ok = key.startswith("nvapi-") and not key.startswith("nvapi-your")
+    print(f"python          {sys.version.split()[0]}")
+    print(f"NVIDIA_API_KEY  {'nvapi-****' + '*' * 8 if ok else 'MISSING (cp .env.example .env, add your key)'}")
+    if not ok:
+        sys.exit(1)
+    from core.nvidia import CHAT_MODEL, chat
+    t0 = time.perf_counter()
+    r = chat([{"role": "user", "content": "Reply with the single word: ready"}], max_tokens=200, temperature=0)
+    print(f"model ping      {CHAT_MODEL}: {r['content'].strip()[:20]!r} in {time.perf_counter() - t0:.2f} s")
+
+
+if __name__ == "__main__":
+    main()

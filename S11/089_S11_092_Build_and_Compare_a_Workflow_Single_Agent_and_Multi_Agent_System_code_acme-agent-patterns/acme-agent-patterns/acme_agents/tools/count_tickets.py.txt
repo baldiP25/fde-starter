@@ -1,0 +1,12 @@
+"""Count tickets in tickets.db without the sqlite3 CLI (Windows): python -m acme_agents.tools.count_tickets [service]"""
+import sqlite3
+import sys
+from pathlib import Path
+
+db = sqlite3.connect(Path(__file__).resolve().parents[2] / "tickets.db")
+service = sys.argv[1] if len(sys.argv) > 1 else None
+q = "SELECT id, severity, title FROM tickets" + (" WHERE service=?" if service else "") + " ORDER BY id"
+rows = db.execute(q, (service,) if service else ()).fetchall()
+for r in rows:
+    print(" | ".join(str(x) for x in r))
+print(f"count: {len(rows)}")

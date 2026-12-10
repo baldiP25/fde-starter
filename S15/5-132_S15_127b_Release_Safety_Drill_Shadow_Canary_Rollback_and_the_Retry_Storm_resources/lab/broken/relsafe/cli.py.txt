@@ -1,0 +1,160 @@
+"""Command line (GIVEN - complete).
+
+    python -m relsafe drill  [--retry naive|budgeted] [--seed N] [--scenario PATH] [--json OUT]
+    python -m relsafe costs  [same options]            per-account cost table for the same (deterministic) run
+    python -m relsafe thresholds [--scenario PATH]     the numbers behind the canary thresholds
+    python -m relsafe falsealarm [--seeds N] [--first S] [--alpha A] [--min-bad K] [--subtle R]
+                                                       the same rule over many seeds: A/A (no real difference),
+                                                       a subtle regression, and the injected fault
+Run from the lab folder (paths are relative to it). Exit codes for drill: 0 promoted or still running,
+1 halted and recovered (the release is blocked, the service is fine), 3 halted and NOT recovered.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import report
+from .sim import Drill, fmt_t, load_json
+from .stats import mde, min_sample, wilson
+
+
+def _load(args):
+    sc = load_json(args.scenario)
+    tenants = load_json(sc.get("tenants", "fixtures/tenants.json"))
+    prices = load_json(sc.get("prices", "fixtures/prices.json"))
+    return sc, tenants, prices
+
+
+def _run(args, **kw):
+    sc, tenants, prices = _load(args)
+    return Drill(sc, tenants, prices, args.retry, args.seed, **kw).run(), sc, tenants
+
+
+def cmd_drill(args) -> int:
+    res, _, _ = _run(args)
+    print("\n".join(report.events(res)))
+    if args.json:
+        Path(args.json).write_text(json.dumps(res.to_json(), indent=1))
+    if res.halted_at is None:
+        return 0
+    return 1 if res.recovered_at is not None else 3
+
+
+def cmd_costs(args) -> int:
+    res, _, tenants = _run(args)
+    caps = {t["id"]: t["hourly_cap_eur"] for t in tenants["tenants"] if "hourly_cap_eur" in t}
+    print("\n".join(report.costs(res, caps)))
+    return 0 if res.ledger_reconciled and not res.over_cap else 2
+
+
+def cmd_thresholds(args) -> int:
+    sc, tenants, prices = _load(args)
+    slo = sc["slo"]["good_rate"]
+    d = sc["decision"]
+    budget = 1 - slo
+    base = Drill(sc, tenants, prices, args.retry, args.seed, faults=False).run()
+    ctl = sc["flag"]["control"]
+    n = sum(b["finished"].get(ctl, 0) for b in base.buckets)
+    bad = sum(b["bad"].get(ctl, 0) for b in base.buckets)
+    p0 = args.baseline_bad if args.baseline_bad is not None else bad / n
+    c = sc["plan"]["canary"]
+    rps = sum(t["rps"] for t in tenants["tenants"])
+    print(f"measured baseline (no fault, seed {base.seed}): control bad {bad:,}/{n:,} = {p0:.2%} (simulated)")
+    print(f"SLO good rate {slo:.1%} -> error budget {budget:.2%} · burn guard {d['burn_bad_rate']:.1%} bad = "
+          f"{d['burn_bad_rate'] / budget:.0f}x burn")
+    print(f"canary requests per {c['window_s']} s window at {rps:g} req/s (simulated):")
+    for pct in c["steps"][:-1]:
+        w = int(rps * pct / 100 * c["window_s"])
+        print(f"  {pct:>3g}% step: ~{w:>4} requests -> catches bad rates >= "
+              f"{mde(p0, w, d['alpha'], args.power):.2%} (alpha {d['alpha']:g}, power {args.power:.0%})")
+    for p1 in (d["burn_bad_rate"], 2 * budget):
+        print(f"min sample to tell {p1:.2%} bad from {p0:.2%}: {min_sample(p0, p1, d['alpha'], args.power):,}")
+    looks = len(range(c["start_s"], sc["duration_s"], c["check_every_s"]))
+    print(f"configured: alpha {d['alpha']:g} per look (~{looks} looks, every {c['check_every_s']} s simulated)")
+    print(f"            compare after min_sample {d['min_sample']} and min_bad_events {d.get('min_bad_events', 0)}")
+    print(f"            guards on the last {c['guard_window_s']} s: n >= {d['guard_min_n']}, "
+          f"amplification > {d['max_amplification']:g}x, burn >= {d['burn_bad_rate']:.0%}")
+    return 0
+
+
+def _outcome(r) -> str:
+    if r.shadow_gate is not None and not r.shadow_gate["pass"]:
+        return "shadow-blocked"
+    if r.halted_at is not None:
+        return "halt:" + r.halt_rule
+    return "promoted" if r.final_percent >= 100 else "still-ramping"
+
+
+def cmd_falsealarm(args) -> int:
+    sc, tenants, prices = _load(args)
+    if args.alpha is not None:
+        sc["decision"]["alpha"] = args.alpha
+    if args.min_bad is not None:
+        sc["decision"]["min_bad_events"] = args.min_bad
+    ctl = sc["versions"][sc["flag"]["control"]]
+    same = {k: ctl[k] for k in ("median_s", "sigma", "quality", "server_error", "reject_rate") if k in ctl}
+    seeds = range(args.first, args.first + args.seeds)
+    d = sc["decision"]
+    f = sc["faults"][0]
+    print(f"{len(seeds)} seeds ({seeds[0]}..{seeds[-1]}) per experiment · alpha {d['alpha']:g} · min_bad_events "
+          f"{d.get('min_bad_events', 0)} · retry={args.retry} · all SIMULATED")
+    experiments = [
+        ("A/A: candidate == control, no fault", dict(faults=False, candidate_overrides=same), False),
+        (f"subtle: candidate rejects {args.subtle:.1%} of requests", dict(faults=False,
+                                                                           candidate_overrides=dict(same, reject_rate=args.subtle)), True),
+        (f"fault: {f['endpoint']} hangs {f['timeout_rate']:.0%} from {fmt_t(f['start_s'])}", {}, True),
+    ]
+    for label, kw, should_stop in experiments:
+        counts: dict[str, int] = {}
+        delays = []
+        for s in seeds:
+            r = Drill(sc, tenants, prices, args.retry, s, **kw).run()
+            o = _outcome(r)
+            if kw == {} and r.halted_at is not None:
+                if r.halted_at < f["start_s"]:
+                    o = "false-alarm-before-fault"
+                else:
+                    delays.append(r.halted_at - f["start_s"])
+            counts[o] = counts.get(o, 0) + 1
+        stopped = sum(v for k, v in counts.items() if k.startswith(("halt", "shadow")))  # before-fault halts excluded
+        lo, hi = wilson(stopped, len(seeds))
+        name = "caught" if should_stop else "false alarms"
+        print(f"{label}")
+        print(f"  {name}: {stopped}/{len(seeds)} = {stopped / len(seeds):.0%} (95% CI {lo:.0%}-{hi:.0%}) · "
+              + " ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        if delays:
+            delays.sort()
+            print(f"  halt after fault start (simulated): median {delays[len(delays) // 2]:.0f} s, max {delays[-1]:.0f} s")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="relsafe", description="SIMULATED release-safety drill (offline)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("drill", "costs", "thresholds", "falsealarm"):
+        p = sub.add_parser(name)
+        p.add_argument("--scenario", default="fixtures/scenario.json")
+        p.add_argument("--retry", default="budgeted", choices=["naive", "budgeted"])
+        p.add_argument("--seed", type=int, default=None)
+        if name == "drill":
+            p.add_argument("--json", default=None)
+        if name == "thresholds":
+            p.add_argument("--baseline-bad", type=float, default=None)
+            p.add_argument("--power", type=float, default=0.8)
+        if name == "falsealarm":
+            p.add_argument("--seeds", type=int, default=50)
+            p.add_argument("--first", type=int, default=1)
+            p.add_argument("--alpha", type=float, default=None, help="override the scenario's alpha")
+            p.add_argument("--min-bad", type=int, default=None, help="override min_bad_events")
+            p.add_argument("--subtle", type=float, default=0.01, help="candidate reject rate for the subtle run")
+    args = ap.parse_args(argv)
+    return {"drill": cmd_drill, "costs": cmd_costs, "thresholds": cmd_thresholds,
+            "falsealarm": cmd_falsealarm}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

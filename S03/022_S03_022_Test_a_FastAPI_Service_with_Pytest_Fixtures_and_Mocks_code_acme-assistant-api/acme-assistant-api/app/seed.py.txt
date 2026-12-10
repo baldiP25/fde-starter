@@ -1,0 +1,50 @@
+"""Load Section 2's records into the database. Idempotent: documents already there (same sha256) are skipped.
+
+    python -m app.seed            (make db runs the migrations first)
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from app.catalog import FIXTURE, load_catalog
+from app.db import Document, Team
+
+# Which team owns each department's documents (fictional, like everything at Acme).
+OWNERS = {"hr": "People Ops", "engineering": "Platform SRE", "finance": "Finance Reporting",
+          "comms": "Internal Comms", "legal": "Legal"}
+
+
+def seed(engine: Engine, path: Path = FIXTURE) -> int:
+    added = 0
+    with Session(engine) as db:
+        teams = {t.name: t for t in db.scalars(select(Team))}
+        for name in OWNERS.values():
+            if name not in teams:
+                teams[name] = Team(name=name)
+                db.add(teams[name])
+        db.flush()
+        known = set(db.scalars(select(Document.sha256)))
+        for d in load_catalog(path).values():
+            if d.sha256 in known:
+                continue
+            db.add(Document(id=d.id, title=d.title, department=d.department, doc_type=d.doc_type,
+                            summary=d.summary, visibility=d.visibility, sha256=d.sha256,
+                            facts=[asdict(f) for f in d.facts], quarter=d.quarter,
+                            owner_team_id=teams[OWNERS[d.department]].id))
+            added += 1
+        db.commit()
+    return added
+
+
+if __name__ == "__main__":
+    from app.config import Settings
+    from app.db import make_engine
+
+    settings = Settings()
+    n = seed(make_engine(settings.database_url))
+    print(f"seeded {n} documents into {settings.database_url}")

@@ -1,0 +1,37 @@
+"""REFERENCE — not run in this course.
+
+Oracle path of the Finance agent's read-only client, with python-oracledb (thin mode: pure Python,
+no Oracle Client libraries). Same shape as acme_db.run_readonly: fixed SQL, named bind variables,
+a row cap, a call timeout, a least-privilege account. Hostnames are fictional.
+"""
+import datetime as dt
+import os
+
+import oracledb  # thin mode is the default; oracledb.init_oracle_client() would switch to thick mode
+
+pool = oracledb.create_pool(
+    user="finance_ro",
+    password=os.environ["ORA_FINANCE_RO_PASSWORD"],     # from a vault / env, never in code
+    dsn="ledger-db.acme.example:1521/FINPDB",
+    min=1, max=4, increment=1,                           # a looping agent can't open 500 sessions
+)
+
+REVENUE_LOST = """
+    SELECT region, COUNT(*) AS failed, SUM(amount_eur) AS eur
+      FROM fin.v_payments
+     WHERE status = 'failed'
+       AND error_code = :error_code
+       AND day = :day
+     GROUP BY region
+     ORDER BY region
+     FETCH FIRST :max_rows ROWS ONLY"""
+
+
+def revenue_lost(error_code: str, day: dt.date, *, user_id: str, max_rows: int = 100):
+    with pool.acquire() as conn:
+        conn.call_timeout = 2000                # milliseconds, per round trip
+        conn.client_identifier = user_id        # shows up in audit records and SYS_CONTEXT
+        with conn.cursor() as cur:
+            cur.execute(REVENUE_LOST, error_code=error_code, day=day, max_rows=max_rows + 1)
+            rows = cur.fetchall()
+    return {"rows": rows[:max_rows], "truncated": len(rows) > max_rows}

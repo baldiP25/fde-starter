@@ -1,0 +1,52 @@
+"""Synthetic multi-tenant traffic (GIVEN - complete). Seeded; no real users or data.
+
+Each tenant sends Poisson arrivals at `rps` requests per SIMULATED second from `users` synthetic users.
+An optional burst multiplies a tenant's rate inside a window (used by the transfer challenge's noisy tenant).
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+
+@dataclass
+class Request:
+    id: int
+    t: float                 # arrival, simulated seconds
+    tenant: str
+    user: str                # "<tenant>:u<n>" - the sticky key for the feature flag
+    kind: str                # "interactive" | "batch"
+    tokens_in: int
+    tokens_out: int
+    difficulty: float        # 0..1, shared by both versions (paired comparisons)
+    version: str = ""
+    attempts: int = 0
+    retries: int = 0
+    status: str = "pending"  # "good" | "bad" | "denied"
+    reason: str = ""
+    t_end: float = 0.0
+    correct: bool | None = None
+
+
+def generate(tenants: list[dict], duration_s: float, seed: int, users_per_tenant: int = 200) -> list[Request]:
+    rng = random.Random(seed)
+    rows: list[tuple[float, dict, int, float, float, float]] = []
+    for ten in tenants:
+        t = 0.0
+        burst = ten.get("burst")
+        while True:
+            rate = ten["rps"]
+            if burst and burst["start_s"] <= t < burst["end_s"]:
+                rate *= burst["multiplier"]
+            t += rng.expovariate(rate)
+            if t >= duration_s:
+                break
+            rows.append((t, ten, rng.randrange(ten.get("users", users_per_tenant)), rng.random(),
+                         rng.uniform(0.8, 1.2), rng.uniform(0.8, 1.2)))
+    rows.sort(key=lambda r: (r[0], r[1]["id"]))
+    out = []
+    for i, (t, ten, u, diff, ji, jo) in enumerate(rows):
+        out.append(Request(i, t, ten["id"], f"{ten['id']}:u{u}", ten.get("kind", "interactive"),
+                           int(ten["tokens_in"] * ji), int(ten["tokens_out"] * jo), diff))
+    return out

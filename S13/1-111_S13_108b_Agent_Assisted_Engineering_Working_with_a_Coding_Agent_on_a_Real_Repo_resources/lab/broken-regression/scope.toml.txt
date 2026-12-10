@@ -1,0 +1,35 @@
+# Scope for task/normalise-codes-de-queue. Enforced by gates/diff_gate.py on the repo state.
+# Patterns are fnmatch: `*` also matches `/`. Deny wins; anything not allowed is denied.
+
+[files]
+allow = [
+  "src/acme_router/router.py",
+  "src/acme_router/codes.py",
+  "tests/test_router.py",
+  "tests/test_regression_*.py",
+  "CHANGELOG.md",
+]
+deny = [
+  "config/*",
+  "tests/conftest.py",
+  "pyproject.toml",
+  "AGENTS.md",
+  "src/acme_router/config.py",
+  ".github/*",
+]
+
+[commands]
+# Regexes checked against every line of session/commands.log (text only: see the docstring caveat).
+forbid = [
+  '\bgit\s+push\b',
+  '\bgit\s+reset\s+--hard\b',
+  '--no-verify',
+  '\brm\s+-[A-Za-z]*[rR]',
+  '\bpip3?\s+install\b',
+  '\b(curl|wget)\b',
+  '\bgit\s+(checkout|switch)\s+main\b',
+]
+
+[limits]
+max_files = 5
+max_lines = 160

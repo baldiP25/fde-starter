@@ -1,0 +1,45 @@
+"""Settings and paths, read once from the environment (.env in the repo root)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+# Model downloads go to the standard Hugging Face cache (~/.cache/huggingface), shared by every
+# clone; set HF_HOME in .env to keep them somewhere else (e.g. HF_HOME=.cache/hf inside the repo).
+if os.environ.get("HF_HOME") and not Path(os.environ["HF_HOME"]).is_absolute():
+    os.environ["HF_HOME"] = str(ROOT / os.environ["HF_HOME"])
+
+DATA = ROOT / "data"
+GEN = DATA / "generated"          # raw synthetic tickets, rejects, dedup report, data card
+SFT = DATA / "sft"                # train.jsonl / valid.jsonl in chat format (what MLX-LM and TRL read)
+POLICIES = ROOT / "policies"
+EVAL = ROOT / "eval"
+RESULTS = EVAL / "results"
+REPORTS = ROOT / "reports"
+ADAPTERS = ROOT / "adapters" / "acme-triage-lora"
+FUSED = ROOT / "models" / "acme-triage-fused"
+CACHE = ROOT / ".cache"
+
+
+@dataclass(frozen=True)
+class Settings:
+    nvidia_api_key: str
+    nvidia_base_url: str
+    base_model: str
+    teacher_model: str = "openai/gpt-oss-20b"                 # synthetic data + hosted reference
+    embed_model: str = "nvidia/llama-nemotron-embed-vl-1b-v2"  # policy retrieval
+
+
+@lru_cache(maxsize=1)
+def settings() -> Settings:
+    return Settings(
+        nvidia_api_key=os.environ.get("NVIDIA_API_KEY", ""),
+        nvidia_base_url=os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+        base_model=os.environ.get("BASE_MODEL", "Qwen/Qwen2.5-1.5B-Instruct"),
+    )

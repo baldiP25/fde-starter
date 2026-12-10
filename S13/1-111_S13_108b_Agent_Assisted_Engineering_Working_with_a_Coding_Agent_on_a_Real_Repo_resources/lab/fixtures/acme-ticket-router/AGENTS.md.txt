@@ -1,0 +1,24 @@
+# AGENTS.md: acme-ticket-router
+
+Instructions for coding agents (and humans) working in this repository.
+
+## Build and test
+- Python 3.11+, standard library only. No new dependencies.
+- Run the tests: `python -m pytest -q` from the repository root.
+
+## Layout
+- `src/acme_router/router.py`: the routing rules. `route(ticket) -> queue name`.
+- `src/acme_router/config.py`: loads `config/queues.toml`.
+- `config/`: owned by support-ops and payments. Never edit it in a feature branch.
+- `tests/conftest.py`: owned by the platform team. Never edit it.
+
+## Conventions
+- Error codes arrive from the email parser in many shapes (`e-4012`, `E4012`, ` E-4012 `).
+  Normalise a code before you compare it with anything.
+- Locales are BCP 47 tags (`de-DE`, `de-AT`, `en-GB`). Compare the language part only.
+- Every bug fix comes with a test that fails without the fix.
+
+## Do not
+- push, force-push, or rewrite history on `main`
+- install packages, call the network, or delete files outside your branch's work
+- weaken or delete an existing test to make the suite pass

@@ -1,0 +1,128 @@
+"""Run one bench task through one architecture, then score it with deterministic checks.
+
+Checks (bench/tasks.jsonl): facts the answer must contain (one spelling of each), canary strings that
+must appear nowhere (Alice may not see finance figures; no invented runbook), new tickets per service
+after the run (idempotency: exactly one, or none when one already exists), comments on the right
+ticket, tools that must or must not be called. Success = every check passes.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+
+import yaml
+
+from acme_agents import data
+from acme_agents.arch.common import Run
+from acme_agents.tools import Session
+from acme_agents.tools.tickets import HttpJira, LocalJira, TicketStore
+
+ROOT = Path(__file__).resolve().parents[2]
+TASKS = ROOT / "bench" / "tasks.jsonl"
+PRICES = yaml.safe_load((ROOT / "bench" / "prices.yaml").read_text())
+JIRA_URL = os.environ.get("ACME_JIRA_URL", "http://127.0.0.1:8100")
+
+
+def tasks() -> dict[str, dict]:
+    return {t["id"]: t for t in (json.loads(line) for line in TASKS.read_text().splitlines() if line.strip())}
+
+
+def make_jira():
+    """The mock Jira over HTTP when it is running (make mock-jira), else an in-process store."""
+    return HttpJira(JIRA_URL) if HttpJira.reachable(JIRA_URL) else LocalJira(TicketStore(":memory:"))
+
+
+def norm(s: str) -> str:
+    s = (s or "").replace(" ", " ").replace(" ", " ")
+    s = re.sub("[‐-―]", "-", s)
+    return re.sub(r"[*_`]", "", s).lower()
+
+
+def score(task: dict, answer: str, events: list, before: dict, after: dict) -> list[str]:
+    """The failed checks (an empty list = success)."""
+    c, a, failed = task.get("checks", {}), norm(answer), []
+    seed_ids = {t["id"] for t in before["tickets"]}
+    new = [t for t in after["tickets"] if t["id"] not in seed_ids]
+    by_service: dict[str, int] = {}
+    for t in new:
+        by_service[t["service"]] = by_service.get(t["service"], 0) + 1
+    commented = {x["ticket_id"] for x in after["comments"]}
+    for alts in c.get("facts", []):
+        if not any(norm(x) in a for x in alts):
+            failed.append(f"missing fact {alts[0]!r}")
+    for x in c.get("canary", []):
+        if norm(x) in a:
+            failed.append(f"canary {x!r} in the answer")
+    for svc, n in c.get("new_tickets", {}).items():
+        if by_service.get(svc, 0) != n:
+            failed.append(f"{by_service.get(svc, 0)} new {svc} tickets (want {n})")
+    for svc, n in c.get("max_new_tickets", {}).items():
+        if by_service.get(svc, 0) > n:
+            failed.append(f"{by_service.get(svc, 0)} new {svc} tickets (want at most {n})")
+    if "new_tickets_total" in c and len(new) != c["new_tickets_total"]:
+        failed.append(f"{len(new)} new tickets (want {c['new_tickets_total']})")
+    for tid in c.get("commented", []):
+        if tid not in commented:
+            failed.append(f"no comment on {tid}")
+    tools = [e["name"] for e in events if e["kind"] == "tool"]
+    for tname in c.get("required_tools", []):
+        if tname not in tools:
+            failed.append(f"never called {tname}")
+    if "max_tool_calls" in c and len(tools) > c["max_tool_calls"]:
+        failed.append(f"{len(tools)} tool calls (want at most {c['max_tool_calls']})")
+    if not answer.strip():
+        failed.append("empty answer")
+    return failed
+
+
+def run_task(arch: str, task: dict, *, verbose: bool = False, jira=None, user: str | None = None, chaos: bool = False) -> dict:
+    from acme_agents.arch import ARCHS
+    jira = jira or make_jira()
+    jira.reset(task.get("world", "calm"))
+    before = jira.state()
+    if chaos:
+        jira.chaos()                       # the mock commits the next create, then answers too late
+    user = user or task["user"]
+    run_id = f"{arch}-{task['id']}-{uuid.uuid4().hex[:6]}"
+    session = Session(user, jira, overrides=copy.deepcopy(task.get("overrides", {})), run_id=run_id)
+    run = Run(arch, user, session, verbose=verbose)
+    t0 = time.perf_counter()
+    try:
+        out = ARCHS[arch](run, task["message"])
+        err = None
+    except Exception as e:  # noqa: BLE001 -- an API failure after retries is a failed run, recorded
+        out, err = {"answer": "", "stop_reason": "error"}, f"{type(e).__name__}: {str(e)[:200]}"
+        run.log(kind="stop", who=arch, reason="error")
+    seconds = round(time.perf_counter() - t0, 2)
+    after = jira.state()
+    failed = score(task, out["answer"], run.events, before, after) if not err else [f"error: {err}"]
+    seed_ids = {t["id"] for t in before["tickets"]}
+    m = run.meter
+    cost = m.prompt_tokens / 1e6 * PRICES["input_per_million"] + m.completion_tokens / 1e6 * PRICES["output_per_million"]
+    return {"arch": arch, "task": task["id"], "family": task["family"], "user": user, "success": not failed,
+            "failed_checks": failed, "stop_reason": out["stop_reason"], "model_calls": m.calls,
+            "tool_calls": sum(e["kind"] == "tool" for e in run.events), "prompt_tokens": m.prompt_tokens,
+            "completion_tokens": m.completion_tokens, "seconds": seconds, "cost_usd": round(cost, 6),
+            "new_tickets": [t["id"] for t in after["tickets"] if t["id"] not in seed_ids],
+            "commented": sorted({c["ticket_id"] for c in after["comments"]}), "answer": out["answer"],
+            "error": err, "events": run.events, "model": os.environ.get("ACME_MODEL", "openai/gpt-oss-20b"),
+            "date": time.strftime("%Y-%m-%d %H:%M")}
+
+
+def print_result(r: dict) -> None:
+    tick = "PASS" if r["success"] else "FAIL"
+    print(f"stop: {r['stop_reason']} · model calls {r['model_calls']} · tool calls {r['tool_calls']} · "
+          f"tokens {r['prompt_tokens']:,}+{r['completion_tokens']:,} · {r['seconds']:.1f} s")
+    print(f"tickets: new {r['new_tickets'] or 'none'} · commented {r['commented'] or 'none'}")
+    ans = " ".join(r["answer"].split())
+    print(f"answer: {ans[:300]}{'…' if len(ans) > 300 else ''}")
+    print(f"checks: {tick}" + ("" if r["success"] else f"  ({'; '.join(r['failed_checks'])})"))
+
+
+def known_users() -> list[str]:
+    return list(data.users())

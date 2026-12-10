@@ -1,0 +1,15 @@
+id: NET-VPN-03
+title: VPN access and client updates
+owner: IT-Network
+
+## Supported client
+All remote access uses the Acme VPN client, version 6.2 or later. After a macOS or Windows update the client can lose its network extension; reinstalling version 6.2 from the Self-Service portal fixes most connection failures.
+
+## Troubleshooting order
+1. Check the status page at status.acme.example. 2. Restart the client and sign in again. 3. Reinstall from Self-Service. 4. Open a ticket with IT-Network, including the client log.
+
+## Priority
+A single user who cannot connect is P2 when they have a deadline today, otherwise P3. Slow but working VPN is P3. If the VPN gateway is down for everyone, it is P1.
+
+## New devices
+Phones and tablets connect through the Acme Mobile app; laptops must be enrolled in device management before the VPN profile installs.

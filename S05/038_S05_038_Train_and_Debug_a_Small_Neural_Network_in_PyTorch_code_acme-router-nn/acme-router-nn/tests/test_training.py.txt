@@ -1,0 +1,75 @@
+"""The debugging checklist as tests, run with train.py's defaults through train.py's own code paths.
+
+Each of these would have failed on the `bugs` branch:
+  overfit one batch      <- softmax before the loss
+  grad norms             <- zero_grad missing
+  loss takes logits      <- softmax before the loss
+  defaults don't leak    <- random split, vocabulary fitted on all rows
+  eval is repeatable     <- model.eval() missing
+  lr near steepest drop  <- learning rate 100x too high
+"""
+import argparse
+
+import torch
+from torch.nn import functional as F
+
+from acme_router import debug
+from acme_router.features import fit_vocab
+from acme_router.train import batch_loss, build_parser, evaluate, make_loaders, make_model, prepare, run
+
+
+def setup(**override):
+    args = build_parser().parse_args(["--device", "cpu", "--no-track"])
+    args = argparse.Namespace(**{**vars(args), **override})
+    data = prepare(args)
+    train, val = make_loaders(data, args, torch.Generator().manual_seed(0))
+    return args, data, train, val
+
+
+def test_overfit_one_batch():
+    args, data, train, _ = setup()
+    assert debug.check_overfit(data, args, torch.device("cpu"), train)
+
+
+def test_grad_norms_do_not_grow():
+    args, data, train, _ = setup()
+    assert debug.check_grad_norms(data, args, torch.device("cpu"), train)
+
+
+def test_loss_takes_raw_logits():
+    args, _, train, _ = setup()
+    torch.manual_seed(0)
+    model = make_model(args)
+    x, y = next(iter(train))
+    loss = batch_loss(model.eval(), x, y, torch.nn.CrossEntropyLoss())
+    assert torch.allclose(loss, F.cross_entropy(model(x), y))
+
+
+def test_defaults_do_not_leak():
+    args, data, _, _ = setup()
+    assert data["leak"] == (0, 0)
+    original = [t for t, _ in data["train"]]                 # train rows (+ train-template paraphrases)
+    assert torch.equal(data["keep"], fit_vocab(original))   # vocabulary fitted on training rows only
+
+
+def test_eval_is_repeatable():
+    args, _, _, val = setup()
+    torch.manual_seed(0)
+    model = make_model(args)                                 # fresh modules start in train mode
+    cpu = torch.device("cpu")
+    assert evaluate(model, val, cpu)["macro_f1"] == evaluate(model, val, cpu)["macro_f1"]
+
+
+def test_lr_is_near_the_steepest_drop():
+    args, data, train, _ = setup()
+    assert debug.check_lr(data, args, torch.device("cpu"), train)
+
+
+def test_resume_reproduces_a_straight_run(tmp_path):
+    common = ["--device", "cpu", "--no-track", "--epochs", "4", "--patience", "9", "--out", str(tmp_path / "b.pt")]
+    p = build_parser()
+    straight = run(p.parse_args(common))["model"]
+    run(p.parse_args(common + ["--save", str(tmp_path / "ck.pt"), "--stop-after", "2"]))
+    resumed = run(p.parse_args(common + ["--resume", str(tmp_path / "ck.pt")]))["model"]
+    for a, b in zip(straight.state_dict().values(), resumed.state_dict().values()):
+        assert torch.equal(a, b)

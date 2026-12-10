@@ -1,0 +1,62 @@
+"""Shadow comparison: the candidate answers a copy of real requests; users only ever see the control.
+
+A pair is recorded when both the user's (control) request and its shadow copy have finished. Shadow copies
+are never retried and are charged to the platform account (see ledger.py).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .stats import percentile
+
+
+@dataclass(frozen=True)
+class Pair:
+    request_id: int
+    served_version: str        # the version whose answer the USER received
+    control_ok: bool           # the user's request finished "good"
+    control_correct: bool | None
+    control_latency_s: float   # user-visible latency of the control request
+    shadow_kind: str           # outcome kind of the single shadow attempt
+    shadow_correct: bool | None
+    shadow_latency_s: float
+    shadow_cost_eur: float
+
+
+@dataclass(frozen=True)
+class ShadowReport:
+    pairs: int
+    user_impact: int               # pairs whose user answer came from the candidate (must be 0)
+    control_good_rate: float
+    shadow_ok_rate: float
+    judged: int                    # pairs where both answers exist (both have a correct flag)
+    agreement: float               # share of judged pairs where both are correct or both wrong
+    control_correct_rate: float
+    shadow_correct_rate: float
+    control_p95_s: float
+    shadow_p95_s: float
+    shadow_cost_eur: float
+
+
+def compare(pairs: list[Pair], candidate: str) -> ShadowReport:
+    # TODO 12: summarise the pairs. user_impact counts pairs whose served_version == candidate. Rates over all
+    # pairs (0.0 when there are none): control_good_rate (control_ok), shadow_ok_rate (shadow_kind == "ok").
+    # "judged" pairs have both correct flags not None; agreement / correct rates are over judged pairs.
+    # p95s use stats.percentile(..., 95) over every pair's latency. Sum the shadow cost.
+    n = len(pairs)
+    judged = [p for p in pairs if p.control_correct is not None and p.shadow_correct is not None]
+    j = len(judged)
+    return ShadowReport(
+        pairs=n,
+        user_impact=sum(p.served_version == candidate for p in pairs),
+        control_good_rate=(sum(p.control_ok for p in pairs) / n) if n else 0.0,
+        shadow_ok_rate=(sum(p.shadow_kind == "ok" for p in pairs) / n) if n else 0.0,
+        judged=j,
+        agreement=(sum(p.control_correct == p.shadow_correct for p in judged) / j) if j else 0.0,
+        control_correct_rate=(sum(bool(p.control_correct) for p in judged) / j) if j else 0.0,
+        shadow_correct_rate=(sum(bool(p.shadow_correct) for p in judged) / j) if j else 0.0,
+        control_p95_s=percentile([p.control_latency_s for p in pairs], 95),
+        shadow_p95_s=percentile([p.shadow_latency_s for p in pairs], 95),
+        shadow_cost_eur=sum(p.shadow_cost_eur for p in pairs),
+    )

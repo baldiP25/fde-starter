@@ -1,0 +1,150 @@
+"""Terminal client: stream audio files into a session at real-time pace (audio from file, like a microphone),
+print what comes back, and play the role of the speaker: it keeps a playback clock (wall time since the first
+audio chunk, capped at the audio received) and answers barge_in at once with response.cancel {played_s}.
+It waits for each reply to finish playing before the next file, like a person would.
+
+    python scripts/talk.py --user priya priya_oncall priya_status
+    python scripts/talk.py --user priya priya_runbook --barge priya_stop --after 4
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import sys
+import time
+import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+SR, FRAME = 16000, 320
+
+
+def load(cid: str):
+    import numpy as np
+
+    with wave.open(str(ROOT / "data" / "turns" / f"{cid}.wav")) as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+
+
+class Client:
+    def __init__(self, ws):
+        self.ws, self.queue = ws, []
+        self.t_first, self.samples = None, 0
+        self.chunks: list[list[float]] = []      # [start, duration] of every chunk on the playback clock
+        self.dones = 0
+        self.first_audio = asyncio.Event()
+
+    def played(self) -> float:
+        """Seconds of reply audio actually played (gaps between chunks don't count)."""
+        now = time.perf_counter()
+        return sum(max(0.0, min(now - st, d)) for st, d in self.chunks)
+
+    def playing_left(self) -> float:
+        return max((st + d for st, d in self.chunks), default=0.0) - time.perf_counter()
+
+    def enqueue(self, cid: str) -> None:
+        import numpy as np
+
+        x = load(cid)
+        for i in range(0, len(x), FRAME):
+            f = np.zeros(FRAME, np.int16)
+            f[: len(x[i:i + FRAME])] = x[i:i + FRAME]
+            self.queue.append(f)
+        print(f"  ▶ audio from file: {cid}.wav ({len(x) / SR:.1f} s)", flush=True)
+
+    async def sender(self):
+        import numpy as np
+
+        t0, n = time.perf_counter(), 0
+        while True:
+            fr = self.queue.pop(0) if self.queue else np.zeros(FRAME, np.int16)   # an open mic in a quiet room
+            await self.ws.send(json.dumps({"type": "audio.append", "audio": base64.b64encode(fr.tobytes()).decode()}))
+            n += 1
+            await asyncio.sleep(max(0.0, t0 + n * 0.02 - time.perf_counter()))
+
+    async def reader(self):
+        async for raw in self.ws:
+            m = json.loads(raw)
+            t = m["type"]
+            if t == "response.audio":
+                now = time.perf_counter()
+                if self.t_first is None:
+                    self.t_first, self.chunks = now, []
+                    self.first_audio.set()
+                d = len(base64.b64decode(m["audio"])) // 2 / SR
+                st = max(now, max((a + b for a, b in self.chunks), default=now))
+                self.chunks.append([st, d])
+            elif t == "transcript.final":
+                print(f"  you: {m['text']!r} (asr {m['asr_ms']} ms)" if not m.get("timeout") else
+                      f"  ASR timed out after {m['asr_ms']} ms", flush=True)
+            elif t == "tool.call":
+                print(f"  tool {m['name']}({json.dumps(m['args'])}) -> policy {m['decision']}", flush=True)
+            elif t == "response.sentence":
+                print(f"  assistant: {m['text']}", flush=True)
+            elif t == "barge_in":
+                played = self.played()
+                await self.ws.send(json.dumps({"type": "response.cancel", "played_s": played}))
+                print(f"  ⏹ barge_in: playback stopped after {played:.2f} s of reply audio", flush=True)
+                self.t_first, self.chunks = None, []
+            elif t == "tts.fallback":
+                print(f"  TTS fallback {m['from']} -> {m['to']}: {m['reason']}", flush=True)
+            elif t == "error":
+                print(f"  error: {m['message']}", flush=True)
+            elif t == "response.done":
+                if m.get("note") == "cancelled":
+                    print("  (reply cancelled)", flush=True)
+                else:
+                    print(f"  first audio {m['timings_ms'].get('tts', '-')} ms after you stopped speaking", flush=True)
+                self.dones += 1
+
+    async def wait_dones(self, n: int, timeout: float = 120) -> None:
+        end = time.perf_counter() + timeout
+        while self.dones < n:
+            if time.perf_counter() > end:
+                raise TimeoutError("no response.done")
+            await asyncio.sleep(0.05)
+        while self.playing_left() > 0:          # let it finish playing
+            await asyncio.sleep(0.05)
+        self.t_first, self.chunks = None, []
+
+
+async def main(a) -> None:
+    import websockets
+
+    from app import auth
+
+    async with websockets.connect(f"ws://127.0.0.1:{a.port}/ws", max_size=2 ** 23) as ws:
+        await ws.send(json.dumps({"type": "session.start", "session_id": a.session or f"cli-{a.user}-{int(time.time())}",
+                                  "config": {"token": auth.issue(a.user), "silence_ms": 800}}))
+        hello = json.loads(await ws.recv())
+        print(f"{hello['type']} {hello.get('session_id')} as {a.user}", flush=True)
+        c = Client(ws)
+        tasks = [asyncio.create_task(c.sender()), asyncio.create_task(c.reader())]
+        for k, cid in enumerate(a.files):
+            want = c.dones + 1
+            c.first_audio.clear()
+            c.enqueue(cid)
+            if a.barge and k == 0:
+                await asyncio.wait_for(c.first_audio.wait(), 120)
+                await asyncio.sleep(a.after)
+                c.enqueue(a.barge)                 # talk over the reply
+                want += 1
+            await c.wait_dones(want)
+            await asyncio.sleep(a.gap)
+        for t in tasks:
+            t.cancel()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("files", nargs="+")
+    ap.add_argument("--user", default="priya")
+    ap.add_argument("--port", type=int, default=8716)
+    ap.add_argument("--session")
+    ap.add_argument("--barge")
+    ap.add_argument("--after", type=float, default=4.0)
+    ap.add_argument("--gap", type=float, default=0.8)
+    asyncio.run(main(ap.parse_args()))

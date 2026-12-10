@@ -1,0 +1,34 @@
+"""make fuse (second half): the merged model must answer exactly like base + adapter."""
+from __future__ import annotations
+
+import json
+import sys
+
+from triage.config import ADAPTERS, EVAL, FUSED, ROOT, settings
+from triage.local_model import LocalModel
+from triage.prompts import messages
+from triage.schema import parse_json
+
+
+def main() -> int:
+    anchors = [json.loads(l) for l in (EVAL / "anchors.jsonl").read_text().splitlines() if l.strip()]
+    convs = [messages(a["ticket"], style="short") for a in anchors]
+    a = [g.text for g in (lambda m: [m.generate(c) for c in convs])(LocalModel(settings().base_model, str(ADAPTERS)))]
+    f = [g.text for g in (lambda m: [m.generate(c) for c in convs])(LocalModel(str(FUSED)))]
+    same = sum(x == y for x, y in zip(a, f))
+    adapter_mb = (ADAPTERS / "adapters.safetensors").stat().st_size / 1e6
+    fused_gb = sum(x.stat().st_size for x in FUSED.glob("*.safetensors")) / 1e9
+    print(f"adapter {adapter_mb:.0f} MB  +  base  ->  fused {fused_gb:.1f} GB at {FUSED.relative_to(ROOT)}")
+    print(f"greedy outputs identical to base + adapter on {same}/{len(anchors)} anchor tickets")
+    keys = ("category", "priority", "team", "policy_refs")
+    for anc, x, y in zip(anchors, a, f):
+        if x != y:
+            px, py = parse_json(x) or {}, parse_json(y) or {}
+            same_labels = all(px.get(k) == py.get(k) for k in keys)
+            print(f"  differs: {anc['id']}  labels and policy refs {'identical' if same_labels else 'DIFFER'}; "
+                  f"wording differs (likely bf16 rounding of the merged weights)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

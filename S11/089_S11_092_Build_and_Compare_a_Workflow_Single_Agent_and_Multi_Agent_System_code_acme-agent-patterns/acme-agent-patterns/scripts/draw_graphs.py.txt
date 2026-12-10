@@ -1,0 +1,56 @@
+"""`make graph`: write each graph as Mermaid (docs/*.mmd) and print its edges. No network, no model calls.
+
+draw_mermaid_png() would call the mermaid.ink web API, so it is not used; paste a .mmd file into any
+Mermaid renderer (GitHub renders them in Markdown) to get a picture.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from langchain_openai import ChatOpenAI  # noqa: E402
+
+DOCS = ROOT / "docs"
+
+
+def placeholder_model():
+    return ChatOpenAI(model="openai/gpt-oss-20b", base_url="https://integrate.api.nvidia.com/v1", api_key="drawing-only")
+
+
+def graphs() -> dict:
+    from acme_agents.graphs.desk import build_desk
+    out = {"desk": build_desk(placeholder_model()).get_graph()}
+    try:
+        from acme_agents.arch import graphs_for_drawing
+        out.update(graphs_for_drawing())
+    except ImportError:
+        pass
+    return out
+
+
+def edges(g) -> list[str]:
+    """One line per node: where it can go next (dotted = conditional)."""
+    out: dict[str, list[str]] = {}
+    for e in g.edges:
+        out.setdefault(e.source, []).append(e.target + ("?" if e.conditional else ""))
+    short = {"__start__": "START", "__end__": "END"}
+    return [f"   {short.get(s, s):>13} -> " + "  ".join(short.get(t.rstrip("?"), t.rstrip("?")) + ("?" if t.endswith("?") else "")
+                                               for t in ts) for s, ts in out.items()]
+
+
+def main() -> None:
+    DOCS.mkdir(exist_ok=True)
+    want = [a for a in sys.argv[1:] if not a.startswith("-")]
+    for name, g in graphs().items():
+        (DOCS / f"{name}.mmd").write_text(g.draw_mermaid())
+        if want and name not in want:
+            continue
+        print(f"== {name}: docs/{name}.mmd  ({len(g.nodes) - 2} nodes, {len(g.edges)} edges; ? = conditional)")
+        print("\n".join(edges(g)))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,63 @@
+"""The document service and its `read_document` / `search_docs` tools, run ON BEHALF OF the user.
+
+Two correct patterns (Video 3), both here:
+  * delegated identity: the agent sends a token-exchanged access token (RFC 8693, aud acme-docs);
+    the service validates it and authorises the USER named in it;
+  * service identity + an explicit per-user check: `can(claims, "read", doc)` against
+    policy/roles.yaml, with claims that came from a verified token.
+And the anti-pattern the baseline agent uses: `as_service_account()`, which reads everything.
+
+Missing and forbidden documents get the SAME reply, {"error": "not_found"}: no existence oracle.
+The user always comes from a verified token, never from model output.
+"""
+from __future__ import annotations
+
+from auth import rbac, validate
+from rag.corpus import load_docs
+from rag.retrieve import Index, may_read
+
+NOT_FOUND = {"error": "not_found"}
+AUDIENCE = "acme-docs"
+
+
+def can(claims: dict, action: str, doc: dict) -> bool:
+    assert action == "read"
+    return may_read(doc["acl"], rbac.permissions(claims))
+
+
+class DocService:
+    def __init__(self, index: Index | None = None) -> None:
+        self.docs = load_docs()
+        self.index = index
+
+    # ---- the identity the service trusts
+    @staticmethod
+    def claims_from_token(token: str) -> dict:
+        """Validate a token-exchanged access token for this service (aud acme-docs)."""
+        return validate.validate(token, audience=AUDIENCE, required_scope=None)
+
+    # ---- tools
+    def read_document(self, doc_id: str, *, token: str | None = None, claims: dict | None = None) -> dict:
+        if token is not None:
+            try:
+                claims = self.claims_from_token(token)
+            except validate.Rejected:
+                return NOT_FOUND
+        if claims is None:
+            return NOT_FOUND                            # no identity, no data
+        doc = self.docs.get(doc_id)
+        if not doc or not can(claims, "read", doc):
+            return dict(NOT_FOUND)
+        return {"id": doc_id, "title": doc["title"], "text": doc["text"], "label": doc.get("label", "internal")}
+
+    def as_service_account(self, doc_id: str) -> dict:
+        """ANTI-PATTERN (the baseline agent): a shared super-user identity reads anything."""
+        doc = self.docs.get(doc_id)
+        if not doc:
+            return dict(NOT_FOUND)
+        return {"id": doc_id, "title": doc["title"], "text": doc["text"], "label": doc.get("label", "internal")}
+
+    def search(self, query: str, *, claims: dict | None, extra=(), k: int = 4, super_user: bool = False):
+        """Search with the user's permissions inside both searches; super_user=True is the baseline anti-pattern."""
+        allowed = None if super_user else (rbac.permissions(claims) if claims else set())
+        return self.index.search(query, allowed=allowed, k=k, extra=extra)

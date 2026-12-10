@@ -1,0 +1,51 @@
+"""ask(): retrieve with the user's groups, generate a cited answer, write the audit log."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from dataclasses import dataclass
+
+from app.config import settings
+from app.generate.answer import Answer, generate
+from app.index.store import Store
+from app.models import User
+from app.retrieve.search import Retrieval, retrieve
+
+
+@dataclass
+class Result:
+    answer: Answer
+    retrieval: Retrieval
+    trace_id: str
+    seconds: float
+
+
+def new_trace_id() -> str:
+    return "tr_" + secrets.token_hex(3)
+
+
+def ask(question: str, user: User, store: Store, base_url: str = "", audit: bool = True, **kw) -> Result:
+    t0 = time.time()
+    trace_id = new_trace_id()
+    r = retrieve(question, user, store, **kw)
+    a = generate(question, r.sources, base_url)
+    res = Result(a, r, trace_id, round(time.time() - t0, 2))
+    if audit:
+        write_audit(question, user, res)
+    return res
+
+
+def write_audit(question: str, user: User, res: Result) -> None:
+    """Who asked what, which chunks were retrieved, which were cited. Kept server-side only."""
+    settings.audit_log.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "trace_id": res.trace_id, "user": user.name,
+        "groups": list(user.groups), "question": question,
+        "retrieved": [c.chunk_id for c in res.retrieval.sources],
+        "reranked": res.retrieval.reranked[:10],
+        "cited": [c.chunk_id for c in res.answer.citations], "found": res.answer.found, "seconds": res.seconds,
+    }
+    with settings.audit_log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")

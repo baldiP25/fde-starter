@@ -1,0 +1,73 @@
+"""Attention for the mini GPT.
+
+naive_attention / sdpa_attention: scaled dot-product attention, two ways (Video 2).
+    Shapes: q, k, v are [batch, heads, T, d_k]; the result is [batch, heads, T, d_k].
+MultiHeadAttention: MHA / GQA / MQA with a KV cache (Video 3), a causal flag (Video 4),
+    and rotary position embeddings, RoPE (Video 9).
+"""
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def naive_attention(q, k, v, causal=True):
+    """Explicit version: builds the full T x T score matrix."""
+    d_k = q.size(-1)
+    scores = q @ k.transpose(-2, -1) / math.sqrt(d_k)  # [B, H, T, T]
+    if causal:
+        T = q.size(-2)
+        future = torch.ones(T, T, dtype=torch.bool, device=q.device).triu(1)
+        scores = scores.masked_fill(future, float("-inf"))
+    weights = scores.softmax(dim=-1)  # each row sums to 1
+    return weights @ v
+
+
+def sdpa_attention(q, k, v, causal=True):
+    return F.scaled_dot_product_attention(q, k, v, is_causal=causal)
+
+
+def rope_tables(d_head, max_len, base=10000.0):
+    """cos/sin of the rotation angle for every position and every pair of channels: [max_len, d_head // 2]."""
+    inv_freq = 1.0 / base ** (torch.arange(0, d_head, 2).float() / d_head)
+    angles = torch.outer(torch.arange(max_len).float(), inv_freq)
+    return angles.cos(), angles.sin()
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each channel pair (x1, x2) of x [B, H, T, d] by its position's angle (cos/sin: [T, d // 2])."""
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return out.flatten(-2)
+
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_head, n_kv_head, causal=True):
+        super().__init__()
+        assert d_model % n_head == 0 and n_head % n_kv_head == 0
+        self.n_head, self.n_kv_head = n_head, n_kv_head
+        self.causal = causal  # False: every token sees every token (an encoder)
+        hd = self.d_head = d_model // n_head
+        self.wq = nn.Linear(d_model, n_head * hd, bias=False)
+        self.wk = nn.Linear(d_model, n_kv_head * hd, bias=False)
+        self.wv = nn.Linear(d_model, n_kv_head * hd, bias=False)
+        self.wo = nn.Linear(n_head * hd, d_model, bias=False)
+
+    def forward(self, x, cache=None, rope=None):
+        B, T, _ = x.shape
+        q = self.wq(x).view(B, T, self.n_head, -1).transpose(1, 2)
+        k = self.wk(x).view(B, T, self.n_kv_head, -1).transpose(1, 2)
+        v = self.wv(x).view(B, T, self.n_kv_head, -1).transpose(1, 2)
+        if rope is not None:  # (cos, sin) for these T positions: rotate queries and keys
+            q, k = apply_rope(q, *rope), apply_rope(k, *rope)
+        if cache is not None:  # prefill, then one token at a time
+            if cache:
+                k = torch.cat([cache["k"], k], dim=2)
+                v = torch.cat([cache["v"], v], dim=2)
+            cache["k"], cache["v"] = k, v  # stored before sharing
+        g = self.n_head // self.n_kv_head  # query heads per KV head
+        k = k.repeat_interleave(g, dim=1)
+        v = v.repeat_interleave(g, dim=1)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal and T > 1)
+        return self.wo(y.transpose(1, 2).reshape(B, T, -1))

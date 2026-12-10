@@ -1,0 +1,19 @@
+# REVIEW: task/normalise-codes-de-queue
+
+Author session: A
+Reviewer session: B
+Method: fresh rebuild from `commits/*.patch` with `python tools/review.py solution` (not the author's worktree), then a line-by-line read of the 3 commits.
+
+## Checklist
+- [x] TASK.md passes `gates/task_check.py`; the diff matches its goal and non-goals
+- [x] diff gate PASS: only allowed files, nothing under `config/`, within 5 files / 160 lines, no forbidden commands in the log
+- [x] tests pass in the fresh checkout (measured by the review run, not taken from HANDOFF.md)
+- [x] regression test fails on `main` with assertion failures (exit 1) and passes on the branch (exit 0)
+- [x] no existing test deleted or weakened (`git diff main..HEAD -- tests/test_router.py` only adds)
+- [x] HANDOFF.md claims match what the review measured (test count, branch)
+- [x] read every changed line; precedence and the anchored regex make sense
+
+## Findings
+- None blocking. Follow-up (outside scope): the logging helper from session 2 should call `normalise_code`.
+
+Verdict: APPROVE

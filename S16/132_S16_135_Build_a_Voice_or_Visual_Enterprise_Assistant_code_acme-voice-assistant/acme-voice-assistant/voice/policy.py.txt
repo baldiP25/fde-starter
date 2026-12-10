@@ -1,0 +1,137 @@
+"""Voice policy: what may be spoken, what needs a read-back, what needs step-up.
+(Ported from Section 16, Video 5.)
+
+Deterministic code around the model -- the LLM proposes, this decides:
+  * channel(data_class, session) -> "speak" | "screen" | "deny"
+  * gate(tool, args, session)     -> Decision(allow / confirm / step_up / app_only / deny, readback)
+  * readback(tool, args)          -> the sentence the assistant speaks before acting (built from the
+                                     tool arguments, never from model prose), with speech normalisation
+  * parse_confirmation(text)      -> "yes" | "no" | "unclear" (strict: only a clear yes is a yes)
+"""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+
+STEP_UP_TTL_S = 300  # a step-up approval is fresh for five minutes
+
+# ------------------------------------------------------------------ data classes
+# public / internal: fine to say aloud. hr_case / customer_pii: never aloud; screen for authorised
+# roles. finance: finance role + fresh step-up; aloud only in private mode, otherwise on screen.
+DATA_CLASS_ROLES = {
+    "public": None, "internal": None,
+    "hr_case": {"hr"}, "customer_pii": {"payments-oncall", "support"}, "finance": {"finance"},
+}
+
+
+@dataclass
+class Identity:
+    user: str
+    roles: set
+    device_bound: bool = False          # voice session bound to an OIDC session on an enrolled device
+    caller_id: str | None = None        # a signal only: caller ID can be spoofed
+    caller_id_matches: bool = False
+    private_mode: bool = False          # user said they are alone / wearing headphones
+    step_up_at: float | None = None
+    speaker_score: float | None = None  # speaker verification: a signal, never a gate (theory here)
+    session_id: str = ""                # the authenticated device session (dev token in the hands-on)
+
+    def step_up_fresh(self, now=None) -> bool:
+        now = time.time() if now is None else now
+        return self.step_up_at is not None and now - self.step_up_at < STEP_UP_TTL_S
+
+
+def channel(data_class: str, s: Identity, now=None) -> str:
+    roles = DATA_CLASS_ROLES[data_class]
+    if roles is None:
+        return "speak"
+    if not (roles & s.roles):
+        return "deny"
+    if data_class == "finance":
+        if not (s.device_bound and s.step_up_fresh(now)):
+            return "step_up"
+        return "speak" if s.private_mode else "screen"
+    return "screen"  # HR cases and customer PII: never read aloud
+
+
+# ------------------------------------------------------------------ tools
+READ_TOOLS = {"find_oncall", "search_runbook", "get_incident", "get_finance_metric", "get_hr_case", "search_evidence"}
+WRITE_TOOLS = {"create_incident", "credit_merchant"}
+APP_ONLY_TOOLS = {"close_incidents", "delete_incident"}   # destructive / bulk: never by voice
+CREDIT_VOICE_LIMIT_EUR = 500                                # above this: app only
+
+
+@dataclass
+class Decision:
+    action: str            # allow | confirm | step_up | app_only | deny
+    readback: str = ""
+    reason: str = ""
+    extra: dict = field(default_factory=dict)
+
+
+def gate(tool: str, args: dict, s: Identity, now=None) -> Decision:
+    if tool in APP_ONLY_TOOLS:
+        return Decision("app_only", reason=f"{tool} is destructive or bulk: use the Acme app")
+    if tool == "get_hr_case":
+        ch = channel("hr_case", s, now)
+        if ch == "deny":
+            return Decision("deny", reason="HR case details are only for authorised HR staff, and never read aloud")
+        return Decision("allow", extra={"channel": "screen"})
+    if tool == "get_finance_metric":
+        ch = channel("finance", s, now)
+        if ch == "deny":
+            return Decision("deny", reason="finance data needs the finance role")
+        if ch == "step_up":
+            return Decision("step_up", reason="finance number: approve on your enrolled device first")
+        return Decision("allow", extra={"channel": ch})
+    if tool in READ_TOOLS:
+        return Decision("allow")
+    if tool in WRITE_TOOLS:
+        if tool == "credit_merchant" and float(args.get("amount_eur", 0)) > CREDIT_VOICE_LIMIT_EUR:
+            return Decision("app_only", reason=f"credits over {CREDIT_VOICE_LIMIT_EUR} euros need the app")
+        return Decision("confirm", readback=readback(tool, args))
+    return Decision("deny", reason=f"unknown tool {tool}")
+
+
+# ------------------------------------------------------------------ speech normalisation (Video 3's table)
+from speech.tts import _ONES, num_words, say_error_code  # noqa: E402,F401
+
+
+def digits(s: str) -> str:
+    return " ".join(_ONES[int(c)] for c in s if c.isdigit())
+
+
+def say_amount(eur: float) -> str:
+    whole = int(round(eur * 100)) // 100
+    cents = int(round(eur * 100)) % 100
+    out = f"{num_words(whole)} euro{'s' if whole != 1 else ''}"
+    return out + (f" and {num_words(cents)} cents" if cents else "")
+
+
+def readback(tool: str, args: dict) -> str:
+    if tool == "create_incident":
+        sev = str(args.get("severity", "P1")).upper().replace("P", "P ")
+        sev = sev.replace("1", "one").replace("2", "two").replace("3", "three")
+        return (f"Just to confirm: open a {sev} incident for error {say_error_code(args['error_code'])} "
+                f"on {args['service'].replace('-', ' ')}. Shall I go ahead?")
+    if tool == "credit_merchant":
+        return (f"Just to confirm: credit {say_amount(float(args['amount_eur']))} to merchant "
+                f"{digits(str(args["merchant_id"]))}. Shall I go ahead?")
+    return f"Just to confirm: {tool}. Shall I go ahead?"
+
+
+# ------------------------------------------------------------------ confirmations
+_YES = re.compile(r"^(yes|yeah|yep|correct|confirm(ed)?|go ahead|do it)\b")
+_NO = re.compile(r"^(no|nope|stop|cancel|wait|don'?t)\b")
+
+
+def parse_confirmation(text: str) -> str:
+    t = re.sub(r"[^a-z' ]", " ", text.lower()).strip()
+    t = re.sub(r"\s+", " ", t)
+    if _NO.match(t):
+        return "no"
+    if _YES.match(t):
+        # "yes... no, wait" is not a yes
+        return "unclear" if re.search(r"\b(no|not|wait|stop|cancel|don'?t)\b", t) else "yes"
+    return "unclear"

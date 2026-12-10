@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Gate 4: can the next session (a person or a fresh agent) pick this up from HANDOFF.md alone?
+
+    python gates/handoff_check.py HANDOFF.md --branch task/x --passed 11
+
+A claim is not evidence: if you pass the real test count (--passed), a different claimed count fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mdsections import TODO, bullets, sections  # noqa: E402,F401
+
+REQUIRED = ["state", "decisions", "open questions", "next step", "verification"]
+
+
+def claimed_passed(text: str) -> int | None:
+    m = re.search(r"(\d+)\s+passed", sections(text).get("verification", ""))
+    return int(m.group(1)) if m else None
+
+
+def validate_handoff(text: str, branch: str | None = None, actual_passed: int | None = None) -> list[str]:
+    """TODO: return a list of problems ([] = complete). Check that:
+      - every section in REQUIRED exists, and there is no TODO marker
+      - if branch is given, the State section names it
+      - Decisions and Open questions each have at least one bullet ("- none" is a valid open question)
+      - Next step is not empty
+      - Verification contains a claim "N passed" (claimed_passed)
+      - if actual_passed is given and differs from the claim, add an error containing "CLAIM MISMATCH"
+    """
+    raise NotImplementedError("validate_handoff")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path", nargs="?", default="HANDOFF.md")
+    ap.add_argument("--branch")
+    ap.add_argument("--passed", type=int)
+    a = ap.parse_args()
+    errs = validate_handoff(Path(a.path).read_text(), a.branch, a.passed)
+    for e in errs:
+        print(f"FAIL  {e}")
+    print("handoff_check: PASS" if not errs else f"handoff_check: {len(errs)} problem(s)")
+    sys.exit(1 if errs else 0)

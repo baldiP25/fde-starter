@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Gate 1: is TASK.md a bounded task an agent (or a colleague) can execute and a reviewer can check?
+
+    python gates/task_check.py TASK.md
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mdsections import TODO, backticked, bullets, sections  # noqa: E402
+
+REQUIRED = ["goal", "non-goals", "acceptance tests", "allowed files", "forbidden actions", "branch"]
+BRANCH = re.compile(r"^task/[a-z0-9][a-z0-9-]*$")
+TOO_BROAD = {"*", "**", "**/*", "./*", ".", "/"}
+
+
+def allowed_files(text: str) -> list[str]:
+    """The path patterns listed under `## Allowed files` (first backticked token of each bullet)."""
+    body = sections(text).get("allowed files", "")
+    return [bt[0] for b in bullets(body) if (bt := backticked(b))]
+
+
+def branch(text: str) -> str | None:
+    for tok in backticked(sections(text).get("branch", "")):
+        if BRANCH.match(tok):
+            return tok
+    return None
+
+
+def validate_task(text: str) -> list[str]:
+    errors: list[str] = []
+    sec = sections(text)
+    for name in REQUIRED:
+        if name not in sec:
+            errors.append(f"missing section: ## {name}")
+    if TODO.search(text):
+        errors.append("TODO left in TASK.md")
+    if "goal" in sec and len(sec["goal"].strip()) < 20:
+        errors.append("goal: write one or two sentences (what changes, for whom)")
+    if "non-goals" in sec and not bullets(sec["non-goals"]):
+        errors.append("non-goals: list at least one thing this task will NOT do")
+    if "acceptance tests" in sec:
+        cmds = [b for b in bullets(sec["acceptance tests"]) if backticked(b)]
+        if not cmds:
+            errors.append("acceptance tests: at least one bullet with a runnable `command`")
+    if "allowed files" in sec:
+        pats = allowed_files(text)
+        if not pats:
+            errors.append("allowed files: list at least one `path` or `glob`")
+        for p in pats:
+            if p.strip() in TOO_BROAD:
+                errors.append(f"allowed files: {p!r} allows everything; name the files")
+    if "forbidden actions" in sec and not bullets(sec["forbidden actions"]):
+        errors.append("forbidden actions: list at least one")
+    if "branch" in sec and branch(text) is None:
+        errors.append("branch: name it `task/<slug>` (lower-case letters, digits, hyphens)")
+    return errors
+
+
+if __name__ == "__main__":
+    errs = validate_task(Path(sys.argv[1] if len(sys.argv) > 1 else "TASK.md").read_text())
+    for e in errs:
+        print(f"FAIL  {e}")
+    print("task_check: PASS" if not errs else f"task_check: {len(errs)} problem(s)")
+    sys.exit(1 if errs else 0)

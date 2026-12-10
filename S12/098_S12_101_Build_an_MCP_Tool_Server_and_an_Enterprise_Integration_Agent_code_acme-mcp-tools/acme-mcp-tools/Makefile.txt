@@ -1,0 +1,135 @@
+# acme-mcp-tools · Section 12 (MCP, A2A & enterprise integrations). Fictional Acme data only.
+# macOS / Linux. Windows PowerShell equivalents are in README.md.
+PY ?= .venv/bin/python
+# Load .env into the environment of each command (never printed).
+ENV := set -a; [ ! -f .env ] || . ./.env; set +a;
+USER ?= priya
+SCOPES ?=
+AUD ?= http://127.0.0.1:8200/mcp
+
+.PHONY: setup keys token stdio mcp inspect pin verify-pins test
+
+setup:
+	python3.12 -m venv .venv
+	$(PY) -m pip install -r requirements.txt
+
+# Dev-only RS256 key pair in .devkeys/ (gitignored). Production tokens come from your IdP.
+keys:
+	@$(PY) scripts/dev_tokens.py keys
+
+# make token USER=alice [SCOPES="incidents:read"] [AUD=http://127.0.0.1:8200/mcp]
+token:
+	@$(PY) scripts/dev_tokens.py mint $(USER) "$(SCOPES)" "$(AUD)"
+
+stdio:
+	$(PY) -m server.acme_mcp
+
+# Streamable HTTP on http://127.0.0.1:8200/mcp (bearer tokens, per-tool scopes, audit log on stdout)
+mcp: keys
+	$(ENV) $(PY) -m server.acme_mcp --http
+
+inspect:
+	npx @modelcontextprotocol/inspector $(PY) -m server.acme_mcp
+
+# Pin the approved tool definitions; verify before use (needs `make mcp` running)
+pin:
+	@$(PY) scripts/pin_tools.py pin
+
+verify-pins:
+	@$(PY) scripts/pin_tools.py verify
+
+test:
+	@$(ENV) $(PY) -m pytest
+
+# ---- Video 3: the Finance agent (A2A), owned by Bob's team
+.PHONY: a2a-finance a2a-probe
+a2a-finance: keys
+	$(ENV) $(PY) -m a2a_finance.agent
+
+# make a2a-probe [AS=bob] [Q="Revenue impact of E-4012 on 2026-10-03"]
+AS ?= bob
+a2a-probe:
+	$(PY) scripts/a2a_probe.py --user $(AS) $(if $(Q),"$(Q)",)
+
+# ---- Video 4: every MCP tool / A2A skill must have a row in docs/integration-boundaries.md
+.PHONY: check-boundaries
+check-boundaries:
+	$(PY) scripts/check_boundaries.py
+
+# ---- Video 5: LOCAL MOCKS of Slack (8401), Jira (8402), Teams (8403); viewer on http://127.0.0.1:8409/
+.PHONY: mocks
+mocks:
+	$(ENV) $(PY) -m mocks.run_mocks
+
+# ---- Video 6: the Globex SOAP mock (started by `make mocks` on 8400) and its chaos switch
+.PHONY: chaos-globex chaos-off
+chaos-globex:
+	@curl -s -o /dev/null -X POST http://127.0.0.1:8400/_chaos -d '{"mode": "locked"}' && echo "  Globex mock: every call now returns SOAP Fault GLX-503"
+chaos-off:
+	@curl -s -o /dev/null -X POST http://127.0.0.1:8400/_chaos -d '{"mode": "none"}' && echo "  Globex mock: normal"
+
+# ---- Video 7: PostgreSQL in Docker (finance_ro, curated views, row-level security)
+PSQL := docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -q -U postgres
+SQL_FILES := -f /sql/roles.sql -f /sql/schema.sql -f /sql/views.sql -f /sql/semantic_views.sql
+.PHONY: db-up db-seed db-down
+db-up:
+	docker compose up -d --wait postgres
+
+# Recreates the acme_finance database from sql/postgres/ (fictional seed data) and prints counts.
+db-seed:
+	@$(PSQL) -d postgres -c "DROP DATABASE IF EXISTS acme_finance WITH (FORCE)" -c "CREATE DATABASE acme_finance"
+	@$(PSQL) -d acme_finance $(SQL_FILES)
+	@$(PSQL) -d acme_finance -c "SELECT (SELECT count(*) FROM payments) AS payments, (SELECT count(*) FROM payments WHERE status = 'failed') AS failed, (SELECT count(*) FROM payments WHERE error_code = 'E-4012') AS e4012, (SELECT min(day) || ' .. ' || max(day) FROM payments) AS days"
+	@$(PSQL) -d acme_finance -c "SELECT rolname, rolconnlimit AS conn_limit, array_to_string(rolconfig, ', ') AS settings FROM pg_roles WHERE rolname = 'finance_ro'"
+
+db-down:
+	docker compose down
+
+# ---- Video 8: guarded text-to-SQL with a fallback ladder (needs NVIDIA_API_KEY and the database)
+.PHONY: sql-ask sql-guard eval-sql
+# make sql-ask AS=bob Q="What did E-4012 cost us yesterday, by region?"
+sql-ask:
+	@$(ENV) $(PY) -m a2a_finance.sql_tool --user $(AS) "$(Q)"
+
+# make sql-guard SQL="DELETE FROM payments"   (the AST guard alone: no model, no database)
+sql-guard:
+	@$(PY) -m a2a_finance.sql_guard "$(SQL)"
+
+eval-sql:
+	@$(ENV) $(PY) -m eval.run_sql_eval
+
+# ---- Video 9 (hands-on): everything together
+# Background services with logs in .run/: LOCAL MOCKS (8400-8403, viewer 8409), MCP server (8200),
+# Finance agent (8300). `make down` stops them; `make logs` tails them.
+SERVICES := mocks:mocks.run_mocks mcp:server.acme_mcp a2a:a2a_finance.agent
+.PHONY: up down logs check probe ask mcp-restart
+up: keys
+	@mkdir -p .run
+	@for s in $(SERVICES); do n=$${s%%:*}; m=$${s#*:}; a=; [ $$n = mcp ] && a=--http; \
+	  ($(ENV) nohup $(PY) -u -m $$m $$a > .run/$$n.log 2>&1 & echo $$! > .run/$$n.pid); done
+	@$(PY) scripts/wait_ready.py
+
+down:
+	@for n in a2a mcp mocks; do [ -f .run/$$n.pid ] && kill $$(cat .run/$$n.pid) 2>/dev/null && echo "stopped $$n"; rm -f .run/$$n.pid; done; true
+
+logs:
+	@tail -n 20 .run/*.log
+
+# Restart only the MCP server. VARIANT=poisoned serves the rug-pull demo variant (see tools.lock.json).
+VARIANT ?= clean
+mcp-restart:
+	@[ -f .run/mcp.pid ] && kill $$(cat .run/mcp.pid) 2>/dev/null; sleep 0.5
+	@($(ENV) ACME_TOOLS_VARIANT=$(VARIANT) nohup $(PY) -u -m server.acme_mcp --http > .run/mcp.log 2>&1 & echo $$! > .run/mcp.pid)
+	@$(PY) scripts/wait_ready.py --only mcp
+
+# Masked key, a live model ping, Docker, the database and the services (whatever is up).
+check:
+	@$(ENV) $(PY) scripts/check_env.py
+
+# A real MCP client as USER: tools, resources, prompts, find_oncall, the runbook.
+probe:
+	@$(ENV) $(PY) scripts/mcp_probe.py --user $(USER)
+
+# make ask USER=priya Q="E-4012 is failing EU checkout. Handle it."   (add YES=1 to pre-approve writes)
+ask:
+	@$(ENV) $(PY) -m agent.run --user $(USER) $(if $(YES),--yes,) "$(Q)"

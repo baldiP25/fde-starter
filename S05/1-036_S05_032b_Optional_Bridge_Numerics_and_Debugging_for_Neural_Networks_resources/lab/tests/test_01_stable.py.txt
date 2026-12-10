@@ -1,0 +1,123 @@
+"""TODO 1-4: logsumexp, stable_softmax, log_softmax, cross_entropy_from_logits."""
+
+import math
+import warnings
+
+import numpy as np
+import pytest
+
+from conftest import mod
+
+S = mod("stable")
+
+
+# ---------------------------------------------------------------- logsumexp (TODO 1)
+def test_logsumexp_matches_the_formula_for_small_values():
+    x = np.random.default_rng(0).normal(size=(5, 7))
+    assert np.allclose(S.logsumexp(x, axis=1), np.log(np.exp(x).sum(axis=1)))
+
+
+@pytest.mark.parametrize("c", [1000.0, -1000.0, 0.0, 1e6, -1e6])
+def test_logsumexp_of_equal_large_or_tiny_values_is_c_plus_log_n(c):
+    assert S.logsumexp(np.array([c, c, c])) == pytest.approx(c + math.log(3), rel=1e-12, abs=1e-9)
+
+
+def test_logsumexp_1000_999_998():
+    assert float(S.logsumexp(np.array([1000.0, 999.0, 998.0]))) == pytest.approx(1000.40760596, abs=1e-6)
+
+
+def test_logsumexp_single_element_is_itself():
+    assert float(S.logsumexp(np.array([42.5]))) == 42.5
+
+
+def test_logsumexp_all_masked_is_minus_inf_without_nan_or_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = S.logsumexp(np.array([[-np.inf, -np.inf], [0.0, -np.inf]]), axis=1)
+    assert out[0] == -np.inf and out[1] == 0.0
+
+
+def test_logsumexp_axis_and_keepdims():
+    x = np.zeros((3, 4))
+    assert S.logsumexp(x, axis=1).shape == (3,)
+    assert S.logsumexp(x, axis=0, keepdims=True).shape == (1, 4)
+    assert np.allclose(S.logsumexp(x, axis=0), math.log(3))
+
+
+def test_logsumexp_keeps_float32_and_stays_finite():
+    out = S.logsumexp(np.array([1000.0, 999.0], dtype=np.float32))
+    assert out.dtype == np.float32 and np.isfinite(out)
+
+
+def test_logsumexp_accepts_integers():
+    assert float(S.logsumexp(np.array([1000, 1000]))) == pytest.approx(1000 + math.log(2))
+
+
+# ---------------------------------------------------------------- stable_softmax (TODO 2)
+@pytest.mark.parametrize("x", [[1000.0, 999.0, 998.0], [-1000.0, -1001.0, -1002.0], [1.0, 0.0, -1.0]])
+def test_softmax_is_shift_invariant_and_finite(x):
+    p = S.stable_softmax(np.array(x))
+    assert np.all(np.isfinite(p)) and p.sum() == pytest.approx(1.0)
+    assert np.allclose(p, [0.66524096, 0.24472847, 0.09003057])
+
+
+def test_softmax_float32_large_logits_match_float64():
+    p32 = S.stable_softmax(np.array([90.0, 89.0, 88.0], dtype=np.float32))
+    assert p32.dtype == np.float32 and np.allclose(p32, S.stable_softmax(np.array([2.0, 1.0, 0.0])), atol=1e-6)
+
+
+def test_softmax_all_equal_is_uniform_and_single_is_one():
+    assert np.allclose(S.stable_softmax(np.full(4, 7.0)), 0.25)
+    assert S.stable_softmax(np.array([-3.0])).tolist() == [1.0]
+
+
+def test_softmax_works_row_by_row():
+    x = np.array([[1000.0, 0.0], [0.0, 0.0], [-5.0, 5.0]])
+    p = S.stable_softmax(x, axis=1)
+    assert np.allclose(p.sum(axis=1), 1.0) and np.allclose(p[0], [1.0, 0.0]) and np.allclose(p[1], 0.5)
+
+
+def test_softmax_respects_a_mask():
+    p = S.stable_softmax(np.array([2.0, -np.inf, 2.0]))
+    assert p.tolist() == [0.5, 0.0, 0.5]
+
+
+# ---------------------------------------------------------------- log_softmax (TODO 3)
+def test_log_softmax_matches_log_of_softmax_for_moderate_values():
+    x = np.random.default_rng(1).normal(size=(4, 5))
+    assert np.allclose(S.log_softmax(x, axis=1), np.log(S.stable_softmax(x, axis=1)))
+
+
+def test_log_softmax_is_finite_where_softmax_rounds_to_zero():
+    out = S.log_softmax(np.array([1000.0, 0.0]))
+    assert np.allclose(out, [0.0, -1000.0])
+
+
+# ---------------------------------------------------------------- cross_entropy_from_logits (TODO 4)
+def test_cross_entropy_matches_minus_log_p():
+    z = np.array([[2.0, 1.0, 0.1], [0.5, 2.5, 0.0]])
+    y = np.array([0, 1])
+    p = np.exp(z) / np.exp(z).sum(1, keepdims=True)
+    assert S.cross_entropy_from_logits(z, y) == pytest.approx(-np.mean(np.log(p[[0, 1], y])))
+
+
+def test_cross_entropy_with_huge_logits_is_finite():
+    z = np.array([[1000.0, 0.0]])
+    assert S.cross_entropy_from_logits(z, np.array([1])) == pytest.approx(1000.0)
+    assert S.cross_entropy_from_logits(z, np.array([0])) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_cross_entropy_of_uniform_logits_is_log_k():
+    # Video 2's sanity check: an untrained 4-class model should start near ln 4.
+    assert S.cross_entropy_from_logits(np.zeros((8, 4)), np.arange(8) % 4) == pytest.approx(math.log(4))
+
+
+def test_cross_entropy_float32_stays_finite():
+    z = np.array([[100.0, -100.0, 0.0]], dtype=np.float32)
+    assert np.isfinite(S.cross_entropy_from_logits(z, np.array([1])))
+
+
+@pytest.mark.parametrize("labels", [np.array([4]), np.array([-1]), np.array([0, 1]), np.array([0.0])])
+def test_cross_entropy_rejects_bad_labels(labels):
+    with pytest.raises(ValueError):
+        S.cross_entropy_from_logits(np.zeros((1, 4)), labels)

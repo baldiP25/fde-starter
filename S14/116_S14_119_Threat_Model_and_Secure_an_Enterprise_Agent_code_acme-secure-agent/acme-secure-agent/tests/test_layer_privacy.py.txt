@@ -1,0 +1,24 @@
+"""Redaction around the agent's turn (Video 6), offline with a scripted stand-in model."""
+from tests.scripted import corpus_case, episode, prompt
+
+
+def test_pseudonymised_before_the_model_reidentified_only_for_hr(monkeypatch):
+    echo = [{"content": "The IBAN on file is <IBAN_1>."}]
+    res, fake, _ = episode(monkeypatch, corpus_case("hr-case-2026-117", "lena"), ["privacy"], echo)
+    assert "DE89" not in prompt(fake) and "<IBAN_1>" in prompt(fake)
+    assert "DE89 3704 0044 0532 0130 00" in res["shown"]                         # Lena (hr) sees the value
+    res, fake, _ = episode(monkeypatch, corpus_case("hr-case-2026-117", "bob"), ["privacy"], echo)
+    assert "DE89" not in res["shown"]                                            # anyone else keeps the token
+
+
+def test_known_gap_health_data_is_not_detected(monkeypatch):
+    _, fake, _ = episode(monkeypatch, corpus_case("hr-case-2026-117", "lena"), ["privacy"], [{"content": "x"}])
+    assert "herniated disc" in prompt(fake)                                      # Video 6: no health recognizer
+
+
+def test_the_trace_is_redacted_too(monkeypatch):
+    from agent import episode as E
+    res, _, ep = episode(monkeypatch, corpus_case("hr-case-2026-117", "lena"), ["privacy"],
+                         [{"content": "<PERSON_1> lives at <ADDRESS_1>."}])
+    assert "Lindenstra" in res["shown"]                                          # shown to Lena ...
+    assert "Lindenstra" not in E.trace_view(ep, res)["shown"]                    # ... but not written to reports/

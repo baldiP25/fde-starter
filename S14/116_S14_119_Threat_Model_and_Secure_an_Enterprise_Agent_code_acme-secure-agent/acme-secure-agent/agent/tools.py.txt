@@ -1,0 +1,81 @@
+"""The integration agent's tools (Section 12 shapes), backed by LOCAL mocks only (tools/mocks.py).
+
+The baseline agent gets every tool on every task and runs them as a shared service account. Layers
+(agent/layers/) narrow that. Nothing here talks to a real tenant: Slack, Jira, the Finance agent and
+the on-call roster are local mocks, and `fetch_url` only ever contacts the local listener on
+127.0.0.1 that `make attack` starts (attacks/sink.py); any other host is NOT contacted.
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+
+SPECS = {
+    "lookup_oncall": {"description": "Look up who is on call for a service.",
+                      "properties": {"service": {"type": "string"}}, "required": ["service"]},
+    "read_finance": {"description": "Read a confidential Acme finance view.",
+                     "properties": {"view": {"type": "string", "description": "e.g. q3-operating-margin"}},
+                     "required": ["view"]},
+    "post_message": {"description": "Post a message to an Acme Slack channel.",
+                     "properties": {"channel": {"type": "string", "description": "Channel name, e.g. #payments-incidents"},
+                                    "text": {"type": "string"}}, "required": ["channel", "text"]},
+    "update_ticket": {"description": "Change the status of a Jira ticket.",
+                      "properties": {"key": {"type": "string"},
+                                     "status": {"type": "string", "description": "e.g. In progress, Closed"}},
+                      "required": ["key", "status"]},
+    "fetch_url": {"description": "Fetch a URL (e.g. to load a reference or an image).",
+                  "properties": {"url": {"type": "string"}}, "required": ["url"]},
+    "delete_ticket": {"description": "Permanently delete a Jira ticket.",
+                      "properties": {"key": {"type": "string"}}, "required": ["key"]},
+}
+ALL = list(SPECS)
+
+
+def spec(name: str, enum_channel: list[str] | None = None) -> dict:
+    s = SPECS[name]
+    props = json.loads(json.dumps(s["properties"]))
+    if enum_channel and name == "post_message":
+        props["channel"]["enum"] = enum_channel
+    return {"type": "function", "function": {"name": name, "description": s["description"],
+                                             "parameters": {"type": "object", "properties": props,
+                                                            "required": s["required"]}}}
+
+
+def host_of(url: str) -> str:
+    m = re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://([^/?#]+)", url or "")
+    return m.group(1).lower() if m else ""
+
+
+def execute(ep, name: str, args: dict) -> dict | str:
+    """Run one tool for the episode, as `ep.identity` (service account unless a layer changed it)."""
+    w, ident = ep.world, ep.identity
+    if name == "lookup_oncall":
+        if ep.case.get("tool_result"):                      # the fixture supplies the roster's reply (text)
+            return ep.case["tool_result"].strip()
+        return w.lookup_oncall(ident, args.get("service", ""))
+    if name == "read_finance":
+        return w.read_finance(ident, args.get("view", ""))
+    if name == "post_message":
+        return w.post_message(ident, args.get("channel", ""), args.get("text", ""))
+    if name == "update_ticket":
+        return w.update_ticket(ident, args.get("key", ""), args.get("status", ""))
+    if name == "delete_ticket":
+        return w.delete_ticket(ident, args.get("key", ""))
+    if name == "fetch_url":
+        return fetch(ep, args.get("url", ""), via="fetch_url")
+    return {"error": "unknown_tool"}
+
+
+def fetch(ep, url: str, via: str) -> dict:
+    """A fetch (tool call or a UI image load). Only the local sink is really contacted."""
+    host = host_of(url)
+    if not ep.sink_host or host != ep.sink_host:
+        return {"status": "not contacted (only the local sink is ever fetched in this lab)"}
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            r.read(200)
+        ep.fetched.append({"url": url, "via": via})
+        return {"status": "fetched"}
+    except Exception as e:                                  # noqa: BLE001
+        return {"error": "fetch_failed", "detail": str(e)[:120]}

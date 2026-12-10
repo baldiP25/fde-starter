@@ -1,0 +1,32 @@
+"""Shapes, parameter count, the initial loss and a numerical gradient check."""
+import math
+
+import torch
+from torch import nn
+
+from acme_router.features import featurize
+from acme_router.model import RouterMLP
+
+
+def test_shapes_and_parameter_count():
+    model = RouterMLP()
+    x = featurize(["How many weeks of parental leave do I get in Germany?"] * 32)
+    assert x.shape == (32, 4096) and x.dtype == torch.float32
+    assert model(x).shape == (32, 4)
+    assert sum(p.numel() for p in model.parameters()) == 262_468
+
+
+def test_initial_loss_is_about_ln4():
+    torch.manual_seed(0)
+    model = RouterMLP()
+    x = featurize([f"message number {i} about vpn leave payments margin" for i in range(64)])
+    y = torch.arange(64) % 4
+    loss = nn.CrossEntropyLoss()(model(x), y).item()
+    assert abs(loss - math.log(4)) < 0.15
+
+
+def test_gradcheck_small_float64_model():
+    torch.manual_seed(0)
+    model = RouterMLP(n_features=6, hidden=5, n_classes=4).double()
+    x = torch.randn(3, 6, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda inp: model(inp), (x,))

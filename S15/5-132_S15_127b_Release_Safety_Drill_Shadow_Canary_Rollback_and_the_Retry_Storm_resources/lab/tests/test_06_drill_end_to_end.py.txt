@@ -1,0 +1,88 @@
+"""Part 6 - the whole drill, end to end (cumulative: needs parts 1-5). All times are SIMULATED seconds."""
+
+import pytest
+from conftest import drill, mod
+
+cli = mod("cli")
+FAULT_START = 1500
+
+
+def test_shadow_phase_has_no_user_impact_and_is_charged_to_the_platform():
+    r = drill()
+    assert r.shadow["user_impact"] == 0 and r.shadow["pairs"] > 1000
+    assert r.shadow_gate["pass"]
+    assert r.ledger["platform:shadow"]["cost_eur"] == pytest.approx(r.shadow["shadow_cost_eur"], rel=0.05)
+
+
+def test_canary_detects_the_fault_halts_and_rolls_back():
+    r = drill()
+    assert r.halted_at is not None and FAULT_START <= r.halted_at <= FAULT_START + 90
+    assert r.rollback_at == r.halted_at
+    assert any(e["what"] == "ROLLBACK" for e in r.events)
+    assert r.final_percent == 0.0
+
+
+def test_recovery_is_verified_not_assumed():
+    r = drill()
+    assert r.recovered_at is not None and r.recovered_at > r.rollback_at
+    last = r.recovery_checks[-1]
+    assert last["ok"] and all(ok for _, ok, _ in last["checks"])
+
+
+def test_budgeted_retries_keep_the_storm_small():
+    r = drill()
+    n, bad, att = r.exposure["arms"]["v2"]
+    assert att / n <= 1.5
+
+
+def test_naive_retries_cause_a_storm_that_the_amplification_guard_catches():
+    r = drill("naive")
+    n, bad, att = r.exposure["arms"]["v2"]
+    assert att / n > 3.0
+    assert r.halt_rule == "amplification"
+
+
+def test_the_fix_recovers_faster_than_the_storm():
+    fixed, storm = drill(), drill("naive")
+    assert (fixed.recovered_at - fixed.rollback_at) < (storm.recovered_at - storm.rollback_at)
+
+
+def test_every_euro_is_attributed_and_no_cap_is_crossed():
+    r = drill()
+    assert r.ledger_reconciled and r.over_cap == []
+    assert sum(a["cost_eur"] for a in r.ledger.values()) == pytest.approx(r.invoice_eur, abs=1e-9)
+    assert all(r.ledger[t]["retry_cost_eur"] > 0 for t in ("hr-assistant", "it-incident", "finance-batch"))
+
+
+def test_finance_batch_is_throttled_at_its_soft_limit_and_interactive_tenants_are_not():
+    r = drill()
+    assert r.throttled.get("finance-batch", 0) > 0
+    assert not any(r.throttled.get(t, 0) for t in ("hr-assistant", "it-incident", "sales-faq"))
+
+
+@pytest.mark.parametrize("seed", [2, 3, 4])
+def test_no_false_alarm_when_nothing_changed(seed):
+    ctl ={"median_s": 1.4, "sigma": 0.45, "quality": 0.95, "server_error": 0.002, "reject_rate": 0.002}
+    r = drill(seed=seed, faults=False, candidate_overrides=ctl)
+    assert r.halted_at is None
+
+
+def test_a_subtle_regression_is_still_caught():
+    sub = {"median_s": 1.4, "sigma": 0.45, "quality": 0.95, "server_error": 0.002, "reject_rate": 0.01}
+    r = drill(seed=2, faults=False, candidate_overrides=sub)
+    assert (r.halted_at is not None and r.halt_rule in ("worse_than_control", "burn")) or not r.shadow_gate["pass"]
+
+
+def test_cli_drill_prints_simulated_times_and_the_result(in_lab, capsys):
+    code = cli.main(["drill"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "all times are simulated clock" in out and "[sim 25:" in out
+    assert "HALT" in out and "ROLLBACK" in out and "RECOVERED" in out
+    assert "RESULT: candidate halted" in out
+
+
+def test_cli_costs_reconcile(in_lab, capsys):
+    code = cli.main(["costs"])
+    out = capsys.readouterr().out
+    assert code == 0 and "reconciled" in out and "over cap: none" in out

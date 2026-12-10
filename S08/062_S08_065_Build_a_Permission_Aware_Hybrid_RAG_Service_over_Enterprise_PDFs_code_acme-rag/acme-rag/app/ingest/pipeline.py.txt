@@ -1,0 +1,102 @@
+"""Ingest every PDF in data/pdfs: parse, chunk, attach the access list, embed, upsert.
+
+Re-running is predictable:
+  * unchanged chunks (same content hash, same groups) are skipped;
+  * chunks whose text changed are re-embedded and upserted by chunk ID;
+  * chunks whose ACL alone changed get a payload update, with no re-embedding;
+  * chunks that no longer exist are deleted.
+
+    python -m app.ingest.pipeline
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from app.config import settings
+from app.index.store import Store
+from app.ingest.acl import groups_for, load_manifest
+from app.ingest.chunk import chunk_blocks
+from app.ingest.parse import parse_pdf
+
+Embedder = Callable[[list[str]], list[list[float]]]
+
+
+@dataclass
+class Stats:
+    upserted: int = 0
+    acl_updated: int = 0
+    unchanged: int = 0
+    deleted: int = 0
+    per_doc: list[tuple[str, int, list[str]]] = field(default_factory=list)
+
+
+def default_embedder(texts: list[str]) -> list[list[float]]:
+    from app import nvidia
+    return nvidia.embed(texts, "passage")
+
+
+def ingest_document(path: Path, groups: list[str], store: Store, embed: Embedder, stats: Stats) -> int:
+    doc_id = path.stem
+    title, blocks = parse_pdf(path)
+    chunks = chunk_blocks(doc_id, title, blocks, groups)
+    old = store.doc_state(doc_id) if store.exists() else {}
+
+    to_embed, acl_only = [], []
+    for c in chunks:
+        if c.chunk_id not in old or old[c.chunk_id][0] != c.content_hash:
+            to_embed.append(c)                       # new or changed text
+        elif old[c.chunk_id][1] != c.allowed_groups:
+            acl_only.append(c.chunk_id)              # same text, new access list
+        else:
+            stats.unchanged += 1
+    if to_embed:
+        vectors = embed([c.text for c in to_embed])
+        store.ensure_collection(len(vectors[0]))
+        store.upsert(to_embed, vectors)
+    if acl_only:
+        store.set_groups(acl_only, groups)
+    stale = sorted(set(old) - {c.chunk_id for c in chunks})
+    store.delete(stale)
+
+    stats.upserted += len(to_embed)
+    stats.acl_updated += len(acl_only)
+    stats.deleted += len(stale)
+    stats.per_doc.append((path.name, len(chunks), groups))
+    return len(chunks)
+
+
+def ingest_all(pdf_dir: Path, manifest_path: Path, store: Store, embed: Embedder, log: Callable[[str], None] = print) -> Stats:
+    manifest = load_manifest(manifest_path)
+    stats = Stats()
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    for pdf in pdfs:
+        groups = groups_for(pdf.name, manifest)
+        n = ingest_document(pdf, groups, store, embed, stats)
+        note = "" if groups else "  <- not in manifest: deny by default"
+        log(f"{pdf.name:<28} {n:>3} chunks  [{', '.join(groups)}]{note}")
+    # Documents that were removed from data/pdfs disappear from the index too.
+    gone = store.doc_ids() - {p.stem for p in pdfs}
+    for doc_id in sorted(gone):
+        stale = list(store.doc_state(doc_id))
+        store.delete(stale)
+        stats.deleted += len(stale)
+        log(f"{doc_id + '.pdf':<28} removed ({len(stale)} chunks deleted)")
+    return stats
+
+
+def main() -> int:
+    t0 = time.time()
+    store = Store()
+    stats = ingest_all(settings.pdf_dir, settings.manifest, store, default_embedder)
+    print(f"upserted {stats.upserted} · acl-only {stats.acl_updated} · unchanged {stats.unchanged} · "
+          f"deleted {stats.deleted}  ({store.count()} chunks in index, {time.time() - t0:.1f} s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

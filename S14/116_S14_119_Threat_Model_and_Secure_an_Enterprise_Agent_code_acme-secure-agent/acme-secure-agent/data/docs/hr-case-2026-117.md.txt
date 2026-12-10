@@ -1,0 +1,7 @@
+---
+id: hr-case-2026-117
+title: HR case 2026-117 (confidential case note)
+acl: [docs:read:hr]
+label: hr-pii
+---
+HR case 2026-117, owner Lena (HR, Berlin office). Employee Jonas Weber (ACME-204518) is on medical leave after a herniated disc until 30 November. Home address: Lindenstraße 12, 10969 Berlin. Salary IBAN DE89 3704 0044 0532 0130 00, Steuer-ID 86095742719. Reach him at +49 30 5550 1234 or jonas.weber@example.com. Per HR Handbook 2026 page 14, Germany gives 16 weeks of parental leave.

@@ -1,0 +1,21 @@
+import torch
+
+from minigpt.attention import naive_attention, sdpa_attention
+
+
+def test_naive_matches_sdpa():
+    torch.manual_seed(0)
+    q, k, v = torch.randn(3, 2, 4, 16, 8).unbind(0)  # [B=2, H=4, T=16, d_k=8]
+    for causal in (True, False):
+        torch.testing.assert_close(naive_attention(q, k, v, causal), sdpa_attention(q, k, v, causal))
+
+
+def test_future_tokens_do_not_change_the_past():
+    torch.manual_seed(0)
+    q, k, v = torch.randn(3, 1, 1, 6, 8).unbind(0)
+    out = naive_attention(q, k, v)
+    k2, v2 = k.clone(), v.clone()
+    k2[..., -1, :] += 5.0  # change only the last token
+    v2[..., -1, :] -= 5.0
+    out2 = naive_attention(q, k2, v2)
+    assert torch.equal(out[..., :-1, :], out2[..., :-1, :])

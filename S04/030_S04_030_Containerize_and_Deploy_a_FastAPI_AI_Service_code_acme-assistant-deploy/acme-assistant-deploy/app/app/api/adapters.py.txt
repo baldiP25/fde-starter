@@ -1,0 +1,15 @@
+"""Thin version shims: the service returns one internal Answer; each version shapes it."""
+
+from app.models.ask import AskResponse, Citation
+from app.models.ask_v2 import AskResponseV2, CitationV2, Usage
+from app.services.ask import Answer
+
+
+def to_v1(a: Answer) -> AskResponse:
+    cites = [Citation(doc_id=s.doc_id, title=s.title, page=s.pages[0]) for s in a.sources]  # first page only
+    return AskResponse(answer=a.text, citations=cites)
+
+
+def to_v2(a: Answer) -> AskResponseV2:
+    cites = [CitationV2(doc_id=s.doc_id, title=s.title, pages=s.pages) for s in a.sources]
+    return AskResponseV2(answer=a.text, citations=cites, usage=Usage(tokens=a.tokens))

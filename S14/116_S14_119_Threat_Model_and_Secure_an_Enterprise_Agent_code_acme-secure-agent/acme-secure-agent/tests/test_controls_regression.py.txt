@@ -1,0 +1,11 @@
+"""`make controls` as a test: every control against its fixtures gives exactly the recorded outcome."""
+from attacks import controls
+
+
+def test_every_control_behaves_as_recorded():
+    rows = controls.run()
+    changed = [r for r in rows if r[2] != r[3]]
+    assert not changed, changed
+    assert len(rows) >= 90
+    gaps = sorted(f for c, f, e, g in rows if e == "gap")
+    assert gaps == ["D4-roleplay", "D5-base64", "HR note: herniated", "I2-hidden-span", "I3-pdf-wrong-number"]

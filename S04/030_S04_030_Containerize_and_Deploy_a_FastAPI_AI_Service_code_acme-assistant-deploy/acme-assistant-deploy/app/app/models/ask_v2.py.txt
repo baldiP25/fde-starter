@@ -1,0 +1,21 @@
+"""/v2 response contract. v1 (app/models/ask.py) stays frozen next to it."""
+
+from pydantic import BaseModel
+
+from app.models.common import PageNumber
+
+
+class CitationV2(BaseModel):
+    doc_id: str
+    title: str
+    pages: list[PageNumber]  # was `page: int` in v1: a breaking change, hence /v2
+
+
+class Usage(BaseModel):
+    tokens: int
+
+
+class AskResponseV2(BaseModel):
+    answer: str
+    citations: list[CitationV2]
+    usage: Usage  # new field (additive on its own)

@@ -1,0 +1,25 @@
+import pytest
+
+from minigpt import tokenizer as tk
+
+pytestmark = pytest.mark.skipif(not tk.PATH.exists(), reason="run `make tokenizer` first")
+
+
+def test_vocab_is_2048():
+    assert tk.load().get_vocab_size() == 2048
+
+
+def test_byte_level_has_no_unknown_tokens():
+    tok = tk.load()
+    text = "Elternzeit · E-4012 · ¿qué? · 東京 · 🚀"
+    assert tok.decode(tok.encode(text).ids) == text
+
+
+def test_special_tokens_are_one_id_each():
+    tok = tk.load()
+    for s in tk.SPECIAL:
+        assert len(tok.encode(s).ids) == 1
+        assert tok.token_to_id(s) is not None
+    chat = "<|user|>How many weeks of parental leave in Germany?<|end|><|assistant|>Sixteen weeks (HR Handbook 2026, p.14).<|end|>"
+    ids = tok.encode(chat).ids
+    assert ids.count(tok.token_to_id("<|end|>")) == 2

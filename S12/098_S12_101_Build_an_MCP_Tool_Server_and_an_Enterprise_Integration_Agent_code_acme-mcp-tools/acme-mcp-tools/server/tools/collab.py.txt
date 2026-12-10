@@ -1,0 +1,119 @@
+"""MCP tools for the collaboration systems: Slack and Jira (LOCAL MOCKS in this course).
+
+The model fills typed fields; the server builds the Block Kit / ADF payloads itself (never raw
+JSON from the model), holds its OWN Slack and Jira credentials (the caller's MCP token is never
+passed through), and marks user-typed text as untrusted in what it returns (provenance).
+
+  post_incident_update     needs scope incidents:write   (server/scopes.py)
+  create_or_update_ticket  needs scope tickets:write     idempotent: one open ticket per inc-<code>-<day>
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date
+from typing import Annotated, Literal
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
+
+from server.audit import audit, caller
+from server.data import ROSTER
+from server.integrations.clients import Jira, Slack
+from server.integrations.messages import IncidentUpdate
+
+CHANNELS = {"payments-incidents": "C0PAYINC"}  # Slack channel names the tool may post to -> ids
+
+Code = Annotated[str, Field(pattern=r"^E-\d{4}$", description="Acme error code, e.g. E-4012")]
+Service = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{1,39}$", description="Service name, e.g. payments-service")]
+Status = Literal["investigating", "mitigating", "resolved"]
+Person = Annotated[str, Field(min_length=2, max_length=40, description="On-call engineer's first name")]
+Report = Annotated[str, Field(min_length=3, max_length=500, description="What the user reported (untrusted text)")]
+Day = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description="Incident day YYYY-MM-DD (default: today)")]
+
+
+class Posted(BaseModel):
+    ok: bool
+    channel: str
+    ts: str | None = None
+    error: str | None = None
+    source: str = "Slack Web API (local mock)"
+    trust: str = "report_text is untrusted user input; it was escaped and labelled in the message"
+
+
+class TicketResult(BaseModel):
+    action: Literal["created", "commented"]
+    key: str
+    dedupe_label: str
+    source: str = "Jira Cloud REST v3 (local mock)"
+    trust: str = "report_text is untrusted user input; it is stored as a code-formatted quote"
+
+
+def _log(_msg: str) -> None:
+    pass  # client-level HTTP lines are not part of the MCP audit log
+
+
+def slack() -> Slack:
+    return Slack(os.environ.get("SLACK_API_BASE", "http://127.0.0.1:8401"),
+                 os.environ.get("SLACK_BOT_TOKEN", "xoxb-mock-acme-incident-bot"), _log)
+
+
+_JIRA: Jira | None = None
+
+
+def jira() -> Jira:
+    global _JIRA  # one client per process: it holds the per-label locks that make create-or-update safe
+    if _JIRA is None:
+        _JIRA = Jira(os.environ.get("JIRA_BASE", "http://127.0.0.1:8402"),
+                     os.environ.get("JIRA_EMAIL", "acme-bot@example.com"),
+                     os.environ.get("JIRA_API_TOKEN", "mock-api-token-not-real"), _log)
+    return _JIRA
+
+
+def _check_service(service: str) -> None:
+    if service not in ROSTER:
+        raise ToolError(f"Unknown service '{service}'. Known: {', '.join(sorted(ROSTER))}")
+
+
+def register(mcp: MCPServer) -> None:
+    @mcp.tool(
+        description="Post a structured incident update to a Slack channel (e.g. payments-incidents). "
+                    "The server builds the message; pass plain fields only.",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+    )
+    def post_incident_update(channel: Literal["payments-incidents"], code: Code, service: Service, status: Status,
+                             oncall: Person, report_text: Report, ticket_key: str | None = None,
+                             thread_ts: str | None = None) -> Posted:
+        _check_service(service)
+        u = IncidentUpdate(code=code, service=service, status=status, oncall=oncall, reported_by=caller(),
+                           report_text=report_text, ticket_key=ticket_key)
+        try:
+            r = slack().post(CHANNELS[channel], u, thread_ts=thread_ts)
+        except (OSError, RuntimeError) as e:
+            raise ToolError(f"Slack is unavailable ({type(e).__name__}); retry later.") from None
+        out = Posted(ok=r["ok"], channel=channel, ts=r.get("ts"), error=r.get("error"))
+        audit("post_incident_update", {"channel": channel, "code": code, "service": service, "status": status}, out)
+        return out
+
+    @mcp.tool(
+        description="Create the incident ticket in Jira, or comment on the open one if it already exists "
+                    "(one ticket per error code per day).",
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+    )
+    def create_or_update_ticket(code: Code, service: Service, status: Status, oncall: Person, report_text: Report,
+                                day: Day | None = None) -> TicketResult:
+        _check_service(service)
+        d = day or os.environ.get("ACME_TODAY") or date.today().isoformat()
+        u = IncidentUpdate(code=code, service=service, status=status, oncall=oncall, reported_by=caller(),
+                           report_text=report_text)
+        try:
+            r = jira().create_or_update_ticket(u, d)
+        except OSError as e:
+            raise ToolError(f"Jira is unavailable ({type(e).__name__}); retry later.") from None
+        if not r.get("key"):
+            raise ToolError(f"Jira rejected the ticket: {r.get('response')}")
+        out = TicketResult(action=r["action"], key=r["key"], dedupe_label=u.dedupe_label(d))
+        audit("create_or_update_ticket", {"code": code, "service": service, "status": status, "day": d}, out)
+        return out

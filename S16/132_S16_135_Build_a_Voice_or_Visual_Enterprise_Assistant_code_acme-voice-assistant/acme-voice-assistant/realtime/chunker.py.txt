@@ -1,0 +1,27 @@
+"""SentenceChunker: where the LLM stream meets TTS. Emits each sentence the moment it ends."""
+from __future__ import annotations
+
+import re
+
+_SENT_END = re.compile(r"(?<=[.!?])\s+")
+
+
+class SentenceChunker:
+    """A sentence must be at least `min_chars` long so "Dr." or "E." don't split it."""
+
+    def __init__(self, min_chars: int = 12):
+        self.buf, self.min_chars = "", min_chars
+
+    def push(self, text: str) -> list[str]:
+        self.buf += text
+        out = []
+        while True:
+            m = next((mm for mm in _SENT_END.finditer(self.buf) if mm.start() >= self.min_chars), None)
+            if not m:
+                return out
+            out.append(self.buf[:m.start()].strip())
+            self.buf = self.buf[m.end():]
+
+    def flush(self) -> list[str]:
+        rest, self.buf = self.buf.strip(), ""
+        return [rest] if rest else []

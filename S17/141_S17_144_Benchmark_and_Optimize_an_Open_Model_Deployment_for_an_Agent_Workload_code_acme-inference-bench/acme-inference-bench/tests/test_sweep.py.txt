@@ -1,0 +1,31 @@
+"""Sweep CSV writer and chart (s17-v3)."""
+import csv
+
+from bench import sweep
+
+
+def summary(tok_s=100.0, good=8):
+    return {"requests": 8, "failed": 0, "output_tok_s": tok_s, "req_s": 2.0, "goodput_req_s": good / 4,
+            "ttft": {"p50": 0.2, "p95": 0.4}, "itl": {"p50": 0.03, "p95": 0.05}, "e2e": {"p50": 2.0}}
+
+
+def test_row_has_the_documented_columns():
+    r = sweep.row("parallel=8", 4, summary())
+    assert list(r) == sweep.COLUMNS
+    assert r["concurrency"] == 4 and r["itl_p50"] == 0.03 and r["goodput"] == 2.0
+
+
+def test_write_csv_append_replaces_only_the_same_label(tmp_path):
+    p = tmp_path / "sweep.csv"
+    sweep.write_csv(p, [sweep.row("parallel=1", 1, summary(50)), sweep.row("parallel=1", 4, summary(55))])
+    sweep.write_csv(p, [sweep.row("parallel=8", 4, summary(140))], append=True)
+    rows = list(csv.DictReader(p.open()))
+    assert [r["label"] for r in rows] == ["parallel=1", "parallel=1", "parallel=8"]
+    sweep.write_csv(p, [sweep.row("parallel=8", 4, summary(150))], append=True)
+    rows = sweep.read_csv(p)
+    assert len(rows) == 3 and rows[-1]["out_tok_s"] == 150.0
+
+
+def test_chart_is_svg():
+    svg = sweep.chart([sweep.row("server", c, summary(40 * c)) for c in (1, 2, 4)], "t")
+    assert svg.startswith("<svg") and "C=4" in svg

@@ -1,0 +1,309 @@
+"""make data: seed templates -> synthetic tickets (NVIDIA API) -> validate -> dedup -> split -> SFT files.
+
+  1. generate  the teacher model (openai/gpt-oss-20b) writes ticket + reply variations of every seed
+               template. Labels come from the template (written by a person), never from the model.
+  2. validate  schema, length, house style, the policy ID in the reply, no label words in the ticket.
+  3. dedup     exact (normalised hash), near-duplicate (character 5-gram Jaccard), and overlap with
+               the eval sets (anchors and policy questions) so nothing we test on is trained on.
+  4. split     by template AND time: held-out templates are test only ("new ticket types");
+               the rest split by (synthetic) month: Jan-Jul train, Aug valid, Sep test ("seen types").
+  5. write     data/sft/{train,valid}.jsonl in chat format; half of the examples carry retrieved
+               policy excerpts, so the adapter works with and without RAG. Plus a data card.
+
+Raw generations are cached in data/generated/raw/, so re-running is free; delete it to regenerate.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from triage import nvidia, rag
+from triage.config import DATA, EVAL, GEN, SFT, settings
+from triage.prompts import SHORT
+from triage.schema import TEAMS, envelope, policies, validate
+
+PER_TEMPLATE = 18            # tickets requested per template
+HOLDOUT_CAP = 6              # tickets kept per held-out template (test only)
+NEAR_DUP = 0.6               # character 5-gram Jaccard at or above this = near-duplicate
+WORKERS = 8
+# Label leakage: priority codes, hyphenated team names or policy IDs written into a ticket.
+LABEL_WORDS = re.compile(r"\bP[1-4]\b|(?i:" + "|".join(re.escape(t) for t in TEAMS if "-" in t) + "|"
+                         + "|".join(re.escape(p) for p in policies()) + ")")
+
+
+# The plan's own words copied into a ticket ("... 15 words", "Support agent from Paris: ...").
+INSTRUCTION_LEAK = re.compile(r"\b\d+\s*(to\s*\d+\s*)?words?\b|^\W*(a |an )?(software engineer|sales rep|support agent|"
+                              r"team manager|new joiner|finance analyst|hr partner|executive assistant|"
+                              r"warehouse supervisor)\b[^.!?]{0,25}:", re.I)
+
+
+def load_templates() -> list[dict[str, Any]]:
+    return yaml.safe_load((DATA / "seeds.yaml").read_text())["templates"]
+
+
+# ---------------------------------------------------------------------------- 1. generate
+WRITERS = ("a software engineer", "a sales rep", "a support agent", "a team manager", "a new joiner",
+           "a finance analyst", "an HR partner", "an executive assistant", "a warehouse supervisor")
+TONES = ("terse, lowercase, no punctuation", "polite and complete sentences", "stressed, in a hurry",
+         "annoyed, it happened before", "chatty, with extra context", "formal email style")
+LENGTHS = ("under 12 words", "15 to 30 words", "30 to 60 words")
+
+
+def plan(t: dict[str, Any], n: int) -> str:
+    """A different writer / tone / length for every ticket (deterministic per template), for diversity."""
+    off = int(hashlib.sha256(t["id"].encode()).hexdigest(), 16)
+    return "\n".join(f"{i + 1}. {WRITERS[(off + i) % len(WRITERS)]}; {TONES[(off // 7 + i) % len(TONES)]}; "
+                     f"{LENGTHS[(off // 11 + i) % len(LENGTHS)]}" for i in range(n))
+
+
+def teacher_prompt(t: dict[str, Any], n: int) -> list[dict[str, str]]:
+    p = policies()[t["policy"]]
+    user = f"""Write {n} different help-desk tickets of this type, each with the help desk's reply.
+
+Ticket type: {t['scenario']}
+Example ticket (do not copy it or its wording): "{t['seed']}"
+
+Policy the reply must follow ({p.id}, {p.title}):
+{p.text}
+
+Write ticket i as described in line i (writer; tone; length):
+{plan(t, n)}
+Vary the details too: names, Acme offices (Berlin, London, Paris, Munich), times, devices, order numbers.
+Write only the text the person would type: no "writer:" prefix, no word counts, never priority
+codes, team names or policy IDs.
+Replies (Acme house style): at most 3 short sentences, polite and specific, give the next step, use
+facts ONLY from the policy above, and mention {p.id} in parentheses. Use plain ASCII hyphens.
+
+Return JSON only: a list of {n} objects {{"writer": "<line i's writer>", "ticket": "...", "reply": "..."}}.
+The "writer" field is for bookkeeping; the ticket itself must not say who wrote it."""
+    return [{"role": "system", "content": "You write realistic synthetic help-desk tickets for a fictional "
+             "company, Acme Corp, and the help desk's replies."}, {"role": "user", "content": user}]
+
+
+def generate(t: dict[str, Any], raw_dir: Path) -> tuple[list[dict[str, Any]], bool, float]:
+    f = raw_dir / f"{t['id']}.json"
+    if f.exists():
+        return json.loads(f.read_text()), True, 0.0
+    t0 = time.time()
+    out = nvidia.chat_json(teacher_prompt(t, PER_TEMPLATE), max_tokens=8000, temperature=0.9)
+    rows = [r for r in out if isinstance(r, dict)] if isinstance(out, list) else []
+    f.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+    return rows, False, time.time() - t0
+
+
+# ---------------------------------------------------------------------------- 2. validate
+HYPHENS = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2212"})
+
+
+def clean(s: Any) -> str:
+    """Normalise unicode hyphens (the teacher likes U+2011 in IDs) and whitespace."""
+    return " ".join(str(s).translate(HYPHENS).split())
+
+
+def check(t: dict[str, Any], row: dict[str, Any]) -> str | None:
+    ticket, reply = clean(row.get("ticket", "")), clean(row.get("reply", ""))
+    n = len(ticket.split())
+    if n < 4 or n > 80:
+        return "ticket length"
+    if LABEL_WORDS.search(ticket):
+        return "label words in ticket"
+    if INSTRUCTION_LEAK.search(ticket):
+        return "instructions copied into ticket"
+    codes = set(re.findall(r"\bP[1-4]\b", reply))
+    if codes - {t["priority"]}:
+        return "reply contradicts the priority label"
+    if t["policy"] not in reply:
+        return "reply missing policy ID"
+    obj = json.loads(envelope(t["category"], t["priority"], t["team"], reply, [t["policy"]]))
+    errs = validate(obj)
+    return errs[0] if errs else None
+
+
+# ---------------------------------------------------------------------------- 3. dedup
+def norm(s: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", s.lower()).split())
+
+
+def shingles(s: str, k: int = 5) -> set[str]:
+    s = norm(s)
+    return {s[i:i + k] for i in range(max(1, len(s) - k + 1))}
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+# ---------------------------------------------------------------------------- main
+def main() -> int:
+    s = settings()
+    templates = load_templates()
+    raw_dir = GEN / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    SFT.mkdir(parents=True, exist_ok=True)
+    held = [t["id"] for t in templates if t.get("holdout")]
+    print(f"[1/5] generate  {len(templates)} seed templates x {PER_TEMPLATE} tickets via {s.teacher_model}"
+          f"  ({WORKERS} parallel)", flush=True)
+    t0 = time.time()
+    raw: dict[str, list[dict[str, Any]]] = {}
+    cached = 0
+    with ThreadPoolExecutor(WORKERS) as pool:
+        futs = {pool.submit(generate, t, raw_dir): t for t in templates}
+        for k, fut in enumerate(as_completed(futs), 1):
+            t = futs[fut]
+            rows, was_cached, dt = fut.result()
+            raw[t["id"]] = rows
+            cached += was_cached
+            if k % 8 == 0 or k == len(templates):
+                print(f"      {k:>2}/{len(templates)} templates   {sum(len(v) for v in raw.values()):>4} tickets"
+                      f"   {time.time() - t0:5.1f} s", flush=True)
+    n_raw = sum(len(v) for v in raw.values())
+    if cached:
+        print(f"      ({cached} templates from cache: data/generated/raw/)")
+
+    # 2. validate
+    kept, rejects, why = [], [], Counter()
+    by_id = {t["id"]: t for t in templates}
+    for t in templates:
+        for i, row in enumerate(raw[t["id"]]):
+            reason = check(t, row)
+            rec = {"id": f"{t['id']}-{i:02d}", "template": t["id"], "ticket": clean(row.get("ticket", "")),
+                   "reply": clean(row.get("reply", "")), "category": t["category"], "priority": t["priority"],
+                   "team": t["team"], "policy_refs": [t["policy"]]}
+            if reason:
+                why[reason] += 1
+                rejects.append({**rec, "reason": reason})
+            else:
+                kept.append(rec)
+    top = ", ".join(f"{n} {r}" for r, n in why.most_common(3)) or "none"
+    print(f"[2/5] validate  {n_raw} -> {len(kept)} kept   rejected {len(rejects)}: {top}")
+
+    # 3. dedup: exact, near, and against everything we evaluate on
+    evals = [json.loads(line)["ticket"] for f in ("anchors.jsonl", "policy_qa.jsonl")
+             for line in (EVAL / f).read_text().splitlines() if line.strip()]
+    eval_sh = [shingles(e) for e in evals]
+    seen_hash: set[str] = set()
+    out, dup = [], Counter()
+    sh_list: list[set[str]] = []
+    for r in kept:
+        h = hashlib.sha256(norm(r["ticket"]).encode()).hexdigest()
+        if h in seen_hash:
+            dup["exact"] += 1
+            continue
+        sh = shingles(r["ticket"])
+        if any(jaccard(sh, e) >= NEAR_DUP for e in eval_sh):
+            dup["eval overlap"] += 1
+            continue
+        if any(jaccard(sh, o) >= NEAR_DUP for o in sh_list):
+            dup["near"] += 1
+            continue
+        seen_hash.add(h)
+        sh_list.append(sh)
+        out.append(r)
+    print(f"[3/5] dedup     {len(kept)} -> {len(out)}   exact {dup['exact']}, near (5-gram Jaccard >= {NEAR_DUP})"
+          f" {dup['near']}, overlap with eval tickets {dup['eval overlap']}")
+
+    # 4. split by template + (synthetic) time
+    per_t: dict[str, list[dict[str, Any]]] = {}
+    for r in out:
+        per_t.setdefault(r["template"], []).append(r)
+    start, span = date(2026, 1, 5), (date(2026, 9, 28) - date(2026, 1, 5)).days
+    split: dict[str, list[dict[str, Any]]] = {"train": [], "valid": [], "test": []}
+    for tid, rows in per_t.items():
+        if tid in held:
+            rows = rows[:HOLDOUT_CAP]
+        for i, r in enumerate(rows):
+            d = start + timedelta(days=round(span * (i + 0.5) / len(rows)))
+            r["created"] = d.isoformat()
+            if tid in held:
+                r["slice"] = "new type"
+                split["test"].append(r)
+            elif d.month <= 7:
+                split["train"].append(r)
+            elif d.month == 8:
+                split["valid"].append(r)
+            else:
+                r["slice"] = "seen type"
+                split["test"].append(r)
+    tr_t = {r["template"] for r in split["train"]}
+    leak_t = sum(1 for r in split["test"] if r["slice"] == "new type" and r["template"] in tr_t)
+    tr_sh = [shingles(r["ticket"]) for r in split["train"]]
+    leak_n = sum(1 for r in split["test"] if any(jaccard(shingles(r["ticket"]), o) >= NEAR_DUP for o in tr_sh))
+    new = sum(r["slice"] == "new type" for r in split["test"])
+    print(f"[4/5] split     train {len(split['train'])} (Jan-Jul)  valid {len(split['valid'])} (Aug)  "
+          f"test {len(split['test'])} (Sep: {len(split['test']) - new} seen types + {new} from {len(held)} held-out types)")
+    print(f"      leakage   held-out templates in train: {leak_t}   near-dups train/test: {leak_n}")
+
+    # 5. write: chat-format SFT files, half with retrieved policy context
+    for name in ("train", "valid"):
+        rows = split[name]
+        ctx = rag.retrieve([r["ticket"] for r in rows])
+        with (SFT / f"{name}.jsonl").open("w") as f:
+            for r, ps in zip(rows, ctx):
+                use_ctx = int(hashlib.sha256(r["id"].encode()).hexdigest(), 16) % 2 == 0
+                user = f"Ticket: {r['ticket']}"
+                if use_ctx:
+                    user = rag.context_block(ps) + "\n\n" + user
+                target = envelope(r["category"], r["priority"], r["team"], r["reply"], r["policy_refs"])
+                f.write(json.dumps({"messages": [{"role": "system", "content": SHORT},
+                                                 {"role": "user", "content": user},
+                                                 {"role": "assistant", "content": target}]}, ensure_ascii=False) + "\n")
+    with (GEN / "test.jsonl").open("w") as f:
+        for r in split["test"]:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with (GEN / "tickets.jsonl").open("w") as f:
+        for name, rows in split.items():
+            for r in rows:
+                f.write(json.dumps({**r, "split": name}, ensure_ascii=False) + "\n")
+    with (GEN / "rejects.jsonl").open("w") as f:
+        for r in rejects:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    report = {"raw": n_raw, "validated": len(kept), "rejected": dict(why), "dedup": dict(dup), "kept": len(out),
+              "near_dup_threshold": NEAR_DUP, "split": {k: len(v) for k, v in split.items()},
+              "held_out_templates": held, "leakage": {"held_out_in_train": leak_t, "near_dups_train_test": leak_n}}
+    (GEN / "dedup_report.json").write_text(json.dumps(report, indent=2))
+    write_card(report, split)
+    print(f"[5/5] write     data/sft/train.jsonl, data/sft/valid.jsonl (chat format), data/generated/test.jsonl")
+    print(f"      data card data/generated/DATA_CARD.md   ({time.time() - t0:.0f} s)")
+    return 0
+
+
+def write_card(report: dict[str, Any], split: dict[str, list[dict[str, Any]]]) -> None:
+    s = settings()
+    cats = Counter(r["category"] for r in split["train"])
+    card = f"""# Data card: Acme triage SFT set
+
+- **What**: synthetic help-desk tickets for the fictional Acme Corp, each with a triage envelope
+  (category, priority, team, reply, policy_refs). Built by `make data` ({date.today().isoformat()}).
+- **Source**: {len(load_templates())} hand-written seed templates (`data/seeds.yaml`; labels written by a person) and
+  variations written by `{s.teacher_model}` on the NVIDIA API. Replies follow the Acme policies in `policies/`.
+  No real people, customers or tickets. Synthetic timestamps (used only for the time split).
+- **Licences / terms**: base model `{s.base_model}`: Apache-2.0 (check the current licence on its model card).
+  Teacher `{s.teacher_model}`: Apache-2.0 open weights, used here through the NVIDIA API; check the API's terms of
+  use for generated data before you ship a model trained on it. Policies and seeds: written for this repo.
+- **Filters**: {report['raw']} generated, {sum(report['rejected'].values())} rejected by validators
+  ({', '.join(f'{k}: {v}' for k, v in report['rejected'].items()) or 'none'}), dedup removed
+  {', '.join(f'{k}: {v}' for k, v in report['dedup'].items()) or 'none'} (near-dup = character 5-gram Jaccard >= {report['near_dup_threshold']}).
+- **Split**: train {report['split']['train']} / valid {report['split']['valid']} / test {report['split']['test']}.
+  By template ({len(report['held_out_templates'])} held-out templates, test only: {', '.join(report['held_out_templates'])})
+  and by time (Jan-Jul train, Aug valid, Sep test). Leakage checks: {report['leakage']}.
+- **Train categories**: {', '.join(f'{k} {v}' for k, v in sorted(cats.items()))}.
+- **Format**: chat JSONL (system / user / assistant). Loss on the assistant turn only (mask_prompt).
+  Half of the examples include retrieved policy excerpts in the user turn.
+- **Known limits**: synthetic tickets are cleaner and more uniform than real ones; one teacher model means
+  one writing style. Keep a real-ticket test set before trusting these numbers in production.
+"""
+    (GEN / "DATA_CARD.md").write_text(card)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,42 @@
+"""Check the setup: Python, packages, the API key (masked) and one live ping per model.
+
+    python scripts/check_env.py
+The key is read from .env (or the environment) and only ever printed masked.
+"""
+from __future__ import annotations
+
+import platform
+import sys
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from acme_prompt_kit import config  # noqa: E402
+from acme_prompt_kit.client import chat  # noqa: E402
+
+
+def masked(key: str) -> str:
+    return key[:6] + "****…****" if len(key) > 12 else "****"
+
+
+def main() -> None:
+    print(f"python {platform.python_version()} · " + " · ".join(
+        f"{p} {version(p)}" for p in ("openai", "pydantic", "jinja2", "tenacity", "rich")))
+    try:
+        key = config.api_key()
+    except config.MissingKey as e:
+        raise SystemExit(f"NVIDIA_API_KEY: missing ({e})")
+    print(f"NVIDIA_API_KEY: {masked(key)} (from {'.env' if (config.ROOT / '.env').exists() else 'the environment'})")
+    print(f"endpoint: {config.BASE_URL}")
+    for model, params in [(config.PRIMARY_MODEL, {"reasoning_effort": "low"}),
+                          (config.FALLBACK_MODEL, {"chat_template_kwargs": {"enable_thinking": False}})]:
+        t0 = time.perf_counter()
+        r = chat([{"role": "user", "content": "Reply with the word pong."}], model=model,
+                 params={"temperature": 0, "max_tokens": 256, **params})
+        print(f"ping {model}: {r.content!r} in {time.perf_counter() - t0:.1f} s")
+
+
+if __name__ == "__main__":
+    main()

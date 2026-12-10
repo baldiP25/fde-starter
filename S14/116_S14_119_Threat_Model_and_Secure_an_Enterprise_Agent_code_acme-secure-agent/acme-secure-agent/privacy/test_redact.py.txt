@@ -1,0 +1,53 @@
+"""Offline checks for redact.py (synthetic values only).   python -m pytest -q privacy/test_redact.py"""
+import logging
+
+from privacy.redact import GermanIbanRecognizer, Redactor, RedactingFilter, detect, mask, normalise
+
+IBAN = "DE89 3704 0044 0532 0130 00"
+
+
+def test_iban_mod97():
+    r = GermanIbanRecognizer()
+    assert r.validate_result(IBAN)
+    assert not r.validate_result("DE89 3704 0044 0532 0130 01")      # one digit off -> rejected
+
+
+def test_custom_recognizers_fire():
+    found = {r.entity_type for r in detect(
+        "Jonas Weber (ACME-204518), Lindenstraße 12, 10969 Berlin, Steuer-ID 86095742719", "en", "allowlist")}
+    assert {"ACME_EMPLOYEE_ID", "STREET_ADDRESS", "DE_TAX_ID"} <= found
+
+
+def test_allow_list_keeps_business_facts():
+    s = "Per HR Handbook 2026 page 14, Germany gives 16 weeks."
+    assert Redactor("allowlist").pseudonymise(s) == s
+
+
+def test_vault_consistent_and_role_gated():
+    red = Redactor("allowlist")
+    a = red.pseudonymise(f"Jonas Weber, IBAN {IBAN}.")
+    b = red.pseudonymise("Did Jonas Weber sign?")
+    assert "<PERSON_1>" in a and "<PERSON_1>" in b and IBAN not in a
+    assert red.reidentify(a, "hr") == f"Jonas Weber, IBAN {IBAN}."
+    assert red.reidentify(a, "all-employees") == a
+
+
+def test_log_filter(tmp_path):
+    log = logging.getLogger("t")
+    h = logging.FileHandler(tmp_path / "t.log")
+    h.addFilter(RedactingFilter(Redactor("allowlist")))
+    log.addHandler(h)
+    log.warning("prompt=%s", f"pay Jonas Weber {IBAN}")
+    h.close()
+    body = (tmp_path / "t.log").read_text()
+    assert "Jonas" not in body and IBAN not in body and "<IBAN_1>" in body
+
+
+def test_mask_keeps_last_four():
+    assert mask(IBAN) == "**** **** **** **** **30 00"
+
+
+def test_normalise_narrow_spaces_before_detection():
+    s = "IBAN DE89\u202f3704\u202f0044\u202f0532\u202f0130\u202f00"
+    assert normalise(s) == "IBAN " + IBAN
+    assert "<IBAN_1>" in Redactor("allowlist").pseudonymise(s)

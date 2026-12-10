@@ -1,0 +1,43 @@
+"""Try one golden case against the real model and print the reply.
+
+    python -m acme_prompt_kit.try_case lena                 # answer_with_citations 1.0.0
+    python -m acme_prompt_kit.try_case alice --version 1.0.0 --show-prompt
+"""
+from __future__ import annotations
+
+import argparse
+
+from .checks import grade
+from .client import chat
+from . import registry
+from .render import case_documents, load_golden
+
+TASK = "answer_with_citations"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case")
+    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--show-prompt", action="store_true")
+    a = ap.parse_args()
+    golden = load_golden(TASK)
+    case = next((c for c in golden["cases"] if c["id"] == a.case), None)
+    if case is None:
+        raise SystemExit(f"unknown case {a.case!r}; cases: {', '.join(c['id'] for c in golden['cases'])}")
+    p = registry.load(f"{TASK}@{a.version}", allow_draft=True)   # trying a draft is fine; serving one is not
+    messages = registry.render(p, question=case["question"], documents=case_documents(golden, case), today=golden["today"])
+    if a.show_prompt:
+        for m in messages:
+            print(f"--- {m['role']}\n{m['content']}")
+        print("---")
+    r = chat(messages, model=p.model, params=p.params)
+    print(f"{p.ref}{'' if p.released else ' (draft)'} · {case['id']} · {r.model} · {r.latency_s:.1f} s · "
+          f"{r.prompt_tokens} + {r.completion_tokens} tokens")
+    print(r.content)
+    checks = grade(r.content, case["expect"])
+    print("checks: " + "  ".join(f"{k} {'✓' if ok else '✗'}" for k, ok in checks.items()))
+
+
+if __name__ == "__main__":
+    main()

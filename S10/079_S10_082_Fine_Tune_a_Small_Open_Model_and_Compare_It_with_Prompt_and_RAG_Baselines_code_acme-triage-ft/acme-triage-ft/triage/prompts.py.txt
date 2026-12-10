@@ -1,0 +1,70 @@
+"""Prompts for every configuration.
+
+LONG  the full instructions: schema, taxonomy, priority guide, house style and the policy
+      catalogue. The prompt-only, RAG and hosted configurations need all of it.
+SHORT one sentence. The fine-tuned model learned the rest from its training examples, so it
+      can run with a much shorter prompt (fewer tokens per ticket = lower latency).
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from triage.rag import Passage, context_block
+from triage.schema import CATEGORIES, TEAMS, catalogue, envelope
+
+SHORT = "You are Acme's help-desk triage assistant. Answer with the triage JSON envelope."
+
+
+def long_prompt() -> str:
+    return f"""You are Acme's help-desk triage assistant. Read the ticket and answer with ONE JSON object and nothing else:
+{{"category": "...", "priority": "...", "team": "...", "reply": "...", "policy_refs": ["..."]}}
+
+category: one of {", ".join(CATEGORIES)}
+priority: P1 = outage, customer impact, many people blocked, or an active security or data incident
+          P2 = one person or team blocked with a deadline, or an at-risk account or device
+          P3 = degraded or routine request, a workaround exists
+          P4 = a question only, nothing is broken
+team: one of {", ".join(TEAMS)}
+policy_refs: the IDs from the catalogue below that your reply relies on
+reply: Acme house style: at most 3 short sentences, polite and specific, tell the person the next step,
+       mention the policy ID in parentheses, never invent facts that are not in a policy.
+
+Policy catalogue:
+{catalogue()}"""
+
+
+# Four hand-written examples (from training templates only; never from the test set).
+SHOTS: list[tuple[str, str]] = [
+    ("since the windows update this morning the vpn just spins and times out, i have a client call at 11",
+     envelope("network", "P2", "IT-Network",
+              "Sorry about that. Please reinstall the Acme VPN client 6.2 from Self-Service, which fixes most "
+              "failures after an update (NET-VPN-03). If it still fails, reply with the client log and we'll call you.",
+              ["NET-VPN-03"])),
+    ("my September payslip is missing the overtime I did in August",
+     envelope("hr", "P3", "Payroll",
+              "Thanks for flagging this. Payroll will correct missing overtime in the next monthly run "
+              "(HR-PAY-07). Please reply with the dates and hours so we can check them.",
+              ["HR-PAY-07"])),
+    ("E-4012 errors all over checkout since 14:05, support is getting calls from merchants",
+     envelope("payments", "P1", "Payments-OnCall",
+              "We're paging the Payments on-call engineer now. E-4012 is an issuer timeout; above 5% for 5 minutes "
+              "we switch to the backup acquirer (PAY-RB-4012).",
+              ["PAY-RB-4012"])),
+    ("What's the per diem for a full day in France?",
+     envelope("travel", "P4", "Travel-Desk",
+              "The full-day per diem in France is 40 euros (TRV-01). Claim it in the expense tool within 30 days.",
+              ["TRV-01"])),
+]
+
+
+def messages(ticket: str, *, style: str = "long", shots: int = 0,
+             context: list[Passage] | None = None) -> list[dict[str, Any]]:
+    system = long_prompt() if style == "long" else SHORT
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": system}]
+    for q, a in SHOTS[:shots]:
+        msgs += [{"role": "user", "content": f"Ticket: {q}"}, {"role": "assistant", "content": a}]
+    user = f"Ticket: {ticket}"
+    if context:
+        user = context_block(context) + "\n\n" + user
+    msgs.append({"role": "user", "content": user})
+    return msgs

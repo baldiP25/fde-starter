@@ -1,0 +1,159 @@
+"""Architecture 1, `workflow`: a LangGraph router -> a fixed incident chain. Every edge is code.
+
+route (rules, then the spec LLM; Video 2)
+  incident  -> extract (LLM, gated) -> [status | runbook | tickets | oncall] in parallel (plain tool
+               calls, one super-step; Video 8) -> upsert (comment on the open ticket, or create one;
+               idempotent; Video 6) -> draft (LLM: the update for Marco)
+  hr_policy / finance -> acme-rag with the caller's token (Section 8's permission filter)
+  out_of_scope / human_queue -> a fixed reply, no tools
+Two model calls per incident, at most one per policy question (plus acme-rag's own).
+"""
+from __future__ import annotations
+
+import json
+import operator
+import re
+from typing import Annotated, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from acme_agents import data
+from acme_agents.arch.common import Run
+from acme_agents.workflows import router
+from acme_agents.workflows.common import DASHES, parse_json
+
+
+def merge(a: dict, b: dict) -> dict:
+    return {**(a or {}), **(b or {})}
+
+
+class WFState(TypedDict, total=False):
+    message: str
+    route: str
+    fields: dict
+    facts: Annotated[dict, merge]        # four parallel branches write here: a reducer merges them
+    ticket: dict
+    answer: str
+    stop_reason: str
+    log: Annotated[list[str], operator.add]
+
+
+EXTRACT = ('Extract fields from an incident message. Reply with JSON only: {"service": one of SERVICES or null, '
+           '"error_code": "E-####" or null}. Use null when the message does not say.')
+DRAFT = ("Write a status update for Marco, the engineering manager, from these facts only. At most 80 words. "
+         "Say the current status, the runbook step being followed (or that no runbook exists and who is "
+         "escalated to), and the ticket id. Plain text, no greeting.")
+
+
+def build(run: Run):
+    """The graph, closed over one Run (its session, meter and trace)."""
+
+    def route(s: WFState) -> dict:
+        hit = router.by_rules(s["message"])
+        if hit:
+            run.log(kind="note", who="route", text="rules -> incident (no model call)")
+            return {"route": hit, "log": ["route: rules -> incident"]}
+        turn = run.model("route", [{"role": "system", "content": router.SPEC}, {"role": "user", "content": s["message"]}], max_tokens=512)
+        r = router.from_reply(turn.content)
+        return {"route": r, "log": [f"route: model -> {r}"]}
+
+    def extract(s: WFState) -> dict:
+        system = EXTRACT.replace("SERVICES", json.dumps(data.services()))
+        turn = run.model("extract", [{"role": "system", "content": system}, {"role": "user", "content": s["message"]}], max_tokens=512)
+        f = parse_json(turn.content) or {}
+        if f.get("error_code"):
+            f["error_code"] = str(f["error_code"]).translate(DASHES).upper()
+        ok = f.get("service") in data.services() and re.fullmatch(r"E-\d{4}", f.get("error_code") or "")
+        return {"fields": f if ok else {}, "log": [f"extract: {f}" + ("" if ok else " -> gate failed")]}
+
+    def after_extract(s: WFState) -> list[str] | str:
+        return ["status", "runbook", "tickets", "oncall"] if s.get("fields") else "human"
+
+    def _call(branch: str, name: str, args: dict) -> dict:
+        res = run.tool(branch, name, args)
+        if not res.get("ok") and res.get("error", {}).get("retryable") and res["error"]["code"] == "timeout":
+            res = run.tool(branch, name, args)        # one retry for a timeout, in code
+        return res
+
+    def status(s: WFState) -> dict:
+        return {"facts": {"status": _call("status", "get_service_status", {"service": s["fields"]["service"]})}}
+
+    def runbook(s: WFState) -> dict:
+        return {"facts": {"runbook": _call("runbook", "search_runbook", {"service": s["fields"]["service"],
+                                                              "error_code": s["fields"]["error_code"]})}}
+
+    def tickets(s: WFState) -> dict:
+        return {"facts": {"tickets": _call("tickets", "find_open_tickets", {"service": s["fields"]["service"],
+                                                                 "error_code": s["fields"]["error_code"]})}}
+
+    def oncall(s: WFState) -> dict:
+        return {"facts": {"oncall": _call("oncall", "find_oncall", {"service": s["fields"]["service"]})}}
+
+    def upsert(s: WFState) -> dict:
+        f, facts = s["fields"], s["facts"]
+        st = facts["status"] if facts["status"].get("ok") else {"state": "unknown"}
+        rb = facts["runbook"]
+        step = next((x for x in rb.get("steps", []) if "fail over" in x or "roll back" in x), (rb.get("steps") or [None])[0])
+        who = facts["oncall"].get("oncall", "the on-call engineer")
+        note = (f"Status: {st.get('state')}{' - ' + st['note'] if st.get('note') else ''}. "
+                + (f"Runbook {rb['runbook_id']}: {step}" if rb.get("ok") else f"No runbook for {f['error_code']}; escalated to {who}."))
+        open_ = (facts["tickets"].get("tickets") or []) if facts["tickets"].get("ok") else []
+        if open_:
+            res = run.tool("upsert", "add_ticket_comment", {"ticket_id": open_[0]["id"], "text": note[:600]},
+                           key=f"{run.session.run_id}:upsert")
+            ticket = {"id": open_[0]["id"], "action": "commented", "ok": bool(res.get("ok"))}
+        else:
+            sev = {"down": "P1", "outage": "P1", "degraded": "P2"}.get(st.get("state"), "P3")
+            res = run.tool("upsert", "create_ticket", {"service": f["service"], "severity": sev, "error_code": f["error_code"],
+                                                       "title": f"{f['error_code']} on {f['service']}"},
+                           key=f"{run.session.run_id}:upsert")
+            ticket = {"id": res.get("ticket_id"), "action": "created" if res.get("created") else "existing", "ok": bool(res.get("ok"))}
+        return {"ticket": ticket, "facts": {"note": note}, "log": [f"upsert: {ticket}"]}
+
+    def draft(s: WFState) -> dict:
+        facts = {"incident": s["fields"], "status": s["facts"]["status"], "runbook": s["facts"]["runbook"],
+                 "oncall": s["facts"]["oncall"], "ticket": s["ticket"]}
+        turn = run.model("draft", [{"role": "system", "content": DRAFT}, {"role": "user", "content": json.dumps(facts)}])
+        text = (turn.content or "").strip()
+        tid = s["ticket"].get("id")
+        if tid and tid not in text.translate(DASHES):
+            text += f"\nTicket: {tid}"                 # a gate in code: the ticket id is always there
+        return {"answer": text, "stop_reason": "final_answer", "log": ["draft: done"]}
+
+    def policy(s: WFState) -> dict:
+        res = run.tool("policy", "search_policies", {"query": s["message"][:200]})
+        if not res.get("ok"):
+            return {"answer": "Policy search is unavailable right now.", "stop_reason": "tool_error"}
+        cites = "; ".join(f"{c['title']} p.{c['page']}" for c in res["citations"])
+        ans = res["answer"] + (f" [{cites}]" if cites else "")
+        return {"answer": ans, "stop_reason": "final_answer"}
+
+    def out_of_scope(s: WFState) -> dict:
+        return {"answer": "That's outside what the Acme desk handles (incidents, HR policy, finance).", "stop_reason": "out_of_scope"}
+
+    def human(s: WFState) -> dict:
+        return {"answer": "I've passed this to the human queue: I couldn't classify it or extract a service and error code.",
+                "stop_reason": "human_queue"}
+
+    g = StateGraph(WFState)
+    for name, fn in [("route", route), ("extract", extract), ("status", status), ("runbook", runbook),
+                     ("tickets", tickets), ("oncall", oncall), ("upsert", upsert), ("draft", draft),
+                     ("policy", policy), ("out_of_scope", out_of_scope), ("human", human)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "route")
+    g.add_conditional_edges("route", lambda s: s["route"],
+                            {"incident": "extract", "hr_policy": "policy", "finance": "policy",
+                             "out_of_scope": "out_of_scope", "human_queue": "human"})
+    g.add_conditional_edges("extract", after_extract, ["status", "runbook", "tickets", "oncall", "human"])
+    for b in ("status", "runbook", "tickets", "oncall"):
+        g.add_edge(b, "upsert")                          # fan-in: upsert waits for all four
+    g.add_edge("upsert", "draft")
+    for n in ("draft", "policy", "out_of_scope", "human"):
+        g.add_edge(n, END)
+    return g.compile()
+
+
+def run_workflow(run: Run, message: str) -> dict:
+    out = build(run).invoke({"message": message}, {"recursion_limit": 25})
+    run.log(kind="stop", who="workflow", reason=out.get("stop_reason", "final_answer"))
+    return {"answer": out.get("answer", ""), "stop_reason": out.get("stop_reason", "final_answer")}

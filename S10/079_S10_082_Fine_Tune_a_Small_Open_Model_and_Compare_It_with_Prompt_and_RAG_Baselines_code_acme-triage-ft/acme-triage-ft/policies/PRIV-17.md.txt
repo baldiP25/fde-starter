@@ -1,0 +1,9 @@
+id: PRIV-17
+title: GDPR Article 17: erasure requests
+owner: Privacy-Office
+
+## What to do
+Do not delete records yourself. Forward the request to privacy@acme.example within two business days. The Privacy Office logs it, verifies the requester and searches CRM, billing, support tickets, analytics and marketing lists.
+
+## Deadlines and exceptions
+Acme replies within one month of receipt; complex requests can be extended by two further months. Invoices and tax records are kept for ten years by law, even after an erasure request.

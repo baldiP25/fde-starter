@@ -1,0 +1,43 @@
+"""Part 2: finite-difference gradient checking.
+
+Central difference:   (f(x + h) - f(x - h)) / 2h     truncation error O(h^2)
+One-sided difference: (f(x + h) - f(x)) / h           truncation error O(h)
+Compare with RELATIVE error |a - n| / max(|a|, |n|, floor): an absolute tolerance means something
+different for a gradient of 10 and a gradient of 1e-5. Run checks in float64 (float32's machine
+epsilon is about 1.2e-7, so the round-off term e/h swamps everything).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass
+class GradCheckResult:
+    max_rel_error: float
+    worst_index: int
+    n_checked: int
+    tol: float
+    passed: bool
+
+
+def numerical_grad(f, x, eps: float = 1e-6, method: str = "central"):
+    """Finite-difference gradient of scalar f at the 1-D float array x. Does not modify x (restores each entry)."""
+    # TODO 5: for every index i, nudge x[i] by +eps (and -eps for "central"), evaluate f, restore x[i].
+    #   method "central": (f(x+h) - f(x-h)) / (2h);  method "forward": (f(x+h) - f(x)) / h.
+    #   Raise ValueError for any other method.
+    raise NotImplementedError("TODO 5: numerical_grad")
+
+
+def rel_error(a, b, floor: float = 1e-8):
+    """Element-wise |a - b| / max(|a|, |b|, floor). The floor stops two near-zero numbers looking 'wrong'."""
+    # TODO 6: return the element-wise relative error (an array, same shape as a).
+    raise NotImplementedError("TODO 6: rel_error")
+
+
+def grad_check(f, x, analytic_grad, eps: float = 1e-6, tol: float = 1e-6, method: str = "central") -> GradCheckResult:
+    """Compare analytic_grad with numerical_grad(f, x) by max relative error; passed = max error <= tol."""
+    # TODO 7: compute the numerical gradient, the relative error per element, and fill GradCheckResult.
+    raise NotImplementedError("TODO 7: grad_check")

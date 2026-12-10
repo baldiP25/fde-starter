@@ -1,0 +1,242 @@
+"""Context engineering (Section 7 Video 6): write, select, compress and isolate, behind one builder.
+
+    ctx = ContextBuilder(budget={"system": 600, "tools": 1500, "evidence": 2500, "history": 1500})
+    ctx.tools_for(route="payments-oncall")      # only the routed intent's tools
+    ctx.allow(user_groups)                      # permission filter hook: passages are dropped, not hidden
+    ctx.add_passages(hits)                      # "#142 10:26 Mei (SRE): ..." ids kept
+    ctx.add_history(msgs, keep_last=20, summary=rolling_summary)
+    messages = ctx.build(question)              # stable prefix -> tagged evidence -> question last
+
+Token counts are an estimate (about 4 characters per token, no tokenizer download); the API's
+`usage` gives the real numbers. Over-budget evidence/history is trimmed (lowest-ranked passages,
+oldest verbatim messages first); an over-budget system prompt or tool list is refused.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+
+from .config import ROOT
+
+SYSTEM = (
+    "You are Acme's incident assistant for the payments on-call team.\n"
+    "Answer the question using only the incident-channel material provided by the user. "
+    "Messages are shown as '#<id> <time> <author>: <text>'. "
+    "If a later message corrects or supersedes an earlier one, the later one wins.\n"
+    "Answer in one or two sentences and cite the message ids you relied on, like [#12]. "
+    "If the material does not contain the answer, say so."
+)
+
+# Tool definitions per routed intent (illustrative names; the shapes are OpenAI-style function tools).
+TOOLS = {
+    "payments-oncall": [
+        {"type": "function", "function": {"name": "runbook_lookup", "description": "Look up the runbook step for an error code.",
+                                          "parameters": {"type": "object", "properties": {"error_code": {"type": "string"}},
+                                                         "required": ["error_code"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "page_oncall", "description": "Page the payments on-call engineer.",
+                                          "parameters": {"type": "object", "properties": {"summary": {"type": "string"}},
+                                                         "required": ["summary"], "additionalProperties": False}}},
+    ],
+    "hr": [
+        {"type": "function", "function": {"name": "hr_policy_search", "description": "Search the HR handbook.",
+                                          "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                                                         "required": ["query"], "additionalProperties": False}}},
+    ],
+    "it": [], "finance": [], "out_of_scope": [],
+}
+
+
+class BudgetExceeded(ValueError):
+    pass
+
+
+def estimate_tokens(text: str) -> int:
+    return math.ceil(len(text) / 4)
+
+
+def fmt(m: dict) -> str:
+    """One passage or chat message with its source id kept verbatim: '#142 10:26 Mei (SRE): ...'."""
+    if "time" in m and "author" in m:
+        return f"#{m['id']} {m['time']} {m['author']}: {m['text']}"
+    return f"[{m['id']}] {m['text']}"
+
+
+@dataclass
+class ContextBuilder:
+    budget: dict
+    system: str = SYSTEM
+    tokens: object = estimate_tokens
+    tools: list = field(default_factory=list)
+    sections: list = field(default_factory=list)       # (label, text) in build order
+    dropped: dict = field(default_factory=lambda: {"permission": [], "budget": []})
+    _groups: set | None = None
+
+    def __post_init__(self) -> None:
+        if self.tokens(self.system) > self.budget.get("system", 10**9):
+            raise BudgetExceeded(f"system prompt is {self.tokens(self.system)} tokens > budget {self.budget['system']}")
+
+    # ---- select: tools by route, permissions, passages
+    def tools_for(self, route: str) -> list:
+        tools = TOOLS.get(route, [])
+        size = self.tokens(json.dumps(tools))
+        if size > self.budget.get("tools", 10**9):
+            raise BudgetExceeded(f"tools for {route} are {size} tokens > budget {self.budget['tools']}")
+        self.tools = tools
+        return tools
+
+    def allow(self, groups) -> "ContextBuilder":
+        self._groups = set(groups)
+        return self
+
+    def _permitted(self, p: dict) -> bool:
+        if self._groups is None:
+            return True
+        acl = set(p.get("acl", ["all-employees"]))  # no ACL on a passage = the all-employees default
+        return bool(acl & self._groups)
+
+    def add_passages(self, hits: list[dict], label: str = "evidence", keep_order: bool = False) -> list[dict]:
+        """hits in rank order (best first). Passages the user may not see are dropped before rendering;
+        then the best passages that fit the evidence budget are kept (in thread order if keep_order)."""
+        allowed = [p for p in hits if self._permitted(p)]
+        self.dropped["permission"] += [p for p in hits if not self._permitted(p)]
+        kept, used, cap = [], 0, self.budget.get("evidence", 10**9)
+        for p in allowed:
+            t = self.tokens(fmt(p)) + 1
+            if used + t > cap:
+                self.dropped["budget"].append(p)
+                continue
+            kept.append(p)
+            used += t
+        if keep_order:
+            kept.sort(key=lambda p: p["id"])
+        self.sections.append((label, "\n".join(fmt(p) for p in kept)))
+        return kept
+
+    # ---- compress / write: history as summary or state + the last k verbatim
+    def add_history(self, msgs: list[dict], keep_last: int = 20, summary: str | None = None,
+                    state: dict | None = None, label: str = "incident_state") -> None:
+        """Older messages become a rolling summary (compress) or a structured state (write), built
+        elsewhere and passed in; the last `keep_last` messages stay verbatim (ids, times, numbers)."""
+        cut = len(msgs) - keep_last
+        older, recent = list(msgs[:cut]), list(msgs[cut:])
+        cap = self.budget.get("history", 10**9)
+        while recent and self.tokens(self._history_text(older, recent, summary, state)) > cap:
+            self.dropped["budget"].append(recent.pop(0))  # oldest verbatim message goes first
+        self.sections.append((label, self._history_text(older, recent, summary, state)))
+
+    @staticmethod
+    def _history_text(older, recent, summary, state) -> str:
+        last = f"Last {len(recent)} messages verbatim:\n" + "\n".join(fmt(m) for m in recent)
+        if state is not None:
+            upto = older[-1]["id"] if older else 0
+            return (f"Incident state (structured, kept up to date through message #{upto}):\n"
+                    f"{json.dumps(state, ensure_ascii=False)}\n\n{last}")
+        if summary is not None:
+            return f"Running summary of messages #1-#{older[-1]['id'] if older else 0}:\n{summary}\n\n{last}"
+        return last
+
+    def add_section(self, label: str, text: str) -> None:
+        """Any other delimited block, e.g. sub-agent notes (isolate)."""
+        self.sections.append((label, text))
+
+    # ---- build: stable prefix first, dynamic content next, the question last
+    def build(self, question: str) -> list[dict]:
+        body = "\n\n".join(f"<{label}>\n{text}\n</{label}>" for label, text in self.sections)
+        return [{"role": "system", "content": self.system},
+                {"role": "user", "content": f"{body}\n\nQuestion: {question}"}]
+
+    def report(self) -> dict:
+        return {"system": self.tokens(self.system), "tools": self.tokens(json.dumps(self.tools)) if self.tools else 0,
+                **{label: self.tokens(text) for label, text in self.sections},
+                "dropped_permission": len(self.dropped["permission"]), "dropped_budget": len(self.dropped["budget"])}
+
+
+# ------------------------------------------------------------------ select: BM25 over messages
+TOK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)?")
+STOP = set("the a an of to in on at is are was were be for and or what which who when how did do does right now "
+           "it this that with from by as i you we".split())
+
+
+def _stem(w: str) -> str:
+    return w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+
+
+def _toks(s: str) -> list[str]:
+    return [_stem(w) for w in TOK.findall(s.lower()) if w not in STOP]
+
+
+def bm25_rank(messages: list[dict], query: str, k: int = 20, k1: float = 1.2, b: float = 0.75) -> list[int]:
+    """Indices of the k best-matching messages, best first."""
+    docs = [_toks(m.get("author", "") + " " + m["text"]) for m in messages]
+    avg = sum(map(len, docs)) / len(docs)
+    df = Counter(w for d in docs for w in set(d))
+    n, q, scores = len(docs), _toks(query), []
+    for i, d in enumerate(docs):
+        tf, s = Counter(d), 0.0
+        for w in q:
+            if w in tf:
+                idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+                s += idf * tf[w] * (k1 + 1) / (tf[w] + k1 * (1 - b + b * len(d) / avg))
+        if s > 0:
+            scores.append((s, i))
+    return [i for _, i in sorted(scores, key=lambda x: (-x[0], x[1]))[:k]]
+
+
+# ------------------------------------------------------------------ compress / write / isolate prompts
+SUMMARY_SYSTEM = (
+    "You maintain the running summary of an incident channel. Update the summary with the new messages. "
+    "Keep times, error codes, severities, names, numbers and message ids verbatim, like [#12]. "
+    "When a new message corrects or supersedes an earlier fact, replace the old fact and say it was superseded. "
+    "Drop chatter. Return only the updated summary, at most 180 words."
+)
+STATE_TEMPLATE = {
+    "started_at": {"value": None, "source": None},
+    "affected": {"value": None, "source": None},
+    "severity": {"value": None, "source": None},
+    "incident_commander": {"value": None, "source": None},
+    "timeline": [{"time": "HH:MM", "event": "...", "source": "#id"}],
+    "hypotheses": [{"text": "...", "status": "open | ruled out | confirmed", "source": "#id"}],
+    "mitigations": [{"time": "HH:MM", "action": "...", "effect": "...", "source": "#id"}],
+}
+STATE_SYSTEM = (
+    "You maintain the structured state of an incident as JSON with exactly these keys:\n"
+    + json.dumps(STATE_TEMPLATE) + "\n"
+    "Update the state with the new messages. Every value carries the message id it came from (\"#12\"). "
+    "When a message corrects or supersedes a field, overwrite the field with the newer value and source. "
+    "Keep the timeline to the 12 most important events. Ignore chatter and repeated alerts. Return only the JSON."
+)
+SUB_SYSTEM = (
+    "You are a sub-agent reading one slice of an incident channel. Extract only the facts that help answer the "
+    "question, with their times and message ids like [#12]. Mention corrections or superseded facts. "
+    "If nothing in this slice is relevant, reply exactly: NONE. At most 60 words."
+)
+SUB_EVIDENCE_SYSTEM = (
+    "You are a sub-agent reading one slice of a longer incident channel; other slices are read by others, so do not "
+    "conclude anything. Copy verbatim the messages in this slice (at most 3) that state facts about the question, "
+    "each on its own line with its id and time. If none do, reply exactly: NONE."
+)
+
+
+def summary_messages(prev_summary: str, chunk: list[dict]) -> list[dict]:
+    body = "\n".join(fmt(m) for m in chunk)
+    return [{"role": "system", "content": SUMMARY_SYSTEM},
+            {"role": "user", "content": f"<summary_so_far>\n{prev_summary or '(empty)'}\n</summary_so_far>\n\n<new_messages>\n{body}\n</new_messages>"}]
+
+
+def state_messages(state: dict | None, chunk: list[dict]) -> list[dict]:
+    body = "\n".join(fmt(m) for m in chunk)
+    return [{"role": "system", "content": STATE_SYSTEM},
+            {"role": "user", "content": f"<state_so_far>\n{json.dumps(state) if state else '(empty)'}\n</state_so_far>\n\n<new_messages>\n{body}\n</new_messages>"}]
+
+
+def sub_messages(chunk: list[dict], question: str, evidence: bool = False) -> list[dict]:
+    body = "\n".join(fmt(m) for m in chunk)
+    return [{"role": "system", "content": SUB_EVIDENCE_SYSTEM if evidence else SUB_SYSTEM},
+            {"role": "user", "content": f"<slice first='#{chunk[0]['id']}' last='#{chunk[-1]['id']}'>\n{body}\n</slice>\n\nQuestion: {question}"}]
+
+
+def load_thread() -> dict:
+    return json.loads((ROOT / "fixtures" / "incident_thread.json").read_text())

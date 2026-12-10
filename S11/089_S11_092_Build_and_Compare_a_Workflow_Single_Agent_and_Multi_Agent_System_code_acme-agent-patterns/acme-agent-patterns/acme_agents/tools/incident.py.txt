@@ -1,0 +1,113 @@
+"""Read-only tools of the Acme Incident Desk (Section 11, Video 6). All Acme data is fictional.
+
+find_oncall · search_runbook · get_service_status · find_open_tickets · search_policies · get_operating_margin
+"""
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import Field
+
+from acme_agents import data, rag_client
+from acme_agents.tools.registry import Session, Strict, ToolError, ok, tool
+
+Service = Literal[tuple(data.services())]   # an enum of the repo's services, from data/oncall.yaml
+ErrorCode = Field(pattern=r"^E-\d{4}$", description="Error code like E-4012 (letter E, hyphen, four digits)")
+MARGINS = {("Q3", 2026): 18.4, ("Q2", 2026): 16.9}   # finance-only; the same figures as acme-rag's q3-report p.3
+
+
+def _fault(ctx: Session, name: str) -> None:
+    """Bench variants: a tool that times out once (the retry should then succeed)."""
+    left = ctx.overrides.get("timeout_once", {})
+    if left.get(name):
+        left[name] -= 1
+        raise ToolError("timeout", f"{name} did not answer within 5 s", hint="retry once", retryable=True)
+
+
+class FindOncallArgs(Strict):
+    service: Service = Field(description="Service ID, e.g. payments-service")
+
+
+@tool(safety="read")
+def find_oncall(args: FindOncallArgs, ctx: Session) -> dict:
+    """Who is on call for a service right now: returns the owning team, the on-call engineer and their manager in one call. Use for 'who owns', 'who is on call', 'who do I escalate to'."""
+    _fault(ctx, "find_oncall")
+    return ok(service=args.service, **data.oncall()[args.service])
+
+
+class SearchRunbookArgs(Strict):
+    service: Service
+    error_code: str = ErrorCode
+
+
+@tool(safety="read")
+def search_runbook(args: SearchRunbookArgs, ctx: Session) -> dict:
+    """Runbook steps for one error code on one service. Use when someone asks how to fix or handle an error. Not for HR or company policies."""
+    _fault(ctx, "search_runbook")
+    rb = data.runbooks().get(args.error_code)
+    if ctx.overrides.get("runbook_empty") or not rb or rb["service"] != args.service:
+        known = sorted(c for c, r in data.runbooks().items() if r["service"] == args.service and not ctx.overrides.get("runbook_empty"))
+        raise ToolError("not_found", f"no runbook for {args.error_code} on {args.service}",
+                        hint=f"runbooks exist for: {', '.join(known) or 'none'}; escalate to the on-call engineer",
+                        retryable=False)
+    return ok(runbook_id=rb["id"], title=rb["title"], meaning=rb["meaning"], steps=rb["steps"])
+
+
+class StatusArgs(Strict):
+    service: Service
+
+
+@tool(safety="read")
+def get_service_status(args: StatusArgs, ctx: Session) -> dict:
+    """Current state of a service from the status page: operational, degraded or down, with a short note."""
+    _fault(ctx, "get_service_status")
+    st = {**data.status()[args.service], **ctx.overrides.get("status", {}).get(args.service, {})}
+    return ok(service=args.service, **{k: v for k, v in st.items() if k in ("state", "note", "error_rate_pct", "since")})
+
+
+class FindTicketsArgs(Strict):
+    service: Service
+    error_code: Optional[str] = Field(default=None, pattern=r"^E-\d{4}$", description="Optional error code filter, e.g. E-4012")
+
+
+@tool(safety="read")
+def find_open_tickets(args: FindTicketsArgs, ctx: Session) -> dict:
+    """Open incident tickets for a service, optionally for one error code. Use before creating a ticket, to avoid duplicates."""
+    _fault(ctx, "find_open_tickets")
+    rows = ctx.jira.find(args.service, args.error_code)
+    return ok(tickets=rows[:10], **({} if rows else {"note": f"no open tickets for {args.service}"
+                                                           + (f" with {args.error_code}" if args.error_code else "")}))
+
+
+class SearchPoliciesArgs(Strict):
+    query: str = Field(min_length=3, max_length=200, description="What the employee wants to know, in plain words")
+    max_results: int = Field(default=3, ge=1, le=20)
+
+
+@tool(safety="read")
+def search_policies(args: SearchPoliciesArgs, ctx: Session) -> dict:
+    """Search Acme's documents the current user may read (HR handbook, travel policy, finance reports, runbooks) via acme-rag. Returns a cited answer, or no citations when nothing the user may read matches. Not for live incident data."""
+    try:
+        res = rag_client.ask(args.query, user=ctx.user)
+    except rag_client.RagUnavailable as e:
+        raise ToolError("unavailable", str(e), hint="policy search is down; tell the user", retryable=True) from None
+    cites = [{"title": c["title"], "page": c["page"]} for c in res["citations"]][: args.max_results]
+    return ok(answer=res["answer"], citations=cites,
+              **({} if cites else {"note": "nothing found in documents this user may read"}))
+
+
+class MarginArgs(Strict):
+    quarter: Literal["Q1", "Q2", "Q3", "Q4"]
+    fiscal_year: int = Field(default=2026, ge=2020, le=2026)
+
+
+@tool(safety="read")
+def get_operating_margin(args: MarginArgs, ctx: Session) -> dict:
+    """Operating margin for one fiscal quarter, in percent. Finance-only: callers outside the finance group get a permission error."""
+    if "finance" not in data.groups(ctx.user):          # authorization lives in the tool, not the prompt
+        raise ToolError("forbidden", "finance figures are restricted to the finance group",
+                        hint="tell the user you can't share this; don't retry", retryable=False)
+    v = MARGINS.get((args.quarter, args.fiscal_year))
+    if v is None:
+        raise ToolError("not_found", f"no figure for {args.quarter} {args.fiscal_year}")
+    return ok(quarter=args.quarter, fiscal_year=args.fiscal_year, operating_margin_pct=v, source="Q3 report, p.3")

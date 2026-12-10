@@ -1,0 +1,12 @@
+id: SEC-PH-02
+title: Phishing and suspicious email
+owner: Security-Ops
+
+## Reporting
+Use the Report Phish button in Outlook, or forward the email as an attachment to phish@acme.example. Do not click links or open attachments.
+
+## If you clicked
+If you entered your password on a suspicious page, reset it immediately at id.acme.example and call Security-Ops within 1 hour. This is an active incident and is P1.
+
+## Suspicious but not clicked
+A reported email that nobody clicked is P3; Security-Ops reviews reports within 1 business day.

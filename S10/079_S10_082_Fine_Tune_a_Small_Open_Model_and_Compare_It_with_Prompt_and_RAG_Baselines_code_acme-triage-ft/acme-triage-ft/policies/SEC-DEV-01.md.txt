@@ -1,0 +1,9 @@
+id: SEC-DEV-01
+title: Lost devices and removable media
+owner: Security-Ops
+
+## Lost or stolen devices
+Report a lost or stolen laptop or phone to security@acme.example within 24 hours. Security-Ops wipes it remotely. This is P2.
+
+## Removable media
+Personal USB drives must not be used for Acme data. Found USB sticks go to the IT desk unopened.

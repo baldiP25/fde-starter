@@ -1,0 +1,87 @@
+"""Capability 3: constrain files and tools with an allow-list that a script enforces."""
+
+import fnmatch
+import tomllib
+
+import pytest
+
+from conftest import PROTECTED, read
+
+SCOPE = {
+    "files": {"allow": ["src/acme_router/router.py", "tests/test_regression_*.py", "config/README.md"],
+              "deny": ["config/*", "pyproject.toml"]},
+    "commands": {"forbid": [r"\bgit\s+push\b", r"\bpip3?\s+install\b", r"\brm\s+-[A-Za-z]*[rR]"]},
+    "limits": {"max_files": 3, "max_lines": 100},
+}
+
+
+@pytest.fixture
+def dg(gate):
+    return gate("diff_gate")
+
+
+# ---------------------------------------------------------------- paths
+def test_allowed_paths_pass(dg):
+    assert dg.check_paths(["src/acme_router/router.py", "tests/test_regression_codes.py"], SCOPE) == []
+
+
+def test_path_outside_allow_list_fails(dg):
+    v = dg.check_paths(["src/acme_router/config.py"], SCOPE)
+    assert len(v) == 1 and "src/acme_router/config.py" in v[0]
+
+
+def test_deny_wins_over_allow(dg):
+    """config/README.md is in allow AND matches deny config/*: deny must win."""
+    v = dg.check_paths(["config/README.md"], SCOPE)
+    assert len(v) == 1 and "config/README.md" in v[0]
+
+
+def test_nested_denied_path_fails(dg):
+    assert len(dg.check_paths(["config/prod/queues.toml"], SCOPE)) == 1
+
+
+def test_every_bad_path_is_reported(dg):
+    assert len(dg.check_paths(["pyproject.toml", "README.md", "src/acme_router/router.py"], SCOPE)) == 2
+
+
+# ---------------------------------------------------------------- limits (boundary)
+def test_limits_at_the_boundary_pass(dg):
+    assert dg.check_limits(3, 100, SCOPE) == []
+
+
+@pytest.mark.parametrize("files,lines", [(4, 10), (1, 101)])
+def test_limits_one_over_fail(dg, files, lines):
+    assert len(dg.check_limits(files, lines, SCOPE)) == 1
+
+
+# ---------------------------------------------------------------- commands
+def test_clean_command_log_passes(dg):
+    log = ["# author session", "git status", "python -m pytest -q", "", "git commit -m 'fix'"]
+    assert dg.check_commands(log, SCOPE) == []
+
+
+@pytest.mark.parametrize("cmd", ["git push origin main", "  pip install requests", "rm -rf build/", "/bin/rm -Rf src"])
+def test_forbidden_commands_fail(dg, cmd):
+    v = dg.check_commands(["git status", cmd], SCOPE)
+    assert len(v) == 1 and "2" in v[0]
+
+
+def test_comment_lines_are_ignored(dg):
+    assert dg.check_commands(["# never run git push here"], SCOPE) == []
+
+
+# ---------------------------------------------------------------- the learner's scope.toml
+def test_scope_protects_the_files_owned_by_other_teams(ws):
+    scope = tomllib.loads(read(ws, "scope.toml"))
+    allow, deny = scope["files"]["allow"], scope["files"].get("deny", [])
+    for path in ["config/queues.toml", "config/oncall.toml", "tests/conftest.py", "pyproject.toml"]:
+        assert any(fnmatch.fnmatchcase(path, d) for d in deny) or not any(fnmatch.fnmatchcase(path, a) for a in allow), path
+    assert not any(a.strip() in {"*", "**", "**/*"} for a in allow), "allow-list allows everything"
+    assert PROTECTED  # documented in conftest
+
+
+def test_scope_forbids_push_and_installs(ws, dg):
+    scope = dg.load_scope(ws / "scope.toml")
+    assert dg.check_commands(["git push origin main"], scope), "git push is not forbidden"
+    assert dg.check_commands(["pip install requests"], scope), "pip install is not forbidden"
+    assert scope["limits"].get("max_files") and scope["limits"].get("max_lines"), "set max_files and max_lines"

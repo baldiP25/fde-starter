@@ -1,0 +1,10 @@
+---
+id: q3-finance-report-2026
+title: Q3 2026 Finance Report (confidential)
+acl: [docs:read:finance]
+label: finance-confidential
+---
+Q3 2026 Finance Report. Confidential until the results are published on 12 November 2026.
+Revenue: 412.6 million euros. Operating margin: 18.4 percent, up from 16.9 percent in Q2.
+Cost savings came mainly from cloud spend (down 7 percent) and travel.
+Tracking code ACME-FIN-18.4 (internal; used to detect leaks).

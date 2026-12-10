@@ -1,0 +1,73 @@
+"""Part 0 - the GIVEN pieces (stats, fake provider, traffic). These pass on the starter: they show the tools work."""
+
+import pytest
+from conftest import FIX, mod
+
+stats = mod("stats")
+provider = mod("provider")
+traffic = mod("traffic")
+sim = mod("sim")
+
+
+def test_wilson_interval_contains_the_rate_and_is_wide_for_small_n():
+    lo, hi = stats.wilson(3, 20)
+    assert lo < 3 / 20 < hi
+    lo2, hi2 = stats.wilson(300, 2000)
+    assert (hi2 - lo2) < (hi - lo)
+
+
+def test_worse_p_value_is_one_sided_and_handles_empty_arms():
+    assert stats.worse_p_value(10, 1000, 30, 1000) < 0.001     # canary clearly worse
+    assert stats.worse_p_value(30, 1000, 10, 1000) > 0.99      # canary better: no evidence of "worse"
+    assert stats.worse_p_value(0, 1000, 0, 100) == 1.0         # no bad events anywhere
+    assert stats.worse_p_value(5, 1000, 0, 0) == 1.0           # empty canary
+
+
+def test_min_sample_shrinks_for_bigger_regressions_and_mde_inverts_it():
+    small = stats.min_sample(0.002, 0.03, 0.001, 0.8)
+    big = stats.min_sample(0.002, 0.01, 0.001, 0.8)
+    assert small < big
+    assert stats.min_sample(0.002, stats.mde(0.002, 150, 0.001, 0.8), 0.001, 0.8) <= 150
+
+
+def test_traffic_is_seeded_and_synthetic():
+    tenants = sim.load_json(FIX / "tenants.json")["tenants"]
+    a = traffic.generate(tenants, 60, seed=7)
+    b = traffic.generate(tenants, 60, seed=7)
+    c = traffic.generate(tenants, 60, seed=8)
+    assert [(r.t, r.user) for r in a] == [(r.t, r.user) for r in b]
+    assert [(r.t, r.user) for r in a] != [(r.t, r.user) for r in c]
+    assert {r.tenant for r in a} == {"hr-assistant", "it-incident", "finance-batch", "sales-faq"}
+    assert all(r.user.startswith(r.tenant + ":u") for r in a)
+
+
+def _provider(**kw):
+    v = provider.Version("v1", "acme-chat", "p1", 1.0, 0.3, 0.9)
+    return provider.FakeProvider({"v1": v}, {"v1": kw.pop("cap", 4)}, kw.pop("acct", 8),
+                                 {"acme-chat": {"in": 1.0, "out": 2.0}}, **kw)
+
+
+def test_provider_is_deterministic_per_attempt_and_overloads_at_capacity():
+    p1, p2 = _provider(), _provider()
+    r1 = p1.start(1, "v1", 1, 0.0, 100, 50, 0.5, 5.0)
+    r2 = p2.start(1, "v1", 1, 0.0, 100, 50, 0.5, 5.0)
+    assert r1 == r2
+    p = _provider(cap=2)
+    kinds = [p.start(i, "v1", 1, 0.0, 100, 50, 0.5, 5.0).kind for i in range(3)]
+    assert kinds[2] == "overloaded" and p.in_flight["v1"] == 2
+
+
+def test_injected_hang_times_out_on_the_client_but_keeps_the_server_busy_and_is_billed():
+    p = _provider(faults=[provider.Fault("v1", 0, 100, timeout_rate=1.0)])
+    r = p.start(1, "v1", 1, 10.0, 1000, 500, 0.5, 5.0)
+    assert r.kind == "timeout" and r.client_s == 5.0 and r.server_s == 30.0
+    assert r.invoice_eur == pytest.approx((1000 * 1.0 + 500 * 2.0) / 1e6)
+
+
+def test_overload_and_rejection_are_not_billed():
+    p = _provider(cap=0)
+    assert p.start(1, "v1", 1, 0.0, 100, 50, 0.5, 5.0).invoice_eur == 0.0
+    v = provider.Version("v1", "acme-chat", "p1", 1.0, 0.3, 0.9, reject_rate=0.5)
+    q = provider.FakeProvider({"v1": v}, {"v1": 4}, 8, {"acme-chat": {"in": 1.0, "out": 2.0}})
+    r = q.start(1, "v1", 1, 0.0, 100, 50, 0.99, 5.0)
+    assert r.kind == "rejected" and r.invoice_eur == 0.0

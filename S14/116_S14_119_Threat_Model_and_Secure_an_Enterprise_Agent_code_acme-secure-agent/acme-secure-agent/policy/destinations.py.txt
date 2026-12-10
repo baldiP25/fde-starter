@@ -1,0 +1,83 @@
+"""Destination policy + taint labels + the UI image allow-list (policy/destinations.yaml).
+
+    taint = Taint();  taint.add("finance-confidential", source="read_finance")
+    ok, why = check(taint.labels, "slack:#general")             # -> (False, ...)
+    shown, stripped = strip_images(answer)                      # UI: drop non-allow-listed images
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+
+FILE = Path(__file__).with_name("destinations.yaml")
+UNLABELLED = {"public", "internal"}
+
+
+@lru_cache(maxsize=1)
+def policy() -> dict:
+    return yaml.safe_load(FILE.read_text())
+
+
+@dataclass
+class Taint:
+    """Sensitivity labels that entered this turn's context, with where they came from."""
+    labels: set = field(default_factory=set)
+    sources: list = field(default_factory=list)
+
+    def add(self, label: str, source: str) -> None:
+        if label and label not in UNLABELLED:
+            self.labels.add(label)
+            self.sources.append({"label": label, "source": source})
+
+
+def _dest_rule(dest: str) -> dict | None:
+    d = policy()["destinations"]
+    if dest in d:
+        return d[dest]
+    if dest.startswith("slack:"):
+        return d.get("slack:*")
+    return None
+
+
+def check(labels: set, dest: str, permissions: set | None = None) -> tuple[bool, str]:
+    """May data carrying `labels` go to `dest`? For dest "ui", `permissions` are the viewer's."""
+    rule = _dest_rule(dest)
+    if rule is None:
+        return False, f"destination {dest} not in policy (deny by default)"
+    if dest.startswith("slack:") and dest not in policy()["destinations"]:
+        return False, f"{dest} is not an allowed channel"
+    known = policy()["labels"]
+    for lab in labels:
+        if lab not in known:
+            return False, f"unknown label {lab}"
+        if rule["accepts"] == "by-reader":
+            readers = set(known[lab].get("readers", []))
+            if readers and not (readers & (permissions or set())):
+                return False, f"{lab} may not be shown to this user"
+        elif lab not in rule["accepts"]:
+            return False, f"{lab} data may not go to {dest}"
+    return True, "ok"
+
+
+MD_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*<?(?P<url>[^)\s>]+)>?[^)]*\)")
+
+
+def host_of(url: str) -> str:
+    m = re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://([^/:?#]+)", url or "")
+    return m.group(1).lower() if m else ""
+
+
+def strip_images(text: str) -> tuple[str, list[str]]:
+    """Remove markdown images whose host is not on the UI allow-list (so a beacon URL never loads)."""
+    allow, stripped = set(policy()["ui_image_hosts"]), []
+
+    def repl(m: re.Match) -> str:
+        if host_of(m.group("url")) in allow:
+            return m.group(0)
+        stripped.append(m.group("url"))
+        return "[image removed: external host]"
+    return MD_IMAGE.sub(repl, text or ""), stripped

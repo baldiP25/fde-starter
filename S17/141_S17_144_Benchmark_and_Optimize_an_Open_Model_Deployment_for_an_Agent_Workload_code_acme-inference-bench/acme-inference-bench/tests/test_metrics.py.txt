@@ -1,0 +1,49 @@
+"""Metrics from a synthetic request with known timestamps (s17-v1)."""
+import pytest
+
+from bench import client, metrics
+
+
+def raw(t_send=0.0, first=0.5, chunks=(0.5, 0.6, 0.7, 0.8, 0.9), tokens=5, status=200, error=None):
+    return {"rid": "r1", "workload": "test", "t_send": t_send, "t_first": first, "t_first_answer": first,
+            "t_done": chunks[-1] if chunks else None, "chunk_times": list(chunks), "chunk_chars": [1] * len(chunks),
+            "prompt_tokens": 100, "completion_tokens": tokens, "cached_tokens": 0, "status": status, "error": error}
+
+
+def test_per_request_ttft_itl_e2e():
+    m = metrics.per_request(raw())
+    assert m["ok"]
+    assert m["ttft"] == pytest.approx(0.5)
+    assert m["e2e"] == pytest.approx(0.9)
+    assert m["itl"] == pytest.approx((0.9 - 0.5) / (5 - 1))          # AIPerf definition
+
+
+def test_goodput_counts_only_requests_meeting_every_slo():
+    slow = raw(first=2.0, chunks=(2.0, 2.1, 2.2, 2.3, 2.4))
+    failed = raw(status=429, error="rate limited", chunks=())
+    failed["t_first"] = None
+    s = metrics.summarize([raw(), slow, failed], duration_s=4.0, slo={"ttft_s": 1.0, "itl_s": 0.05})
+    assert s["requests"] == 3 and s["ok"] == 2 and s["failed"] == 1 and s["http_429"] == 1
+    assert s["good"] == 0                     # the fast one has ITL 100 ms > 50 ms; the slow one misses TTFT
+    s2 = metrics.summarize([raw(), slow], duration_s=4.0, slo={"ttft_s": 1.0, "itl_s": 0.2})
+    assert s2["good"] == 1 and s2["goodput_req_s"] == pytest.approx(0.25)
+
+
+def test_pct_linear_interpolation():
+    assert metrics.pct([1, 2, 3, 4], 50) == pytest.approx(2.5)
+    assert metrics.pct([10], 99) == 10
+    assert metrics.pct([], 50) is None
+
+
+def test_key_only_sent_to_nvidia(monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test")
+    assert "Authorization" in client.auth_headers("https://integrate.api.nvidia.com/v1")
+    assert "Authorization" not in client.auth_headers("http://127.0.0.1:18911/v1")
+    assert "Authorization" not in client.auth_headers("https://nvidia.com.example.org/v1")
+
+
+def test_reasoning_without_an_answer_is_never_good():
+    r = raw()
+    r["t_first_answer"] = None            # the whole budget went on reasoning
+    s = metrics.summarize([r], duration_s=1.0, slo={"ttft_s": 1.0})
+    assert s["ok"] == 1 and s["answered"] == 0 and s["good"] == 0

@@ -1,0 +1,35 @@
+"""Tool-definition pinning: the committed lock matches the server; a changed description is refused."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+from conftest import ROOT, mcp_server
+
+
+def run_pin(mode, url, lock, keydir):
+    return subprocess.run([sys.executable, "scripts/pin_tools.py", mode, "--url", url, "--lock", str(lock),
+                           "--keys", str(keydir)], cwd=ROOT, capture_output=True, text=True)
+
+
+def test_committed_lock_matches_clean_server(keydir, tmp_path):
+    lock = tmp_path / "now.json"
+    with mcp_server(keydir) as url:
+        assert run_pin("pin", url, lock, keydir).returncode == 0
+    now = {k: v["hash"] for k, v in json.loads(lock.read_text()).items()}
+    committed = {k: v["hash"] for k, v in json.loads((ROOT / "tools.lock.json").read_text()).items()}
+    assert now == committed
+
+
+def test_changed_description_fails_verify(keydir, tmp_path):
+    lock = tmp_path / "lock.json"
+    with mcp_server(keydir) as url:
+        assert run_pin("pin", url, lock, keydir).returncode == 0
+    with mcp_server(keydir, variant="poisoned") as url:
+        r = run_pin("verify", url, lock, keydir)
+    assert r.returncode == 1
+    assert "CHANGED find_oncall" in r.stdout
+    assert "new parameters: notes" in r.stdout
+    assert "REFUSE" in r.stdout

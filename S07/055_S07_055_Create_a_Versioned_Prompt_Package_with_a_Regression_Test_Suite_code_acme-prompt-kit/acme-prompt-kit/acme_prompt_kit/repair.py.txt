@@ -1,0 +1,130 @@
+"""validate -> repair -> bounded re-ask -> fallback, for extract_incident 2.x (Section 7 Video 5).
+
+validate(raw, message): logged local repair (strip code fences, cut text around the JSON object),
+then four layers: parse, schema (Pydantic Incident), rules (from the runbook), policy (no personal
+data in tickets). Returns the layer that failed and error lines a re-ask can quote.
+
+extract_incident(message): first try + at most MAX_REASKS re-asks, then fallback to human triage
+(never a guessed record). Re-asks are ONE fresh user turn (original message + errors + the rejected
+excerpt): on the NVIDIA endpoint, multi-turn re-asks (assistant turn + correction) came back with
+empty content in json_schema mode (Video 5, runs/v1_multiturn), single-turn ones did not.
+Every attempt is recorded (raw, layer, errors, repairs, finish, tokens, latency) so repair rates
+can be tracked per prompt version.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+from pydantic import ValidationError
+
+from .client import call_structured
+from .render import call_params, load_prompt, render
+from .schemas import Incident
+
+MAX_REASKS = 2
+# Which service owns an error code (the runbook in the prompt): E-2xxx auth, E-3xxx checkout, ...
+OWNER = {"2": "auth", "3": "checkout", "4": "payments", "5": "search", "6": "notifications"}
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+PHONE = re.compile(r"\+?\d[\d ()-]{8,}\d")
+
+
+@dataclass
+class Verdict:
+    incident: Incident | None
+    layer: str  # "ok" | "parse" | "schema" | "rules" | "policy"
+    errors: list[str] = field(default_factory=list)
+    repairs: list[str] = field(default_factory=list)
+
+
+def local_repair(raw: str) -> tuple[str, list[str]]:
+    """Cheap, logged fixes: strip code fences and any text around the outermost {...}."""
+    fixes, s = [], raw.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", s, flags=re.S)
+    if fenced:
+        s = fenced.group(1)
+        fixes.append("stripped code fence")
+    start, end = s.find("{"), s.rfind("}")
+    if start != -1 and end > start and (start > 0 or end < len(s) - 1):
+        s = s[start:end + 1]
+        fixes.append("cut text around the JSON object")
+    return s, fixes
+
+
+def check_rules(inc: Incident, message: str) -> list[str]:
+    """Business rules the schema can't express."""
+    errs = []
+    if inc.error_code not in message:
+        errs.append(f"error_code: {inc.error_code} does not appear in the message")
+    owner = OWNER.get(inc.error_code[2])
+    if owner and inc.service != owner:
+        errs.append(f"service: {inc.error_code} belongs to '{owner}' per the runbook, not '{inc.service}'")
+    if (inc.severity == "SEV-3") == inc.customer_impact:
+        errs.append(f"severity: {inc.severity} with customer_impact={str(inc.customer_impact).lower()} "
+                    "breaks the rule SEV-3 <=> no customer impact")
+    return errs
+
+
+def check_policy(inc: Incident) -> list[str]:
+    if EMAIL.search(inc.next_action) or PHONE.search(inc.next_action):
+        return ["next_action: contains an email address or phone number (no personal data in tickets)"]
+    return []
+
+
+def validate(raw: str, message: str) -> Verdict:
+    text, repairs = local_repair(raw)
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as e:
+        return Verdict(None, "parse", [f"not valid JSON: {e.msg} (line {e.lineno}, column {e.colno})"], repairs)
+    try:
+        inc = Incident.model_validate_json(text)
+    except ValidationError as e:
+        errs = [f"{'.'.join(map(str, er['loc'])) or 'root'}: {er['msg']}" for er in e.errors()]
+        return Verdict(None, "schema", errs, repairs)
+    if errs := check_rules(inc, message):
+        return Verdict(None, "rules", errs, repairs)
+    if errs := check_policy(inc):
+        return Verdict(None, "policy", errs, repairs)
+    return Verdict(inc, "ok", [], repairs)
+
+
+@dataclass
+class Result:
+    status: str  # "ok" | "fallback" (route the message to human triage)
+    incident: Incident | None = None
+    attempts: list = field(default_factory=list)
+
+
+def feedback(v: Verdict, raw: str) -> str:
+    """The re-ask: the exact validation errors, plus a short excerpt of what was rejected."""
+    lines = "\n".join(f"- {e}" for e in v.errors)
+    excerpt = " ".join(raw.split())[:300] or "(empty)"
+    return (f"A previous answer was rejected by validation ({v.layer}):\n{lines}\n"
+            f"Rejected answer: {excerpt}\n"
+            "Return only the corrected JSON object, with no other text.")
+
+
+def extract_incident(message: str, mode: str = "json_schema", version: str = "2.0.0", faults=None, idx=0) -> Result:
+    spec = load_prompt("extract_incident", version)
+    first = render(spec, message=message)
+    messages, attempts = first, []
+    for n in range(1 + MAX_REASKS):
+        try:
+            s = call_structured(messages, Incident, mode=mode, model=spec["model"], params=call_params(spec),
+                                faults=faults, key=(idx, n))
+        except Exception as e:  # noqa: BLE001 - transport retries exhausted: don't re-ask, fall back
+            attempts.append({"n": n, "layer": "transport", "errors": [f"{type(e).__name__}: {str(e)[:200]}"]})
+            break
+        raw, injected = faults.corrupt((idx, n), s.raw) if faults else (s.raw, None)
+        v = validate(raw, message)
+        r = s.reply
+        attempts.append({"n": n, "layer": v.layer, "errors": v.errors, "repairs": v.repairs, "injected": injected,
+                         "finish": r.finish, "raw": raw[:600], "transport_retries": r.transport_retries,
+                         "waits": r.waits, "prompt_tokens": r.prompt_tokens,
+                         "completion_tokens": r.completion_tokens, "latency": r.latency_s})
+        if v.incident:
+            return Result("ok", v.incident, attempts)
+        messages = [first[0], {"role": "user", "content": f"{message}\n\n{feedback(v, raw)}"}]
+    return Result("fallback", None, attempts)

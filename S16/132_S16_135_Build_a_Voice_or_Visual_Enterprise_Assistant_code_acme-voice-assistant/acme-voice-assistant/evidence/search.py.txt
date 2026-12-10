@@ -1,0 +1,166 @@
+"""Evidence search: query by text or by image; one lane per evidence type; an evidence pack with locators.
+
+Lanes: documents / transcripts / screenshots+charts / frames. In each lane: dense list(s) from Qdrant
+(ACL-filtered) + BM25 over text and surrogates, fused with reciprocal rank fusion (k = 60).
+Collapse: a region crop counts as its parent; frames of the same recording whose 256-bit difference hash
+is within 6 bits of an already listed frame are dropped. No cross-modality score threshold (cosine scores
+of text and image units are not comparable). The pack takes `per_lane` units from each lane.
+
+Image queries:
+  route 1 (default): the VLM reads the query image (same prompt as the surrogates); its text is the query.
+  route 2 (image_as_passage=True): the query image embedded as a *passage* and compared to image passages.
+          The API rejects images as queries; passage-to-passage similarity is outside the model card's use.
+"""
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter, defaultdict
+from functools import lru_cache
+
+import numpy as np
+
+from acme import nvidia
+from evidence import index
+from evidence.units import EVIDENCE, LANE_NAME, LANES, locator
+
+RRF_K = 60
+DHASH_BITS = 6
+
+
+def toks(s: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+(?:-[0-9]+)?", s.lower())
+
+
+def rrf(lists: list[list[str]], k: int = RRF_K) -> list[str]:
+    sc: dict[str, float] = defaultdict(float)
+    for L in lists:
+        for r, uid in enumerate(L):
+            sc[uid] += 1 / (k + r + 1)
+    return [u for u, _ in sorted(sc.items(), key=lambda x: -x[1])]
+
+
+def dhash(path, size: int = 16) -> np.ndarray:
+    from PIL import Image
+
+    im = Image.open(path).convert("L").resize((size + 1, size))
+    a = np.asarray(im, dtype=np.int16)
+    return (a[:, 1:] > a[:, :-1]).flatten()
+
+
+class Store:
+    """The Qdrant collection plus an in-memory copy of the payloads (for BM25 and collapse)."""
+
+    def __init__(self, qc=None):
+        self.qc = qc or index.client()
+        pts, nxt = [], None
+        while True:
+            batch, nxt = self.qc.scroll(index.COLLECTION, limit=256, offset=nxt, with_payload=True)
+            pts += batch
+            if nxt is None:
+                break
+        if not pts:
+            raise SystemExit("the evidence index is empty: run `make ingest`")
+        self.U = {p.payload["id"]: p.payload for p in pts}
+        self.ids = list(self.U)
+        self.docs = {i: toks(self.U[i]["text"]) for i in self.ids}
+        self.df = Counter(t for d in self.docs.values() for t in set(d))
+        self.avgdl = sum(map(len, self.docs.values())) / len(self.docs)
+        self.hash = {i: dhash(EVIDENCE / u["path"]) for i, u in self.U.items() if u["kind"] == "frame"}
+
+    def close(self):
+        self.qc.close()
+
+    # -------------------------------------------------------------- lists
+    def dense(self, vec, using: str, lane: str, groups: set[str], limit: int = 40) -> list[str]:
+        from qdrant_client import models as qm
+
+        flt = qm.Filter(must=[qm.FieldCondition(key="lane", match=qm.MatchValue(value=lane)),
+                              qm.FieldCondition(key="acl", match=qm.MatchAny(any=sorted(groups)))])
+        res = self.qc.query_points(index.COLLECTION, query=list(map(float, vec)), using=using, query_filter=flt,
+                                   limit=limit, with_payload=["id"])
+        return [p.payload["id"] for p in res.points]
+
+    def bm25(self, q: str, lane: str, groups: set[str], k1: float = 1.2, b: float = 0.75) -> list[str]:
+        qt, N, sc = toks(q), len(self.docs), {}
+        for i, d in self.docs.items():
+            u = self.U[i]
+            if u["lane"] != lane or not (set(u["acl"]) & groups):
+                continue
+            tf, s = Counter(d), 0.0
+            for t in qt:
+                if t in tf:
+                    idf = math.log(1 + (N - self.df[t] + 0.5) / (self.df[t] + 0.5))
+                    s += idf * tf[t] * (k1 + 1) / (tf[t] + k1 * (1 - b + b * len(d) / self.avgdl))
+            if s > 0:
+                sc[i] = s
+        return sorted(sc, key=lambda i: -sc[i])
+
+    def collapse(self, ranking: list[str]) -> list[str]:
+        out, seen, kept = [], set(), []
+        for uid in ranking:
+            u = self.U[uid]
+            key = u.get("parent", uid)
+            if key in seen:
+                continue
+            if u["kind"] == "frame":
+                if any(self.U[f]["source"] == u["source"] and int((self.hash[f] != self.hash[uid]).sum()) <= DHASH_BITS
+                       for f in kept):
+                    continue
+                kept.append(uid)
+            seen.add(key)
+            out.append(uid)
+        return out
+
+    def lane_rank(self, lane: str, qtext: str, qvec, groups: set[str], qimg_vec=None, dedupe: bool = True) -> list[str]:
+        if lane in ("document", "transcript"):
+            dense = [self.dense(qvec, "text", lane, groups)]
+        else:
+            dense = [self.dense(qvec, "combo", lane, groups)]
+            if qimg_vec is not None:
+                dense.append(self.dense(qimg_vec, "native", lane, groups))
+        L = rrf(dense + [self.bm25(qtext, lane, groups)])
+        return self.collapse(L) if dedupe else L
+
+
+@lru_cache(maxsize=1)
+def store() -> Store:
+    return Store()
+
+
+def read_image_query(image) -> str:
+    """Route 1: the VLM reads the query image (same prompt as the surrogates)."""
+    return index.clean(nvidia.vision(index.SURROGATE_PROMPT, image, max_tokens=300, cache_dir=index.CACHE,
+                                     max_side=None)["text"])
+
+
+def search(query: str | None = None, image=None, groups: set[str] = frozenset({"all-employees"}), per_lane: int = 2,
+           image_as_passage: bool = False, st: Store | None = None) -> dict:
+    """Returns {query_text, lanes: {lane: [ids]}, pack: [{E, id, kind, lane, locator, date, text, ...}]}."""
+    st = st or store()
+    qtext = query or ""
+    if image is not None:
+        read = read_image_query(image)
+        qtext = (qtext + "\n" + read).strip()
+    qvec = nvidia.embed([qtext], "query", cache_dir=index.CACHE)[0]
+    qimg = None
+    if image is not None and image_as_passage:
+        qimg = nvidia.embed([nvidia.image_data_url(image)], "passage", cache_dir=index.CACHE)[0]
+    lanes = {lane: st.lane_rank(lane, qtext, qvec, set(groups), qimg) for lane in LANES}
+    pack = []
+    for lane in LANES:
+        for uid in lanes[lane][:per_lane]:
+            u = st.U[uid]
+            pack.append({"E": len(pack) + 1, "id": uid, "kind": u["kind"], "lane": LANE_NAME[lane], "locator": locator(u),
+                         "source": u["source"], "date": u["date"], "text": u["text"], "path": u.get("path"),
+                         "start": u.get("start"), "bbox": u.get("bbox"), "parent": u.get("parent")})
+    return {"query_text": qtext, "lanes": lanes, "pack": pack}
+
+
+if __name__ == "__main__":
+    import sys
+
+    q = " ".join(sys.argv[1:]) or "Have we seen the E-4012 card authorization timeout before?"
+    r = search(q, groups={"payments-oncall", "sre", "all-employees"})
+    for p in r["pack"]:
+        print(f"[E{p['E']}] {p['lane']:20s} {p['locator']}")

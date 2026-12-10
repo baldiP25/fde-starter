@@ -1,0 +1,49 @@
+# THRESHOLDS — justify every number in `fixtures/scenario.json` → `"decision"` and `"recovery"`
+
+Fill in every `TODO`. Each answer needs (a) the number, (b) where it comes from (SLO, error budget, a measured
+baseline, a sample-size calculation, a measured false-alarm rate) and (c) the command you ran. All drill times
+are SIMULATED; say so when you quote one. "Because the lab said so" is not a justification.
+
+Commands you will need (from `lab/`, with `PYTHONPATH=<your workspace>`):
+```
+python -m relsafe thresholds                                  # baseline, budget, smallest detectable bad rate per step
+python -m relsafe falsealarm --seeds 100                      # your rule over 100 seeds: A/A, subtle regression, fault
+python -m relsafe falsealarm --seeds 100 --alpha 0.01 --min-bad 0   # a naive rule, for comparison
+```
+
+## 1. The SLI, the SLO and the error budget
+- SLI (good / valid): TODO
+- SLO target and window: TODO  → error budget: TODO % of requests
+- Measured baseline bad rate of the control (no fault): TODO (command + seed)
+
+## 2. Burn guard (`burn_bad_rate`, uses the Wilson lower bound)
+- Value: TODO
+- As a burn-rate multiple of the error budget: TODO x  (why this multiple? link it to Video 8's burn-rate alerts)
+- Why the LOWER bound and not the point estimate: TODO
+
+## 3. Amplification guard (`max_amplification`, `guard_min_n`, `guard_window_s`)
+- Healthy attempts per request (measured): TODO
+- What your retry budget allows at most: TODO
+- Value and why it cannot fire on a healthy canary: TODO
+- Why a short window: TODO
+
+## 4. Worse than control (`alpha`, `min_sample`, `min_bad_events`)
+- Number of looks per release (checks): TODO → what that does to the false-alarm rate per release: TODO
+- `alpha` per look: TODO (show the arithmetic)
+- `min_sample`: TODO — what a canary step of that size can and cannot detect (MDE from `thresholds`): TODO
+- `min_bad_events`: TODO — why the z-test needs it here: TODO
+
+## 5. Measured false-alarm and detection rates (paste the real output)
+```
+TODO: python -m relsafe falsealarm --seeds 100
+```
+- False alarms per release (A/A), with the 95 % interval: TODO
+- Subtle regression caught: TODO   Injected fault caught: TODO   Median simulated time to halt: TODO
+- Is that false-alarm rate acceptable for Priya's on-call rotation? Argue it: TODO
+
+## 6. Recovery (`drain_s`, `window_s`, `min_n`, `max_amplification`)
+- Each value and why: TODO
+- What would a "recovered" verdict without `ledger_reconciled` miss? TODO
+
+## 7. What you would change for a real service
+TODO (traffic volume, canary share, window length, one exact test instead of the z-test, ...)

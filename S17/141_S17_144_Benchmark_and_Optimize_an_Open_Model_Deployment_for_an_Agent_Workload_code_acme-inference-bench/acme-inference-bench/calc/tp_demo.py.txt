@@ -1,0 +1,38 @@
+"""Tensor parallelism on one CPU, simulating 4 devices (NumPy).
+
+A Megatron-style MLP block, Y = gelu(X @ A) @ B, split across 4 "devices":
+  * A is split by COLUMNS: each device computes its own slice of gelu(X @ A), no communication;
+  * B is split by ROWS: each device produces a full-size PARTIAL output;
+  * an all-reduce (here: a sum) of the 4 partials gives exactly the unsplit result.
+Shapes are small stand-ins (hidden 1024, MLP 4096); nothing here touches a GPU.
+"""
+import numpy as np
+
+rng = np.random.default_rng(1705)
+T, H, F, DEV = 8, 1024, 4096, 4            # tokens, hidden size, MLP size, simulated devices
+
+
+def gelu(x):
+    c = np.float32(np.sqrt(2 / np.pi))      # keep everything in float32
+    return np.float32(0.5) * x * (1 + np.tanh(c * (x + np.float32(0.044715) * x ** 3)))
+
+
+X = rng.standard_normal((T, H)).astype(np.float32)
+A = (rng.standard_normal((H, F)) / np.sqrt(H)).astype(np.float32)
+B = (rng.standard_normal((F, H)) / np.sqrt(F)).astype(np.float32)
+
+full = gelu(X @ A) @ B                      # one device, whole matrices
+
+A_parts = np.split(A, DEV, axis=1)          # column split: [H, F/4] each
+B_parts = np.split(B, DEV, axis=0)          # row split:    [F/4, H] each
+partials = [gelu(X @ A_parts[d]) @ B_parts[d] for d in range(DEV)]   # each [T, H], no talking
+Y = np.sum(partials, axis=0)                # the all-reduce
+
+print(f"X {list(X.shape)}  A {list(A.shape)} -> 4 x {list(A_parts[0].shape)}")
+print(f"B {list(B.shape)} -> 4 x {list(B_parts[0].shape)}")
+print(f"weights per device: {A_parts[0].size + B_parts[0].size:,} of {A.size + B.size:,} (1/{DEV})")
+print(f"each partial output: {list(partials[0].shape)}  (full size, needs the sum)")
+print(f"one partial alone, max |error|: {np.abs(partials[0] - full).max():.3f}")
+print(f"all-reduce sum,    max |error|: {np.abs(Y - full).max():.1e}  (float32 rounding)")
+print(f"np.allclose(sum, full): {np.allclose(Y, full, rtol=1e-5, atol=1e-5)}")
+print(f"all-reduce payload per device: {T} tokens x {H} x 4 B = {T * H * 4:,} B")

@@ -1,0 +1,22 @@
+"""Issue a local dev token (HS256, signed with JWT_SECRET from .env).
+
+    python scripts/dev_token.py bob          # prints the token
+The token carries only who you are; the server looks up your groups.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.api.auth import AuthError, directory, issue_token  # noqa: E402
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: python scripts/dev_token.py <user>   (users: {', '.join(sorted(directory().users))})")
+    try:
+        print(issue_token(sys.argv[1]))
+    except AuthError as e:
+        sys.exit(f"error: {e}")

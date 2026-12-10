@@ -1,0 +1,115 @@
+"""A local mock of a Jira-style ticket API (FastAPI + SQLite tickets.db). Not a real Jira.
+
+    python -m acme_agents.mock_jira            # http://127.0.0.1:8100   (make mock-jira)
+
+POST /tickets                  create; honours the Idempotency-Key header (replay / conflict) and
+                               the natural dedupe key (create-or-get)
+POST /tickets/{id}/comments    add a comment (Idempotency-Key honoured too)
+GET  /tickets?service=&error_code=   open tickets
+POST /dev/reset {"world": "calm"|"existing"}       back to the seed (bench and demos)
+GET  /dev/state                                    every ticket and comment (to score a run)
+POST /dev/chaos {"drop_next_create": true}         the NEXT create commits, then answers too late
+                                                   (after the client's 2 s timeout): a lost response
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Annotated, Optional
+
+from fastapi import FastAPI, Header
+from pydantic import BaseModel
+
+from acme_agents.tools.registry import ToolError
+from acme_agents.tools.tickets import CommentArgs, CreateTicketArgs, TicketStore
+
+DB = Path(os.environ.get("ACME_TICKETS_DB", Path(__file__).resolve().parents[1] / "tickets.db"))
+STALL_S = float(os.environ.get("ACME_CHAOS_STALL_S", "3.0"))
+store = TicketStore(str(DB))
+chaos = {"drop_next_create": False, "dropped": 0}
+_lock = threading.Lock()
+app = FastAPI(title="Acme mock Jira (local)", version="1.0")
+
+
+class Reset(BaseModel):
+    world: str = "calm"
+
+
+class Chaos(BaseModel):
+    drop_next_create: bool = True
+
+
+class CommentBody(BaseModel):
+    text: str
+
+
+def _err(e: ToolError) -> dict:
+    return e.payload
+
+
+@app.get("/healthz")
+def healthz() -> dict:
+    return {"ok": True, "tickets": store.count()}
+
+
+@app.post("/tickets")
+def create(body: CreateTicketArgs, idempotency_key: Annotated[Optional[str], Header()] = None,
+           x_acme_user: Annotated[str, Header()] = "unknown") -> dict:
+    try:
+        res = store.create(body.model_dump(), idempotency_key, x_acme_user)
+    except ToolError as e:
+        return _err(e)
+    with _lock:
+        drop = chaos["drop_next_create"]
+        chaos["drop_next_create"] = False
+    if drop:                                  # committed, but the answer arrives too late
+        chaos["dropped"] += 1
+        time.sleep(STALL_S)
+    return res
+
+
+@app.post("/tickets/{ticket_id}/comments")
+def comment(ticket_id: str, body: CommentBody, idempotency_key: Annotated[Optional[str], Header()] = None,
+            x_acme_user: Annotated[str, Header()] = "unknown") -> dict:
+    try:
+        CommentArgs(ticket_id=ticket_id, text=body.text)
+        return store.comment(ticket_id, body.text, idempotency_key, x_acme_user)
+    except ToolError as e:
+        return _err(e)
+    except ValueError as e:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(e).splitlines()[0], "hint": "", "retryable": False}}
+
+
+@app.get("/tickets")
+def tickets(service: str, error_code: Optional[str] = None) -> dict:
+    return {"tickets": store.find(service, error_code)}
+
+
+@app.post("/dev/reset")
+def reset(body: Reset) -> dict:
+    store.reset(body.world)
+    return {"ok": True, "world": body.world, "tickets": store.count()}
+
+
+@app.get("/dev/state")
+def state() -> dict:
+    return store.state()
+
+
+@app.post("/dev/chaos")
+def set_chaos(body: Chaos) -> dict:
+    chaos["drop_next_create"] = body.drop_next_create
+    return {"ok": True, **chaos, "stall_s": STALL_S}
+
+
+def main() -> None:
+    import uvicorn
+    port = int(os.getenv("JIRA_PORT", "8100"))
+    print(f"mock Jira (local, not a real Jira) on http://127.0.0.1:{port} · {DB.name}: {store.count()} tickets", flush=True)
+    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

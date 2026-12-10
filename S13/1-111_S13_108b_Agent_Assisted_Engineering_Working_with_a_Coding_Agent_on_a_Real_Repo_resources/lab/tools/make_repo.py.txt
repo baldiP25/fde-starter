@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Create your practice copy of acme-ticket-router: a git repo on `main` with one deterministic commit.
+
+    python tools/make_repo.py ~/acme-lab/acme-ticket-router
+
+The base commit hash is the same on every machine (fixed identity and date), so the grader can
+rebuild exactly the repo you started from. Your global git config is never read or changed.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gitutil import make_base_repo  # noqa: E402
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
+    dest = Path(sys.argv[1]).expanduser().resolve()
+    sha = make_base_repo(dest)
+    print(f"created {dest}")
+    print(f"main @ {sha[:12]}  (acme-ticket-router 0.3.0)")
+    print("next: isolate your work, e.g.")
+    print(f"  cd {dest} && git worktree add ../acme-wt-<slug> -b task/<slug>")
+
+
+if __name__ == "__main__":
+    main()

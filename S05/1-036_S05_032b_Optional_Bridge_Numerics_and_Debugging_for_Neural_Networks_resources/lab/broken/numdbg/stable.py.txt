@@ -1,0 +1,78 @@
+"""Part 1: numerically stable log-sum-exp, softmax, log-softmax and cross-entropy (NumPy only).
+
+The trick: softmax(x) == softmax(x - c) for any constant c, and
+    logsumexp(x) == m + log(sum(exp(x - m)))   with m = max(x).
+After subtracting the max, the largest exponent is exp(0) = 1, so nothing overflows, and the
+sum is at least 1, so the log never sees 0.
+
+Every function keeps the input's floating dtype (float32 stays float32).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+def naive_softmax(x, axis: int = -1):
+    """GIVEN (for the demo): the textbook formula. Overflows for large logits, underflows for very negative ones."""
+    x = np.asarray(x, dtype=np.result_type(x, np.float32))
+    e = np.exp(x)
+    return e / e.sum(axis=axis, keepdims=True)
+
+
+def _as_float(x):
+    x = np.asarray(x)
+    return x if np.issubdtype(x.dtype, np.floating) else x.astype(np.float64)
+
+
+def logsumexp(x, axis: int = -1, keepdims: bool = False):
+    """log(sum(exp(x))) along `axis`, without overflow or underflow.
+
+    Rules (the same as scipy.special.logsumexp, checked on SciPy 1.18.1):
+      * all elements -inf  -> -inf   (an all-masked row; no NaN, no warning)
+      * any element +inf   -> +inf
+      * a single element   -> that element
+    """
+    # TODO 1: subtract the max along `axis` (keepdims=True) before exp, then add it back.
+    #   Guard: if a max is not finite (all -inf, or +inf), use 0 as the shift for that slice,
+    #   so that -inf - (-inf) never produces NaN. Keep the input dtype.
+    x = _as_float(x)
+    m = np.max(x, axis=axis, keepdims=True)
+    m = np.zeros_like(m)                      # DEFECT: no max shift
+    with np.errstate(divide="ignore"):          # log(0) = -inf is the right answer for an all-masked slice
+        out = np.log(np.sum(np.exp(x - m), axis=axis, keepdims=True)) + m
+    return out if keepdims else np.squeeze(out, axis=axis)
+
+
+def stable_softmax(x, axis: int = -1):
+    """softmax along `axis`, never NaN for finite inputs; rows sum to 1 (to rounding)."""
+    # TODO 2: shift by the max along `axis` (keepdims=True), exponentiate, divide by the sum.
+    x = _as_float(x)
+    m = np.max(x, axis=axis, keepdims=True)
+    m = np.zeros_like(m)                      # DEFECT: no max shift
+    e = np.exp(x - m)
+    return e / e.sum(axis=axis, keepdims=True)
+
+
+def log_softmax(x, axis: int = -1):
+    """log(softmax(x)) computed as x - logsumexp(x): finite even when softmax would round to 0."""
+    # TODO 3: x minus logsumexp(x, axis, keepdims=True). Do NOT take np.log(stable_softmax(x)).
+    x = _as_float(x)
+    return x - logsumexp(x, axis=axis, keepdims=True)
+
+
+def cross_entropy_from_logits(logits, labels):
+    """Mean cross-entropy over a batch, straight from raw logits [N, K] and integer labels [N].
+
+    loss_i = logsumexp(logits_i) - logits_i[label_i]   (== -log softmax(logits_i)[label_i])
+    Raises ValueError for labels outside [0, K).
+    """
+    # TODO 4: validate shapes and labels, then average logsumexp(row) - row[label] over the batch.
+    logits = _as_float(logits)
+    labels = np.asarray(labels)
+    if logits.ndim != 2 or labels.ndim != 1 or labels.shape[0] != logits.shape[0]:
+        raise ValueError(f"expected logits [N, K] and labels [N], got {logits.shape} and {labels.shape}")
+    if not np.issubdtype(labels.dtype, np.integer) or labels.min(initial=0) < 0 or labels.max(initial=0) >= logits.shape[1]:
+        raise ValueError("labels must be integers in [0, K)")
+    picked = logits[np.arange(logits.shape[0]), labels]
+    return np.mean(logsumexp(logits, axis=1) - picked)

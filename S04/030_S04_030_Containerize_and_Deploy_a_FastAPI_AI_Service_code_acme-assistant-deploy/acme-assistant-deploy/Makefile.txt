@@ -1,0 +1,44 @@
+# acme-assistant-deploy. Windows without make: .\tasks.ps1 <target> (see README.md).
+IMAGE    ?= acme-assistant:dev
+REGISTRY ?= localhost:5050
+BASE     ?= http://localhost:8000
+
+.PHONY: help image scan secrets up ps logs smoke dev registry push down
+
+help:
+	@echo "make image | scan | secrets | up | ps | logs | smoke | dev | registry | push | down"
+
+image:                 ## build the production image (multi-stage, non-root)
+	docker build -t $(IMAGE) .
+
+scan:                  ## known CRITICAL/HIGH vulnerabilities that already have a fix (Docker Scout)
+	docker scout cves --only-severity critical,high --only-fixed $(IMAGE)
+
+secrets:               ## secrets/db_password.txt (random) and secrets/nvidia_api_key.txt (asked, not echoed)
+	python3 scripts/make_secrets.py
+
+up:                    ## migrate, db, qdrant, api: wait until every service is healthy
+	docker compose up -d --wait
+
+ps:
+	docker compose ps
+
+logs:
+	docker compose logs -f api
+
+smoke:                 ## make smoke BASE=http://localhost:18000
+	scripts/smoke.sh $(BASE)
+
+dev:                   ## dev mode: compose.override.yaml (--reload) + watch
+	docker compose -f compose.yaml -f compose.override.yaml up --watch
+
+registry:              ## a local registry standing in for ECR (macOS AirPlay Receiver often holds port 5000)
+	docker run -d --name acme-registry -p 5050:5000 registry:3
+
+push:                  ## tag with the git commit, push, print the digest
+	docker tag $(IMAGE) $(REGISTRY)/acme-assistant:$$(git rev-parse --short HEAD)
+	docker push $(REGISTRY)/acme-assistant:$$(git rev-parse --short HEAD)
+
+down:                  ## stop and remove the stack AND its volumes; remove the local registry
+	docker compose down -v
+	-docker rm -f acme-registry

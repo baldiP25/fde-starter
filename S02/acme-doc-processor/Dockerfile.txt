@@ -1,0 +1,12 @@
+# STUB: finished in Section 4 (multi-stage build, non-root user, health check).
+# It already runs the processor; mount your inbox and output, and pass the key at run time:
+#   docker build -t acme-doc-processor .
+#   docker run --rm --env-file .env -v "$PWD/data:/app/data" -v "$PWD/out:/app/out" acme-doc-processor
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt pyproject.toml README.md acme.toml ./
+COPY src ./src
+RUN pip install --no-cache-dir -r requirements.txt
+USER nobody
+# docker stop sends SIGTERM: the processor drains in-flight documents and exits 0.
+CMD ["python", "-m", "acme_docs.cli", "run"]

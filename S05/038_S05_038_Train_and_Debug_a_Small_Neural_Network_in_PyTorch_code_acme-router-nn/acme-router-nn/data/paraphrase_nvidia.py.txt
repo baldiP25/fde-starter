@@ -1,0 +1,80 @@
+"""Paraphrase augmentation with the NVIDIA API, cached in data/paraphrases.jsonl (committed).
+
+    make paraphrase        # optional: needs NVIDIA_API_KEY in the environment; skips cached templates
+
+You do NOT need to run this: the cache is in the repo, so every run (and every learner) trains on
+exactly the same augmented data. For each template, two of its messages are rewritten four ways
+by openai/gpt-oss-20b. Training adds only the paraphrases of TRAINING templates (acme_router.train,
+--augment), so no test template leaks in. The key is read from the environment, never printed.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acme_router.data import PARAPHRASES, load_tickets  # noqa: E402
+
+URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+MODEL = "openai/gpt-oss-20b"
+PER_TEMPLATE, N_PARA = 2, 4
+PROMPT = """Rewrite each numbered employee message {n} different ways, as real employees would type it
+to an internal help desk: vary the wording, length and tone; keep the meaning, and keep any codes,
+product names, places and numbers exactly. Do not add new facts. Reply with JSON only:
+{{"1": ["...", ...], "2": ["...", ...]}}
+
+{messages}"""
+
+
+def call(messages: list[str], key: str) -> dict:
+    body = json.dumps({"model": MODEL, "temperature": 0.8, "max_tokens": 2000, "messages": [
+        {"role": "user", "content": PROMPT.format(n=N_PARA, messages="\n".join(
+            f"{i + 1}. {m}" for i, m in enumerate(messages)))}]}).encode()
+    for attempt in range(5):
+        req = urllib.request.Request(URL, body, {"Authorization": f"Bearer {key}",
+                                                 "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                text = json.load(r)["choices"][0]["message"]["content"] or ""
+            out = json.loads(text[text.index("{"): text.rindex("}") + 1])
+            if all(len(out.get(str(i + 1), [])) >= N_PARA for i in range(len(messages))):
+                return out
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, KeyError) as e:
+            code = getattr(e, "code", type(e).__name__)
+            print(f"  retry {attempt + 1} ({code})")
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError("no usable reply after 5 attempts")
+
+
+def main() -> None:
+    key = os.environ.get("NVIDIA_API_KEY", "")
+    if not key.startswith("nvapi-"):
+        raise SystemExit("NVIDIA_API_KEY is not set (the cached data/paraphrases.jsonl is enough to train)")
+    df = load_tickets()
+    done = set()
+    if PARAPHRASES.exists():
+        done = {json.loads(line)["template_id"] for line in PARAPHRASES.read_text().splitlines()}
+    sources: dict[str, list[int]] = {}
+    for i, tid in enumerate(df["template_id"]):
+        if len(sources.setdefault(tid, [])) < PER_TEMPLATE:
+            sources[tid].append(i)
+    todo = [tid for tid in sorted(sources) if tid not in done]
+    print(f"{len(sources)} templates, {len(done)} cached, {len(todo)} to paraphrase with {MODEL}")
+    with PARAPHRASES.open("a") as f:
+        for n, tid in enumerate(todo, 1):
+            texts = [str(df["text"][i]) for i in sources[tid]]
+            out = call(texts, key)
+            for k, (i, src) in enumerate(zip(sources[tid], texts)):
+                paras = [p.strip() for p in out[str(k + 1)][:N_PARA] if isinstance(p, str) and p.strip()]
+                f.write(json.dumps({"template_id": tid, "label": str(df["label"][i]), "source": src,
+                                    "paraphrases": paras, "model": MODEL}, ensure_ascii=False) + "\n")
+            f.flush()
+            print(f"  [{n}/{len(todo)}] {tid}: {texts[0][:60]!r} -> {out['1'][0][:60]!r}")
+    print(f"cache: {PARAPHRASES} ({sum(1 for _ in PARAPHRASES.open())} source messages)")
+
+
+if __name__ == "__main__":
+    main()

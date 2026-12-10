@@ -1,0 +1,110 @@
+"""API tests for documents CRUD: real HTTP semantics through TestClient, a fresh SQLite file per test."""
+
+import pytest
+from sqlalchemy import func, select
+
+from app.db import Document
+
+NEW_DOC = {
+    "title": "Runbook E-4012", "department": "engineering", "visibility": "all-employees",
+    "owner_email": "payments-oncall@acme.example", "source_url": "https://intranet.acme.example/runbooks/e4012",
+    "effective_from": "2026-10-01", "sha256": "4d1e" + "0" * 60,
+}
+
+
+def is_problem(r, status):
+    """Every error has the same shape: RFC 9457 Problem Details plus our request_id."""
+    body = r.json()
+    assert r.status_code == status
+    assert r.headers["content-type"] == "application/problem+json"
+    assert {"type", "title", "status", "detail", "instance", "request_id"} <= body.keys()
+    assert body["status"] == status and body["request_id"] == r.headers["x-request-id"]
+    return body
+
+
+def test_list_is_an_envelope_filtered_by_who_asks(client, as_user, records):
+    bob = client.get("/v1/documents", params={"limit": 100}, headers=as_user("bob")).json()
+    alice = client.get("/v1/documents", params={"limit": 100}, headers=as_user("alice")).json()
+    assert set(bob) == {"items", "next_cursor"} and bob["next_cursor"] is None
+    assert len(bob["items"]) == len(records) == 10
+    assert "finance-q3-report" not in {d["id"] for d in alice["items"]}  # finance only
+    assert len(alice["items"]) == 9
+
+
+def test_get_returns_an_etag(client, as_user):
+    r = client.get("/v1/documents/hr-handbook-2026", headers=as_user("lena"))
+    assert r.status_code == 200 and r.headers["etag"] == '"v1"'
+    assert r.json()["title"] == "HR Handbook 2026"
+
+
+def test_missing_document_is_a_404_problem(client, as_user):
+    body = is_problem(client.get("/v1/documents/nope", headers=as_user("lena")), 404)
+    assert body["instance"] == "/v1/documents/nope"
+
+
+def test_no_user_header_is_401(client):
+    is_problem(client.get("/v1/documents"), 401)
+
+
+def test_create_returns_201_location_and_etag(client, as_user):
+    r = client.post("/v1/documents", json=NEW_DOC, headers=as_user("priya"))
+    assert r.status_code == 201
+    assert r.headers["location"] == "/v1/documents/engineering-runbook-e-4012"
+    assert r.headers["etag"] == '"v1"'
+    assert client.get(r.headers["location"], headers=as_user("priya")).status_code == 200
+
+
+def test_duplicate_sha256_is_409(client, as_user):
+    client.post("/v1/documents", json=NEW_DOC, headers=as_user("priya"))
+    body = is_problem(client.post("/v1/documents", json=NEW_DOC | {"title": "Copy"}, headers=as_user("priya")), 409)
+    assert body["type"].endswith("/duplicate-document")
+
+
+def test_idempotency_key_replays_the_same_201(client, db, as_user):
+    key = as_user("priya", **{"Idempotency-Key": "8e03978e-40d5-43e8-bc93-6894a57f9324"})
+    first = client.post("/v1/documents", json=NEW_DOC, headers=key)
+    retry = client.post("/v1/documents", json=NEW_DOC, headers=key)
+    assert (first.status_code, retry.status_code) == (201, 201)
+    assert retry.json() == first.json() and retry.headers["location"] == first.headers["location"]
+    assert retry.headers["idempotent-replayed"] == "true"
+    assert db.scalar(select(func.count()).select_from(Document)) == 11  # 10 seeded + exactly one
+
+
+def test_same_key_with_a_different_body_is_422(client, as_user):
+    key = as_user("priya", **{"Idempotency-Key": "k-1"})
+    client.post("/v1/documents", json=NEW_DOC, headers=key)
+    is_problem(client.post("/v1/documents", json=NEW_DOC | {"title": "Other"}, headers=key), 422)
+
+
+def test_patch_needs_if_match_and_rejects_a_stale_etag(client, as_user):
+    url, h = "/v1/documents/eng-runbook-payments", as_user("priya")
+    tag = client.get(url, headers=h).headers["etag"]
+    is_problem(client.patch(url, json={"summary": "x"}, headers=h), 428)
+    marco = client.patch(url, json={"summary": "Retry with the same key."}, headers=h | {"If-Match": tag})
+    assert marco.status_code == 200 and marco.headers["etag"] == '"v2"'
+    priya = client.patch(url, json={"summary": "Retry with a new key."}, headers=h | {"If-Match": tag})
+    assert "current version is \"v2\"" in is_problem(priya, 412)["detail"]
+
+
+def test_delete_is_soft_and_idempotent(client, db, as_user):
+    url, h = "/v1/documents/hr-travel-policy", as_user("lena")
+    assert client.delete(url, headers=h).status_code == 204
+    assert client.delete(url, headers=h).status_code == 204  # deleting twice: still gone
+    is_problem(client.get(url, headers=h), 404)
+    assert db.get(Document, "hr-travel-policy").deleted_at is not None  # kept for audit
+
+
+def test_cursor_pagination_visits_every_document_once(client, as_user):
+    seen, cursor = [], None
+    while True:
+        params = {"limit": 3} | ({"cursor": cursor} if cursor else {})
+        page = client.get("/v1/documents", params=params, headers=as_user("bob")).json()
+        seen += [d["id"] for d in page["items"]]
+        if not (cursor := page["next_cursor"]):
+            break
+    assert len(seen) == len(set(seen)) == 10 and seen == sorted(seen)
+
+
+@pytest.mark.parametrize("cursor", ["not-base64!", "e30="])  # garbage, and a valid but empty JSON object
+def test_bad_cursor_is_400(client, as_user, cursor):
+    is_problem(client.get("/v1/documents", params={"cursor": cursor}, headers=as_user("bob")), 400)

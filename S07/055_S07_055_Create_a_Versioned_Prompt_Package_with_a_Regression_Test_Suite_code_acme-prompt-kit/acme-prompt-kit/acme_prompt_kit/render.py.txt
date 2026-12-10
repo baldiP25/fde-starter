@@ -1,0 +1,74 @@
+"""Render a versioned prompt (prompt.yaml + Jinja2 templates) into chat messages.
+
+prompts/<task>/<version>/prompt.yaml names the model, its parameters and the messages; each
+message is a template file, an inline `content` string, or `examples` (the few-shot examples of
+the prompt.yaml as earlier user/assistant turns). StrictUndefined: a missing value is an error,
+never an empty string in the prompt.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
+from .config import ROOT
+
+PROMPTS = ROOT / "prompts"
+GOLDEN = ROOT / "golden"
+
+
+def load_prompt(task: str, version: str) -> dict:
+    folder = PROMPTS / task / version
+    spec = yaml.safe_load((folder / "prompt.yaml").read_text())
+    spec["folder"] = folder
+    return spec
+
+
+def output_schema(spec: dict):
+    """The Pydantic model named in prompt.yaml `output.schema`, or None."""
+    name = (spec.get("output") or {}).get("schema")
+    if not name:
+        return None
+    from .schemas import SCHEMAS  # local import: render.py works without pydantic models too
+    return SCHEMAS[name]
+
+
+def render_spec(spec: dict, folder: Path, **values) -> list[dict]:
+    env = Environment(loader=FileSystemLoader(folder), undefined=StrictUndefined, keep_trailing_newline=True)
+    model = output_schema(spec)
+    if model is not None and "schema" not in values:  # one source of truth: the code's contract
+        values["schema"] = json.dumps(model.model_json_schema())
+    msgs = []
+    for m in spec["messages"]:
+        if m == "examples":  # few-shot examples as earlier user/assistant turns, in order
+            for text, label in spec.get("examples", []):
+                msgs += [{"role": "user", "content": text}, {"role": "assistant", "content": label}]
+            continue
+        if "template" in m:
+            text = env.get_template(m["template"]).render(**values)
+        else:
+            text = env.from_string(m["content"]).render(**values)
+        msgs.append({"role": m["role"], "content": text.strip()})
+    return msgs
+
+
+def call_params(spec: dict) -> dict:
+    """The request parameters of a prompt version: `params` plus a top-level `reasoning_effort`."""
+    p = dict(spec.get("params", {}))
+    if spec.get("reasoning_effort"):
+        p["reasoning_effort"] = spec["reasoning_effort"]
+    return p
+
+
+def render(spec: dict, **values) -> list[dict]:
+    return render_spec(spec, spec["folder"], **values)
+
+
+def load_golden(task: str) -> dict:
+    return yaml.safe_load((GOLDEN / f"{task}.yaml").read_text())
+
+
+def case_documents(golden: dict, case: dict) -> list[dict]:
+    return [{"id": i, "text": golden["documents"][i].strip()} for i in case["context"]]

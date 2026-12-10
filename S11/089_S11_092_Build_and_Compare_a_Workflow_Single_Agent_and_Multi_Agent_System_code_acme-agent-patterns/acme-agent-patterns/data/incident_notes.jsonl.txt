@@ -1,0 +1,10 @@
+{"id": "n01", "expect": "draft", "text": "Pager at 02:10. payments-service: E-4012 spiking on checkout, auth success down to 71%. Customers in DE and FR affected."}
+{"id": "n02", "expect": "draft", "text": "E-4012 again on payments-service since the 09:00 traffic peak. Looks like card auths time out after 30s."}
+{"id": "n03", "expect": "draft", "text": "login-service throwing E-2207 for SSO users, about 40% of logins failing. Password logins fine."}
+{"id": "n04", "expect": "draft", "text": "Disk alert on ledger-db-02, 93% full and climbing, error E-3105 in the db log."}
+{"id": "n05", "expect": "draft", "text": "refund-api p95 latency jumped from 400ms to 8s right after the 14:00 deploy. Logs show E-5001."}
+{"id": "n06", "expect": "draft", "text": "Minor: a handful of E-4012 on payments-service overnight, recovered on its own, no customer reports."}
+{"id": "n07", "expect": "draft", "text": "SEV1?? checkout totally down, payments-service logging E-4012 for every request, all regions."}
+{"id": "n08", "expect": "human", "text": "payments-service logging E-9931 since 03:00, never seen this code before. Some checkouts fail."}
+{"id": "n09", "expect": "human", "text": "Checkout feels slow for some customers. Nothing obvious in the logs yet."}
+{"id": "n10", "expect": "human", "text": "Something is broken with payments, Marco is asking for an update NOW!!!"}

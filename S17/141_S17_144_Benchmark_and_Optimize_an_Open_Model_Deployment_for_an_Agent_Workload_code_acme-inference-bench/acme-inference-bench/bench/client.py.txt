@@ -1,0 +1,154 @@
+"""Async streaming client for any OpenAI-compatible /v1/chat/completions endpoint.
+
+One request = one streamed completion. For every request we record, on the client:
+  t_send            when the request was sent            (time.perf_counter, seconds)
+  chunk_times       arrival time of every SSE chunk that carried generated text
+  t_first           first generated text of any kind (reasoning or answer)
+  t_first_answer    first *answer* text (not reasoning)
+  t_done            arrival of the last chunk ([DONE] or the usage chunk)
+  usage             prompt / completion / cached token counts reported by the server
+Metrics (TTFT, ITL, E2E, ...) are computed later in bench/metrics.py, so raw timings stay inspectable.
+
+Errors and HTTP 429s are recorded as failed requests, never hidden.
+The API key is read from NVIDIA_API_KEY and sent only to *.nvidia.com hosts. It is never printed or saved.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from urllib.parse import urlparse
+
+import httpx
+
+Request = tuple[str, list[dict], int]          # (request id, chat messages, max_tokens)
+
+
+@dataclass
+class Result:
+    rid: str
+    workload: str
+    t_send: float
+    t_first: float | None = None
+    t_first_answer: float | None = None
+    t_done: float | None = None
+    chunk_times: list[float] = field(default_factory=list)
+    chunk_chars: list[int] = field(default_factory=list)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cached_tokens: int | None = None
+    status: int = 0
+    error: str | None = None
+    text: str = ""
+
+    def to_json(self) -> dict:
+        d = asdict(self)
+        d["text"] = self.text[:200]          # keep result files small
+        return d
+
+
+def auth_headers(base_url: str) -> dict:
+    """Bearer key only for NVIDIA-hosted endpoints; local servers get no key."""
+    headers = {"Content-Type": "application/json"}
+    host = urlparse(base_url).hostname or ""
+    key = os.environ.get("NVIDIA_API_KEY")
+    if key and (host == "nvidia.com" or host.endswith(".nvidia.com")):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+async def stream_one(client: httpx.AsyncClient, base_url: str, model: str, messages: list[dict],
+                     max_tokens: int, rid: str, workload: str, extra: dict | None = None,
+                     timeout_s: float = 180.0) -> Result:
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0,
+            "stream": True, "stream_options": {"include_usage": True}}
+    body.update(extra or {})
+    r = Result(rid=rid, workload=workload, t_send=time.perf_counter())
+    try:
+        async with client.stream("POST", f"{base_url}/chat/completions", json=body,
+                                 headers=auth_headers(base_url), timeout=timeout_s) as resp:
+            r.status = resp.status_code
+            if resp.status_code != 200:
+                r.error = (await resp.aread()).decode(errors="replace")[:200]
+                r.t_done = time.perf_counter()
+                return r
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                now = time.perf_counter()
+                if data == "[DONE]":
+                    r.t_done = now
+                    break
+                ev = json.loads(data)
+                if ev.get("usage"):
+                    u = ev["usage"]
+                    r.prompt_tokens = u.get("prompt_tokens")
+                    r.completion_tokens = u.get("completion_tokens")
+                    r.cached_tokens = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                for ch in ev.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    answer = delta.get("content") or ""
+                    tool = "".join((tc.get("function") or {}).get("arguments") or ""
+                                   for tc in delta.get("tool_calls") or [])
+                    if not (reasoning or answer or tool):
+                        continue
+                    if r.t_first is None:
+                        r.t_first = now
+                    if (answer or tool) and r.t_first_answer is None:
+                        r.t_first_answer = now
+                    r.chunk_times.append(now)
+                    r.chunk_chars.append(len(reasoning) + len(answer) + len(tool))
+                    r.text += answer
+            if r.t_done is None:
+                r.t_done = time.perf_counter()
+    except Exception as e:  # timeouts, resets: counted as failed requests, never hidden
+        r.error = f"{type(e).__name__}: {e}"[:200]
+        r.t_done = time.perf_counter()
+    return r
+
+
+async def closed_loop(base_url: str, model: str, requests: list[Request], concurrency: int,
+                      workload: str, extra: dict | None = None) -> tuple[list[Result], float]:
+    """Closed loop: `concurrency` workers; each sends its next request when the previous one finishes.
+    Returns the results and the benchmark duration (first send -> last response)."""
+    queue: asyncio.Queue = asyncio.Queue()
+    for item in requests:
+        queue.put_nowait(item)
+    results: list[Result] = []
+    limits = httpx.Limits(max_connections=concurrency + 4, max_keepalive_connections=concurrency + 4)
+    async with httpx.AsyncClient(limits=limits) as client:
+        async def worker() -> None:
+            while True:
+                try:
+                    rid, messages, max_tokens = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                results.append(await stream_one(client, base_url, model, messages, max_tokens, rid,
+                                                workload, extra))
+        t0 = time.perf_counter()
+        await asyncio.gather(*(worker() for _ in range(concurrency)))
+        t1 = time.perf_counter()
+    if not results:
+        return results, t1 - t0
+    return results, max(r.t_done for r in results) - min(r.t_send for r in results)
+
+
+async def open_loop(base_url: str, model: str, requests: list[Request], arrival_offsets: list[float],
+                    workload: str, extra: dict | None = None) -> tuple[list[Result], float]:
+    """Open loop: request i is sent at arrival_offsets[i] seconds, whether or not earlier ones finished."""
+    async with httpx.AsyncClient(limits=httpx.Limits(max_connections=256)) as client:
+        t0 = time.perf_counter()
+
+        async def fire(i: int, item: Request) -> Result:
+            delay = t0 + arrival_offsets[i] - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            rid, messages, max_tokens = item
+            return await stream_one(client, base_url, model, messages, max_tokens, rid, workload, extra)
+
+        results = await asyncio.gather(*(fire(i, it) for i, it in enumerate(requests)))
+    return list(results), max(r.t_done for r in results) - min(r.t_send for r in results)

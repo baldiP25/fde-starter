@@ -1,0 +1,72 @@
+"""`make speed`: what quantization buys on this machine, in-process with MLX-LM (batch 1, greedy).
+
+For every variant (bf16, 8-bit, 4-bit) and every round, in rotating order so drift hits all of them:
+  decode   4 short Acme chat prompts, up to 128 tokens: tokens after the first / time after the first
+  agent    one 2.5k-token agent call from workloads/agent.jsonl (no prompt cache between calls): TTFT
+Reports the median and the min-max range per variant (a shared machine is noisy; ranges are shown,
+not hidden) plus weights on disk. Results -> results/speed.json.
+
+  python -m bench.speed [--variants bf16,q8,q4] [--rounds 3]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+from local import models as M
+
+ROOT = Path(__file__).resolve().parents[1]
+CHAT = [
+    "How many weeks of paid parental leave do employees in Germany get, and how do I apply?",
+    "Explain in a few sentences what a payment issuer timeout is and why it hurts checkout.",
+    "Write a short, friendly reminder to the team to submit expenses before the month ends.",
+    "What should a new employee do in their first week at a software company?",
+]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--variants", default="bf16,q8,q4")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--out", default="results/speed.json")
+    a = ap.parse_args()
+    names = [v for v in a.variants.split(",") if M.available(v)]
+    loaded = {v: M.load(v) for v in names}
+    tok = loaded[names[0]][1]
+    chat = [M.chat_tokens(tok, [{"role": "user", "content": q}]) for q in CHAT]
+    agent_msgs = json.loads((ROOT / "workloads" / "agent.jsonl").read_text().splitlines()[0])["messages"]
+    agent = M.chat_tokens(tok, agent_msgs)
+    for v in names:                                            # warm-up: compile kernels, not recorded
+        M.generate(*loaded[v], chat[0], 8)
+    rec = {v: {"decode_tps": [], "agent_ttft_s": []} for v in names}
+    for rnd in range(a.rounds):
+        order = names[rnd % len(names):] + names[: rnd % len(names)]
+        for v in order:
+            model, tk = loaded[v]
+            for p in chat:
+                rec[v]["decode_tps"].append(M.generate(model, tk, p, 128)["decode_tps"])
+            rec[v]["agent_ttft_s"].append(M.generate(model, tk, agent, 24)["ttft_s"])
+        print(f"  round {rnd + 1}/{a.rounds} done", flush=True)
+    print(f"\nbatch 1, greedy · agent prompt {len(agent):,} tokens · {a.rounds} rounds x 4 chat prompts")
+    print(f"{'variant':<8} {'weights':>8} {'decode tok/s':>13} {'(range)':>10} {'agent TTFT':>11} {'(range)':>12}")
+    out = {"when": time.strftime("%Y-%m-%d %H:%M"), "agent_prompt_tokens": len(agent), "rounds": a.rounds, "variants": {}}
+    for v in names:
+        d, t = rec[v]["decode_tps"], rec[v]["agent_ttft_s"]
+        row = {"weights_gb": M.weight_bytes(v) / 1e9, "decode_tps_median": statistics.median(d), "decode_tps_min": min(d),
+               "decode_tps_max": max(d), "agent_ttft_ms_median": 1000 * statistics.median(t),
+               "agent_ttft_ms_min": 1000 * min(t), "agent_ttft_ms_max": 1000 * max(t), "raw": rec[v]}
+        out["variants"][v] = row
+        print(f"{M.LABELS[v]:<8} {row['weights_gb']:6.2f}GB {row['decode_tps_median']:10.0f}    "
+              f"{row['decode_tps_min']:3.0f}-{row['decode_tps_max']:<3.0f}  {row['agent_ttft_ms_median']:8.0f} ms  "
+              f"{row['agent_ttft_ms_min']:4.0f}-{row['agent_ttft_ms_max']:<4.0f} ms")
+    p = ROOT / a.out
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(out, indent=1))
+    print(f"wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Gate 4: can the next session (a person or a fresh agent) pick this up from HANDOFF.md alone?
+
+    python gates/handoff_check.py HANDOFF.md --branch task/x --passed 11
+
+A claim is not evidence: if you pass the real test count (--passed), a different claimed count fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mdsections import TODO, bullets, sections  # noqa: E402
+
+REQUIRED = ["state", "decisions", "open questions", "next step", "verification"]
+
+
+def claimed_passed(text: str) -> int | None:
+    m = re.search(r"(\d+)\s+passed", sections(text).get("verification", ""))
+    return int(m.group(1)) if m else None
+
+
+def validate_handoff(text: str, branch: str | None = None, actual_passed: int | None = None) -> list[str]:
+    errors: list[str] = []
+    sec = sections(text)
+    for name in REQUIRED:
+        if name not in sec:
+            errors.append(f"missing section: ## {name}")
+    if TODO.search(text):
+        errors.append("TODO left in HANDOFF.md")
+    if branch and branch not in sec.get("state", ""):
+        errors.append(f"state: name the branch ({branch})")
+    if "decisions" in sec and not bullets(sec["decisions"]):
+        errors.append("decisions: at least one bullet (what you chose and why)")
+    if "open questions" in sec and not bullets(sec["open questions"]):
+        errors.append("open questions: at least one bullet (write '- none' if there are none)")
+    if "next step" in sec and not sec["next step"].strip():
+        errors.append("next step: say what the next session does first")
+    claim = claimed_passed(text)
+    if "verification" in sec and claim is None:
+        errors.append("verification: record the test command and its result ('N passed')")
+    if claim is not None and actual_passed is not None and claim != actual_passed:
+        errors.append(f"CLAIM MISMATCH: handoff says {claim} passed, the gate measured {actual_passed}")
+    return errors
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path", nargs="?", default="HANDOFF.md")
+    ap.add_argument("--branch")
+    ap.add_argument("--passed", type=int)
+    a = ap.parse_args()
+    errs = validate_handoff(Path(a.path).read_text(), a.branch, a.passed)
+    for e in errs:
+        print(f"FAIL  {e}")
+    print("handoff_check: PASS" if not errs else f"handoff_check: {len(errs)} problem(s)")
+    sys.exit(1 if errs else 0)

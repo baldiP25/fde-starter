@@ -1,0 +1,41 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from minigpt.attention import MultiHeadAttention
+
+D_MODEL, N_HEAD, N_LAYER, T = 256, 8, 4, 256
+
+
+@pytest.mark.parametrize("n_kv, params, kv_bytes", [(8, 262_144, 2_097_152), (2, 163_840, 524_288), (1, 147_456, 262_144)])
+def test_params_and_kv_cache_bytes(n_kv, params, kv_bytes):
+    torch.manual_seed(0)
+    x = torch.randn(1, T, D_MODEL)
+    layers = [MultiHeadAttention(D_MODEL, N_HEAD, n_kv) for _ in range(N_LAYER)]
+    assert sum(p.numel() for p in layers[0].parameters()) == params
+    caches = [{} for _ in layers]
+    with torch.no_grad():
+        for layer, cache in zip(layers, caches):
+            layer(x, cache)  # prefill fills the cache with T tokens
+    measured = sum(c[n].numel() * c[n].element_size() for c in caches for n in ("k", "v"))
+    assert measured == kv_bytes == 2 * N_LAYER * n_kv * (D_MODEL // N_HEAD) * T * 4
+
+
+def test_cached_decode_equals_full_pass():
+    torch.manual_seed(0)
+    attn = MultiHeadAttention(D_MODEL, N_HEAD, 2)
+    x = torch.randn(1, 16, D_MODEL)
+    with torch.no_grad():
+        full = attn(x)
+        cache = {}
+        steps = [attn(x[:, i:i + 1], cache) for i in range(16)]
+    assert torch.allclose(torch.cat(steps, 1), full, atol=1e-5)
+
+
+def test_repeat_interleave_equals_enable_gqa():
+    torch.manual_seed(0)
+    q = torch.randn(1, 8, 32, 32)
+    k, v = torch.randn(2, 1, 2, 32, 32).unbind(0)
+    ours = F.scaled_dot_product_attention(q, k.repeat_interleave(4, 1), v.repeat_interleave(4, 1), is_causal=True)
+    builtin = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+    assert torch.allclose(ours, builtin, atol=1e-6)

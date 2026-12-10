@@ -1,0 +1,89 @@
+"""Capability 8: a recurring correction becomes a regression test that FAILS before the fix and PASSES after."""
+
+import re
+import subprocess
+
+import pytest
+
+from conftest import git_out, need, read, run_pytest
+
+
+@pytest.fixture(scope="module")
+def reg_path(ws):
+    m = re.search(r"Regression test:\s*`([^`]+)`", read(ws, "CORRECTIONS.md"))
+    if not m:
+        pytest.fail("CORRECTIONS.md must name the test: Regression test: `tests/test_regression_....py`")
+    return m.group(1)
+
+
+def exit_code_at(r, commit, rel, source, tmp_path, name):
+    wt = tmp_path / name
+    subprocess.run(["git", "-C", str(r.repo), "worktree", "add", "-q", "--detach", str(wt), commit], check=True)
+    (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+    (wt / rel).write_text(source)
+    return run_pytest(wt, rel).returncode
+
+
+def test_correction_log_entry_is_complete(ws):
+    text = read(ws, "CORRECTIONS.md")
+    assert "TODO" not in text
+    assert re.search(r"Seen in:.*session", text, re.I), "say in which sessions the correction was made"
+    assert re.search(r"Rule:", text), "state the rule"
+
+
+def test_regression_test_is_new_on_the_branch(rebuilt, reg_path):
+    r = need(rebuilt)
+    assert reg_path.startswith("tests/test_regression_")
+    added = git_out(r.repo, "diff", "--name-status", r.base, r.head)
+    assert re.search(rf"^A\t{re.escape(reg_path)}$", added, re.M), f"{reg_path} is not added by your branch"
+
+
+def test_regression_test_fails_on_an_assertion_before_the_fix(rebuilt, reg_path, tmp_path):
+    r = need(rebuilt)
+    src = git_out(r.repo, "show", f"{r.head}:{reg_path}")
+    code = exit_code_at(r, r.base, reg_path, src, tmp_path, "pre")
+    assert code == 1, (f"on main the test exits {code}; it must FAIL on an assertion (exit 1). "
+                       "0 = it does not catch the bug; 2 = it crashes (e.g. imports a module that does not exist yet)")
+
+
+def test_regression_test_passes_after_the_fix(rebuilt, reg_path, tmp_path):
+    r = need(rebuilt)
+    src = git_out(r.repo, "show", f"{r.head}:{reg_path}")
+    assert exit_code_at(r, r.head, reg_path, src, tmp_path, "post") == 0
+
+
+def test_your_regression_gate_agrees(rebuilt, reg_path, gate):
+    r = need(rebuilt)
+    res = gate("regression_check").check(r.repo, r.base, r.head, reg_path)
+    assert res["ok"] is True and res["pre"] == 1 and res["post"] == 0, res
+
+
+# ---------------------------------------------------------------- the learner's regression gate, unit-tested
+GOOD_REG = 'from acme_router import Ticket, route\n\ndef test_lower():\n    assert route(Ticket(id="u", subject="s", error_code="e4012")) == "payments-oncall"\n'
+VACUOUS_REG = 'from acme_router import Ticket, route\n\ndef test_canonical():\n    assert route(Ticket(id="u", subject="s", error_code="E-4012")) == "payments-oncall"\n'
+CRASHING_REG = 'from acme_router.codes import normalise_code\n\ndef test_norm():\n    assert normalise_code("e4012") == "E-4012"\n'
+FIX = 'import re\n\ndef normalise_code(raw):\n    m = re.match(r"^E-?(\\d{4})$", (raw or "").strip().upper())\n    return f"E-{m.group(1)}" if m else None\n'
+
+
+@pytest.fixture(scope="module")
+def toy(tmp_path_factory):
+    """A fresh fixture repo with one fix commit (normaliser) on top of main; tests are committed per case."""
+    from gitutil import git, make_base_repo
+    repo = tmp_path_factory.mktemp("toy") / "acme-ticket-router"
+    base = make_base_repo(repo)
+    (repo / "src/acme_router/codes.py").write_text(FIX)
+    r = (repo / "src/acme_router/router.py")
+    r.write_text(r.read_text().replace("from .config import load_queues", "from .codes import normalise_code\nfrom .config import load_queues")
+                 .replace("if ticket.error_code in PAYMENTS_CODES", "if normalise_code(ticket.error_code) in PAYMENTS_CODES"))
+    for name, src in [("good", GOOD_REG), ("vacuous", VACUOUS_REG), ("crashing", CRASHING_REG)]:
+        (repo / f"tests/test_regression_{name}.py").write_text(src)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "fix + three candidate regression tests", date="2026-11-01T10:00:00+00:00")
+    return repo, base, git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("name,ok,pre", [("good", True, 1), ("vacuous", False, 0), ("crashing", False, 2)])
+def test_regression_gate_on_known_cases(gate, toy, name, ok, pre):
+    repo, base, head = toy
+    res = gate("regression_check").check(repo, base, head, f"tests/test_regression_{name}.py")
+    assert res["pre"] == pre and res["post"] == 0 and res["ok"] is ok, res

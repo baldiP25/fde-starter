@@ -1,0 +1,42 @@
+"""ONE real call to the NVIDIA API. Skipped by default; run it with:  make test-live
+
+It checks the contract and the behaviour (schema valid, the handbook cited, tokens reported),
+never the exact words: a real model may phrase the answer differently every time.
+"""
+
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.db import Base, make_engine
+from app.main import create_app
+from app.models.ask_v2 import AskResponseV2
+from app.seed import seed
+from tests.conftest import LENA_QUESTION
+
+pytestmark = pytest.mark.live
+
+
+def test_live_ask_v2(tmp_path):
+    settings = Settings(database_url=f"sqlite:///{tmp_path / 'live.db'}")  # the key comes from .env
+    if settings.nvidia_api_key is None:
+        pytest.skip("no NVIDIA_API_KEY in .env")
+    key = settings.nvidia_api_key.get_secret_value()
+    print(f"\nNVIDIA_API_KEY: {key[:6]}****…**** ({len(key)} chars) · model {settings.llm_model}")
+    engine = make_engine(settings.database_url)
+    Base.metadata.create_all(engine)
+    seed(engine)
+    with TestClient(create_app(settings)) as client:  # no overrides: the real NvidiaLLMClient
+        t0 = time.perf_counter()
+        r = client.post("/v2/ask", json={"question": LENA_QUESTION}, headers={"X-Acme-User": "lena"})
+        latency = time.perf_counter() - t0
+    engine.dispose()
+    assert r.status_code == 200, r.text
+    body = AskResponseV2.model_validate(r.json())  # the schema holds
+    assert body.answer.strip()
+    assert any(c.doc_id == "hr-handbook-2026" and 14 in c.pages for c in body.citations)
+    assert body.usage.tokens > 0
+    print(f"answer: {body.answer}")
+    print(f"citations: {[(c.doc_id, c.pages) for c in body.citations]} · tokens {body.usage.tokens} · {latency:.2f} s")

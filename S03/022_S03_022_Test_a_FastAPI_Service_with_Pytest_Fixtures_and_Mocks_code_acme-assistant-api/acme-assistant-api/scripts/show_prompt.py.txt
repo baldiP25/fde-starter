@@ -1,0 +1,45 @@
+"""Print the exact prompt the assistant would send to the LLM, as a given user, WITHOUT calling it.
+
+    python scripts/show_prompt.py "How many weeks of parental leave do I get in Germany?" --user lena
+
+It runs the real ask service against a throwaway SQLite copy of the seed data, with the
+FakeLLMClient from the tests, and prints fake_llm.calls[0]: what the model would have seen.
+"""
+
+import argparse
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from sqlalchemy.orm import Session  # noqa: E402
+
+from app.db import Base, make_engine  # noqa: E402
+from app.deps import USERS  # noqa: E402
+from app.llm import FakeLLMClient  # noqa: E402
+from app.models.ask import AskRequest  # noqa: E402
+from app.seed import seed  # noqa: E402
+from app.services.ask import answer_question  # noqa: E402
+
+
+async def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("question")
+    p.add_argument("--user", default="lena", choices=sorted(USERS))
+    args = p.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        engine = make_engine(f"sqlite:///{Path(tmp) / 'prompt.db'}")
+        Base.metadata.create_all(engine)
+        seed(engine)
+        fake_llm = FakeLLMClient()
+        with Session(engine) as db:
+            await answer_question(AskRequest(question=args.question), db, USERS[args.user], fake_llm)
+        engine.dispose()
+    for message in fake_llm.calls[0]:
+        print(f"--- {message['role']}\n{message['content']}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

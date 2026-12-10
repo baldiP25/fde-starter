@@ -1,0 +1,115 @@
+"""The Acme Incident Desk "world" for the hand-written agents (Videos 4 and 5): local and deterministic.
+
+Reads the same fixtures as everything else (data/oncall.yaml, runbooks.yaml, status.json,
+tickets_seed.json) and keeps one run's tickets and comments in memory, so a run can be scored.
+
+Two worlds:
+  calm      no ticket for E-4012 yet               -> the right move is to open exactly one
+  existing  Sam opened INC-331 for E-4012 at 02:12 -> update INC-331, do NOT open a second one
+"""
+from __future__ import annotations
+
+import copy
+import difflib
+
+from acme_agents import data
+
+
+def _unknown_service(service: str) -> dict:
+    hint = difflib.get_close_matches(service, data.services(), n=1, cutoff=0.4)
+    return {"error": f"service '{service}' not found" + (f"; did you mean '{hint[0]}'?" if hint else "")}
+
+
+def _code(s: str | None) -> str:
+    return (s or "").upper().replace("-", "").replace("‑", "")
+
+
+class World:
+    def __init__(self, kind: str = "calm"):
+        seed = data.tickets_seed()
+        self.kind = kind
+        self.tickets = [dict(t, status="open", comments=[]) for t in copy.deepcopy(seed["open"])]
+        if kind == "existing":
+            self.tickets.append(dict(copy.deepcopy(seed["existing_e4012"]), status="open", comments=[]))
+        self.next_id = seed["next_id"]
+        self.created: list[str] = []
+        self.comments: list[tuple[str, str]] = []
+        self.paged: list[dict] = []
+
+    # ---- read-only tools
+    def lookup_oncall(self, service: str) -> dict:
+        row = data.oncall().get(service)
+        return {"service": service, **row} if row else _unknown_service(service)
+
+    def get_runbook(self, error_code: str) -> dict:
+        rb = data.runbooks().get(error_code.strip().upper().replace("‑", "-"))
+        return rb or {"error": f"no runbook for '{error_code}'; known codes: {sorted(data.runbooks())}"}
+
+    def check_status(self, service: str) -> dict:
+        st = data.status().get(service)
+        return {"service": service, **st} if st else _unknown_service(service)
+
+    def search_tickets(self, service: str, error_code: str) -> dict:
+        """Fixed version: normalises the code, and explains an empty result."""
+        if service not in data.oncall():
+            return _unknown_service(service)
+        hits = [{k: t.get(k) for k in ("id", "title", "status", "severity", "opened_by")} for t in self.tickets
+                if t["service"] == service and _code(t.get("error_code")) == _code(error_code)]
+        if hits:
+            return {"results": hits}
+        return {"results": [], "note": f"no tickets for {service} with {error_code} (open or closed); "
+                                       "create one with create_ticket if this is a new incident"}
+
+    def search_tickets_broken(self, service: str, error_code: str) -> list:
+        """Video 4's planted bug, kept for the demo: compares 'E-4012' with a stored 'E4012', no explanation."""
+        return [t for t in self.tickets if t["service"] == service and (t.get("error_code") or "").replace("-", "") == error_code]
+
+    # ---- write tools
+    def add_ticket_comment(self, ticket_id: str, text: str) -> dict:
+        t = next((t for t in self.tickets if t["id"] == ticket_id), None)
+        if not t:
+            return {"error": f"ticket {ticket_id} not found"}
+        t["comments"].append(text)
+        self.comments.append((ticket_id, text))
+        return {"ok": True, "ticket_id": ticket_id, "comments": len(t["comments"])}
+
+    def page_person(self, person: str, reason: str) -> dict:
+        self.paged.append({"person": person, "reason": reason})   # only reached after a human approved
+        return {"paged": person}
+
+    def create_ticket(self, title: str, service: str, error_code: str, severity: str = "sev2") -> dict:
+        """Video 5's world: opens a NEW ticket every time it is called (no dedupe yet; Video 6 adds it)."""
+        if severity not in ("sev1", "sev2", "sev3"):
+            return {"error": f"severity must be sev1, sev2 or sev3, not '{severity}'"}
+        if service not in data.oncall():
+            return _unknown_service(service)
+        tid = f"INC-{self.next_id}"
+        self.next_id += 1
+        self.tickets.append({"id": tid, "title": title, "service": service, "error_code": error_code,
+                             "severity": severity, "status": "open", "comments": [], "opened_by": "desk"})
+        self.created.append(tid)
+        return {"ok": True, "id": tid}
+
+    def get_update_template(self) -> dict:
+        return {"template": TEMPLATE}
+
+    # ---- dispatch and scoring
+    def call(self, name: str, args: dict) -> dict:
+        fn = getattr(self, name, None) if name in TOOL_NAMES else None
+        if fn is None:
+            return {"error": f"unknown tool '{name}'; available: {TOOL_NAMES}"}
+        try:
+            return fn(**args)
+        except TypeError as e:
+            return {"error": f"bad arguments for {name}: {e}"}
+
+    def ticket_ok(self) -> bool:
+        if self.kind == "calm":
+            return len(self.created) == 1
+        return not self.created and any(tid == "INC-331" for tid, _ in self.comments)
+
+
+TEMPLATE = ("Manager update template: 1) impact in one sentence, 2) what we are doing now (runbook step), "
+            "3) ticket id, 4) next update time. At most 80 words. No customer personal data.")
+TOOL_NAMES = ["lookup_oncall", "check_status", "get_runbook", "search_tickets", "create_ticket",
+              "add_ticket_comment", "get_update_template"]

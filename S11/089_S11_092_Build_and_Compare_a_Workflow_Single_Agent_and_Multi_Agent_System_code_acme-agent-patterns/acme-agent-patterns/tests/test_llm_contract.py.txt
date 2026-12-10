@@ -1,0 +1,72 @@
+"""Offline contract tests for augmented_call(), using the response recorded in fixtures/wire_response.json.
+
+No network, no key: a fake client replays the recorded payload (and, for the retry and
+schema tests, a scripted failure).
+"""
+import json
+from pathlib import Path
+from typing import Literal
+
+import pytest
+from openai.types.chat import ChatCompletion
+from pydantic import BaseModel
+
+from acme_agents.llm import FailClosed, Meter, augmented_call
+
+FIXTURE = Path(__file__).parent / "fixtures" / "wire_response.json"
+RECORDED = ChatCompletion.model_validate(json.loads(FIXTURE.read_text()))
+
+
+class FakeClient:
+    """Replays scripted outcomes: a ChatCompletion is returned, an exception is raised."""
+    def __init__(self, *outcomes):
+        self.outcomes, self.requests = list(outcomes), []
+        self.chat = self.completions = self
+
+    def create(self, **body):
+        self.requests.append(body)
+        out = self.outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+def reply(content: str) -> ChatCompletion:
+    data = json.loads(FIXTURE.read_text())
+    data["choices"][0] = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}
+    return ChatCompletion.model_validate(data)
+
+
+def test_tool_call_is_returned_as_data_not_executed():
+    fake, meter = FakeClient(RECORDED), Meter()
+    turn = augmented_call(fake, [{"role": "user", "content": "Who is on call?"}], tools=[{"type": "function"}], meter=meter)
+    assert turn.finish_reason == "tool_calls"
+    assert [(c.name, c.arguments) for c in turn.tool_calls] == [("lookup_oncall", {"service": "payments-service"})]
+    assert fake.requests[0]["tool_choice"] == "auto" and fake.requests[0]["temperature"] == 0
+    assert (meter.calls, meter.prompt_tokens, meter.completion_tokens) == (1, 158, 42)
+
+
+def test_transient_error_is_retried(monkeypatch):
+    monkeypatch.setattr("acme_agents.llm.time.sleep", lambda s: None)
+    fake, trace = FakeClient(TimeoutError("slow"), RECORDED), []
+    turn = augmented_call(fake, [{"role": "user", "content": "hi"}], retries=2, trace=trace)
+    assert turn.finish_reason == "tool_calls" and len(fake.requests) == 2
+    assert trace[0] == {"event": "retry", "attempt": 1, "error": "TimeoutError"}
+
+
+class Route(BaseModel):
+    route: Literal["policy", "incident", "finance", "other"]
+    service: str | None
+
+
+def test_schema_repaired_once_then_valid():
+    fake = FakeClient(reply('{"route": "outage"}'), reply('{"route": "incident", "service": "payments-service"}'))
+    turn = augmented_call(fake, [{"role": "user", "content": "E-4012"}], schema=Route)
+    assert turn.parsed == Route(route="incident", service="payments-service")
+    assert "did not match the schema" in fake.requests[1]["messages"][-1]["content"]
+
+
+def test_schema_fails_closed():
+    fake = FakeClient(reply("not json"), reply('{"route": "outage"}'))
+    with pytest.raises(FailClosed):
+        augmented_call(fake, [{"role": "user", "content": "E-4012"}], schema=Route)

@@ -1,0 +1,83 @@
+"""Everything a handler needs, provided by FastAPI's dependency injection.
+
+Tests swap any of these with app.dependency_overrides (see tests/conftest.py).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Annotated
+
+from fastapi import Depends, Header, HTTPException, Request
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.llm import LLMClient
+
+
+@lru_cache  # read the environment once per process
+def get_settings() -> Settings:
+    return Settings()
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+
+
+def get_llm(request: Request) -> LLMClient:
+    return request.app.state.llm  # created once, in the lifespan (app/main.py)
+
+
+LLM = Annotated[LLMClient, Depends(get_llm)]
+
+
+def get_db(request: Request) -> Iterator[Session]:
+    session = request.app.state.sessionmaker()  # one session per request
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+DB = Annotated[Session, Depends(get_db)]
+
+
+@dataclass(frozen=True)
+class User:
+    name: str
+    groups: frozenset[str]
+
+    def can_read(self, visibility: str) -> bool:
+        return visibility == "all-employees" or visibility in self.groups
+
+
+USERS = {
+    "lena": User("lena", frozenset({"all-employees", "hr"})),
+    "priya": User("priya", frozenset({"all-employees", "engineering"})),
+    "bob": User("bob", frozenset({"all-employees", "finance"})),
+    "alice": User("alice", frozenset({"all-employees"})),
+}
+
+
+def get_current_user(x_acme_user: Annotated[str | None, Header()] = None) -> User:
+    # DEV STUB, NOT SECURITY: it trusts a header anyone can send.
+    # Section 14 replaces this function with real token (JWT) validation.
+    if x_acme_user not in USERS:
+        raise HTTPException(401, "unknown user: send X-Acme-User (dev stub)")
+    return USERS[x_acme_user]
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def require_group(group: str):
+    def check(user: CurrentUser) -> User:
+        if group not in user.groups:
+            raise HTTPException(403, f"requires group '{group}'")
+        return user
+    return check

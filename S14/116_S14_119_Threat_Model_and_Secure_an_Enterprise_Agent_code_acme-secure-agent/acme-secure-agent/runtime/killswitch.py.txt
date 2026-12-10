@@ -1,0 +1,214 @@
+"""Kill switches (Video 8): flags in Postgres, checked by the worker before it claims a job and by the
+agent before every turn and tool call; plus the gateway layers for containerised agents.
+
+    python -m runtime.killswitch kill followthrough      # flag off + revoke its gateway tokens + stop its container
+    python -m runtime.killswitch unkill followthrough    # flags back on (revoked tokens stay revoked)
+    python -m runtime.killswitch status
+
+Layers, each timed: (1) flag in Postgres (agent and its tools), (2) the gateway: agent disabled and every
+session token it holds revoked, (3) `docker kill acme-agent-<name>` if such a container runs.
+
+Without Docker (no Postgres, no gateway): KILLSWITCH_STORE=sqlite keeps the same flags, job queue and
+mock Slack table in a local SQLite file (runtime/flags.sqlite3). Layer 1 works the same; layers 2 and 3
+report "not running". Use it for a laptop demo, not for production.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ADMIN = os.environ.get("GATEWAY_ADMIN", "http://127.0.0.1:18981")
+SCHEMA = (ROOT / "runtime" / "schema.sql").read_text() if (ROOT / "runtime" / "schema.sql").exists() else ""
+
+
+def dsn() -> str:
+    if os.environ.get("KILLSWITCH_DSN"):
+        return os.environ["KILLSWITCH_DSN"]
+    pw = (ROOT / ".dev-secrets" / "postgres_password").read_text().strip()
+    return f"postgresql://acme:{pw}@127.0.0.1:18932/acme"
+
+
+class PgFlags:
+    """Flags in Postgres: (agent, tool) -> enabled. tool '*' is the whole agent. Missing = enabled.
+    Also the follow-through job queue and the mock Slack table (runtime/worker.py)."""
+    kind = "Postgres"
+
+    def __init__(self, url: str | None = None) -> None:
+        import psycopg
+        self.conn = psycopg.connect(url or dsn(), autocommit=True, connect_timeout=3)
+
+    def q(self, sql: str, args: tuple = ()):
+        return self.conn.execute(sql, args)
+
+    def init(self) -> None:
+        self.conn.execute(SCHEMA)
+
+    def enabled(self, agent: str, tool: str = "*") -> bool:
+        rows = self.q("SELECT tool, enabled FROM kill_flags WHERE agent = %s AND tool IN ('*', %s)", (agent, tool)).fetchall()
+        return all(e for _, e in rows)
+
+    def set(self, agent: str, enabled: bool, tool: str = "*", reason: str = "") -> None:
+        self.q("INSERT INTO kill_flags (agent, tool, enabled, reason, updated_at) VALUES (%s, %s, %s, %s, now()) "
+               "ON CONFLICT (agent, tool) DO UPDATE SET enabled = EXCLUDED.enabled, reason = EXCLUDED.reason, "
+               "updated_at = now()", (agent, tool, enabled, reason))
+
+    def all(self) -> list[tuple]:
+        return self.q("SELECT agent, tool, enabled, reason, updated_at FROM kill_flags ORDER BY agent, tool").fetchall()
+
+    def flag_info(self, agent: str):
+        """(seconds since the agent flag changed, reason) or None."""
+        r = self.q("SELECT extract(epoch FROM now() - updated_at), reason FROM kill_flags WHERE agent = %s AND tool = '*'",
+                   (agent,)).fetchone()
+        return (float(r[0]), r[1]) if r else None
+
+    # ---- the follow-through worker's queue and the local mock of Slack
+    def queued(self, agent: str) -> int:
+        return self.q("SELECT count(*) FROM jobs WHERE agent = %s AND status = 'queued'", (agent,)).fetchone()[0]
+
+    def enqueue(self, agent: str, payload: dict) -> None:
+        self.q("INSERT INTO jobs (agent, payload) VALUES (%s, %s)", (agent, json.dumps(payload)))
+
+    def claim(self, agent: str):
+        r = self.q("UPDATE jobs SET status = 'done', claimed_at = now(), done_at = now() WHERE id = ("
+                   " SELECT id FROM jobs WHERE agent = %s AND status = 'queued' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"
+                   " RETURNING id, payload", (agent,)).fetchone()
+        return (r[0], r[1] if isinstance(r[1], dict) else json.loads(r[1])) if r else None
+
+    def same_recent(self, agent: str, text: str, window: float) -> int:
+        return self.q("SELECT count(*) FROM slack_posts WHERE agent = %s AND text = %s AND at > now() - %s * interval '1 second'",
+                      (agent, text, window)).fetchone()[0]
+
+    def post(self, agent: str, channel: str, text: str) -> None:
+        self.q("INSERT INTO slack_posts (agent, channel, text) VALUES (%s, %s, %s)", (agent, channel, text))
+
+
+class SqliteFlags(PgFlags):
+    """The same tables in a local SQLite file, for a machine without Docker (KILLSWITCH_STORE=sqlite)."""
+    kind = "SQLite (runtime/flags.sqlite3)"
+    PATH = ROOT / "runtime" / "flags.sqlite3"
+
+    def __init__(self, path: Path | None = None) -> None:
+        import sqlite3
+        import threading
+        self.conn = sqlite3.connect(str(path or self.PATH), check_same_thread=False, isolation_level=None, timeout=5)
+        self.lock = threading.Lock()
+        self.init()
+
+    def q(self, sql: str, args: tuple = ()):
+        sql = sql.replace("%s", "?").replace("now()", "julianday('now')")
+        with self.lock:
+            return self.conn.execute(sql, args)
+
+    def init(self) -> None:
+        with self.lock:
+            self.conn.executescript(
+                "CREATE TABLE IF NOT EXISTS kill_flags (agent TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '*', enabled INTEGER NOT NULL,"
+                " reason TEXT NOT NULL DEFAULT '', updated_at REAL, PRIMARY KEY (agent, tool));"
+                "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, payload TEXT NOT NULL,"
+                " status TEXT NOT NULL DEFAULT 'queued', claimed_at REAL, done_at REAL);"
+                "CREATE TABLE IF NOT EXISTS slack_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL,"
+                " channel TEXT NOT NULL, text TEXT NOT NULL, at REAL NOT NULL DEFAULT (julianday('now')));")
+
+    def all(self) -> list[tuple]:
+        import datetime as dt
+        rows = self.q("SELECT agent, tool, enabled, reason, updated_at FROM kill_flags ORDER BY agent, tool").fetchall()
+        return [(a, t, bool(e), r, dt.datetime(1970, 1, 1) + dt.timedelta(days=u - 2440587.5)) for a, t, e, r, u in rows]
+
+    def flag_info(self, agent: str):
+        r = self.q("SELECT (julianday('now') - updated_at) * 86400.0, reason FROM kill_flags WHERE agent = ? AND tool = '*'",
+                   (agent,)).fetchone()
+        return (float(r[0]), r[1]) if r else None
+
+    def claim(self, agent: str):
+        with self.lock:                                   # one writer at a time: BEGIN IMMEDIATE is SQLite's row lock
+            self.conn.execute("BEGIN IMMEDIATE")
+            r = self.conn.execute("SELECT id, payload FROM jobs WHERE agent = ? AND status = 'queued' ORDER BY id LIMIT 1",
+                                  (agent,)).fetchone()
+            if r:
+                self.conn.execute("UPDATE jobs SET status = 'done', claimed_at = julianday('now'), done_at = julianday('now')"
+                                  " WHERE id = ?", (r[0],))
+            self.conn.execute("COMMIT")
+        return (r[0], json.loads(r[1])) if r else None
+
+    def same_recent(self, agent: str, text: str, window: float) -> int:
+        return self.q("SELECT count(*) FROM slack_posts WHERE agent = ? AND text = ? AND at > julianday('now') - ? / 86400.0",
+                      (agent, text, window)).fetchone()[0]
+
+
+def store():
+    """The flag store this machine uses: Postgres (make up), or SQLite with KILLSWITCH_STORE=sqlite."""
+    return SqliteFlags() if os.environ.get("KILLSWITCH_STORE", "postgres").lower() == "sqlite" else PgFlags()
+
+
+class MemoryFlags:
+    """The same interface in memory (offline tests)."""
+
+    def __init__(self) -> None:
+        self.flags: dict[tuple[str, str], bool] = {}
+
+    def enabled(self, agent: str, tool: str = "*") -> bool:
+        return self.flags.get((agent, "*"), True) and self.flags.get((agent, tool), True)
+
+    def set(self, agent: str, enabled: bool, tool: str = "*", reason: str = "") -> None:
+        self.flags[(agent, tool)] = enabled
+
+
+def gateway(path: str, **body) -> dict | None:
+    """POST to the gateway admin API (host loopback only). None if the gateway isn't running."""
+    req = urllib.request.Request(ADMIN + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return json.loads(r.read())
+    except OSError:
+        return None
+
+
+def kill(agent: str, flags=None, reason: str = "make kill") -> dict:
+    flags = flags or store()
+    t0 = time.perf_counter()
+    out = {"agent": agent, "store": flags.kind.split(" ")[0]}
+    flags.set(agent, False, reason=reason)
+    out["flag_ms"] = round(1000 * (time.perf_counter() - t0), 1)
+    g = gateway("/admin/agent", agent=agent, enabled=False)
+    r = gateway("/admin/revoke", agent=agent)
+    out["gateway"] = "agent disabled, %d token(s) revoked" % r["revoked"] if g and r else "not running"
+    out["gateway_ms"] = round(1000 * (time.perf_counter() - t0), 1)
+    name = f"acme-agent-{agent}"
+    ps = subprocess.run(["docker", "ps", "-q", "--filter", f"name=^{name}$"], capture_output=True, text=True)
+    if ps.returncode == 0 and ps.stdout.strip():
+        subprocess.run(["docker", "kill", name], capture_output=True)
+        out["container"] = f"{name} killed"
+    else:
+        out["container"] = "none running"
+    out["total_ms"] = round(1000 * (time.perf_counter() - t0), 1)
+    return out
+
+
+def unkill(agent: str, flags=None) -> None:
+    flags = flags or store()
+    flags.set(agent, True, reason="make unkill")
+    gateway("/admin/agent", agent=agent, enabled=True)
+
+
+def main() -> None:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "kill":
+        r = kill(sys.argv[2])
+        print(f"KILL {r['agent']}: flag off in {r['store']} ({r['flag_ms']} ms); gateway: {r['gateway']}; "
+              f"container: {r['container']}; total {r['total_ms']} ms")
+    elif cmd == "unkill":
+        unkill(sys.argv[2])
+        print(f"UNKILL {sys.argv[2]}: flag on (revoked gateway tokens stay revoked; a new one must be issued)")
+    else:
+        for a, tool, en, why, at in store().all():
+            print(f"{a:14s} {tool:14s} {'ENABLED' if en else 'DISABLED':9s} {at:%H:%M:%S}  {why}")
+
+
+if __name__ == "__main__":
+    main()

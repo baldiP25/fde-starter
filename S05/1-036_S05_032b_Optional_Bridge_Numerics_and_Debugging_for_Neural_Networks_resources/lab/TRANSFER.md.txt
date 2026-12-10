@@ -1,0 +1,39 @@
+# Transfer challenge (about 45 minutes)
+
+Same four diagnostics, changed inputs. Copying the lab code will not be enough: each task changes the shape, the layer
+or the split, and asks you to explain a number you produce. No answers are published here.
+
+## 1. Masked log-softmax for a padded batch
+A batch of 3 sequences has lengths `[4, 2, 0]`, padded to 4 positions. Scores: `rng = np.random.default_rng(7);
+S = rng.normal(0, 30, (3, 4))`, plus one score set to `800.0` at `[0, 1]`.
+
+- Write `masked_log_softmax(S, lengths)` that returns log-probabilities over the valid positions only, `-inf` at padded
+  positions, and a whole row of `-inf` (never NaN) for the length-0 sequence. No RuntimeWarning.
+- Test it in float32 AND float64; check that `exp` of each non-empty row sums to 1.
+- Explain in two sentences why `np.log(stable_softmax(...))` would fail on row 0 even after the max shift.
+
+## 2. Gradient check on a different layer
+Replace the softmax regression with a two-layer network `logits = tanh(X W1 + b1) W2 + b2` (hidden size 8) on the lab's
+fixture. Write the backward pass yourself, then plant a bug: use `1 - h` instead of `1 - h**2` as tanh's derivative.
+
+- Run your `grad_check` (unchanged) on both backward passes. Report the max relative error and the worst parameter for each.
+- Repeat the step-size sweep for this network. Does the best h move compared with the video's 1e-5? Explain why it might.
+- Why does this network's check still work although the model is no longer convex?
+
+## 3. A different leak, a different split
+Add a feature to the fixture: for each row, the mean label of all rows from the same template ("template target encoding"),
+computed over the WHOLE dataset.
+
+- Evaluate softmax regression (from `model.py`) with and without the feature, on the group split. Report both accuracies.
+- Your leak report from the lab will show zero twins. Why does it miss this leak? Write a pipeline test that catches it.
+- Fix it by computing the encoding from training rows only (unseen templates get the training-set prior). Report the new score.
+
+## 4. Is it real, with a different metric?
+Compare A (20 epochs) with C (`lam=1e-2`) using **macro-F1** (Video 1b) instead of accuracy.
+
+- Plug macro-F1 into `paired_bootstrap_diff` and `seed_variance` without changing their code. Report the interval and the
+  wins/ties/losses over 10 seeds, and your verdict.
+- Then repeat for three different group splits. Does the verdict survive? What do you write in the release note?
+
+Deliverable: a short note with every number you quote, the command that produced it, and one sentence per task on what
+changed compared with the lab.

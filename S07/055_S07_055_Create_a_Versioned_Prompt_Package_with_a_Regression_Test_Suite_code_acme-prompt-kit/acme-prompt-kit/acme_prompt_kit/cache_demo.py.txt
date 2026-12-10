@@ -1,0 +1,128 @@
+"""Exact-match response cache, measured on real calls (Section 7 Video 7).
+
+Part 1 (route_request@1.1.0, gpt-oss-20b): a synthetic stream of 50 requests over 16 distinct
+messages of the golden set (repeats are common: an incident makes many people ask the same thing).
+  A) no cache: 50 API calls.   B) cache: one API call per distinct key, the rest are hits.
+  Requests run one at a time so latencies are not inflated by our own concurrency.
+Part 2 (answer_with_citations@1.0.0): a question-level cache (it would also skip retrieval) with and
+  without the permission set in the key: Bob (finance) asks first, then Alice (all-employees).
+  Plus version bump, TTL expiry and document invalidation (no extra calls).
+
+    python -m acme_prompt_kit.cache_demo        # about 70 API calls; writes runs/cache_demo.json
+"""
+from __future__ import annotations
+
+import json
+import random
+import statistics as st
+import time
+
+from . import registry
+from .cache import ResponseCache, make_key, normalise
+from .client import chat
+from .config import ROOT
+from .render import case_documents, load_golden
+
+PICK = [24, 60, 0, 13, 20, 36, 41, 48, 15, 28, 7, 8, 38, 34, 22, 56]
+COUNTS = [8, 6, 5, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1, 1]  # 50 requests
+SCOPE = {"finance": ["all-employees", "finance"], "payments-oncall": ["all-employees", "payments-oncall"]}
+
+
+def stream() -> list[tuple[str, str, list[str]]]:
+    cases = load_golden("route_request")["cases"]
+    reqs = [i for i, n in zip(PICK, COUNTS) for _ in range(n)]
+    random.Random(7).shuffle(reqs)
+    return [(cases[i]["message"], cases[i]["label"], SCOPE.get(cases[i]["label"], ["all-employees"])) for i in reqs]
+
+
+def part1(out: dict) -> None:
+    p = registry.load("route_request@1.1.0")
+    reqs = stream()
+    print(f"stream: {len(reqs)} requests, {len({m for m, _, _ in reqs})} distinct messages")
+    a, t0 = [], time.perf_counter()
+    for msg, gold, _scope in reqs:  # A) no cache
+        r = chat(registry.render(p, message=msg), model=p.model, params=p.params, timeout=60)
+        a.append(dict(msg=msg, label=r.content, gold=gold, ms=r.latency_s * 1000, pt=r.prompt_tokens, ct=r.completion_tokens))
+    wall_a = time.perf_counter() - t0
+    # B) cache, key = prompt version + digest + model + params + rendered messages + permission set
+    cache, b, t0 = ResponseCache(ttl_s=p.spec["cache"]["ttl_s"]), [], time.perf_counter()
+    for msg, gold, scope in reqs:
+        s = time.perf_counter()
+        msgs = registry.render(p, message=msg)
+        key = make_key(p.ref, p.digest, p.model, p.params, msgs, scope)
+        hit = cache.get(key)
+        if hit is not None:
+            b.append(dict(msg=msg, label=hit, gold=gold, ms=(time.perf_counter() - s) * 1000, pt=0, ct=0, hit=True))
+            continue
+        r = chat(msgs, model=p.model, params=p.params, timeout=60)
+        cache.put(key, r.content)
+        b.append(dict(msg=msg, label=r.content, gold=gold, ms=(time.perf_counter() - s) * 1000,
+                      pt=r.prompt_tokens, ct=r.completion_tokens, hit=False))
+    wall_b = time.perf_counter() - t0
+
+    def summ(rs, wall):
+        return dict(requests=len(rs), api_calls=sum(not r.get("hit") for r in rs), hits=sum(bool(r.get("hit")) for r in rs),
+                    wall_s=round(wall, 1), prompt_tokens=sum(r["pt"] for r in rs), completion_tokens=sum(r["ct"] for r in rs),
+                    correct=sum(r["label"].strip() == r["gold"] for r in rs))
+    sa, sb = summ(a, wall_a), summ(b, wall_b)
+    hit_ms = [r["ms"] for r in b if r["hit"]]
+    print(f"no cache: {sa['api_calls']} calls · {sa['wall_s']} s · {sa['prompt_tokens']:,} prompt tokens · correct {sa['correct']}/50")
+    print(f"cache:    {sb['api_calls']} calls + {sb['hits']} hits · {sb['wall_s']} s · {sb['prompt_tokens']:,} prompt tokens"
+          f" · correct {sb['correct']}/50 · hit p50 {st.median(hit_ms):.2f} ms")
+    out["part1"] = dict(no_cache=sa, cache=sb)
+
+
+def part2(out: dict) -> None:
+    g = load_golden("answer_with_citations")
+    cases = {c["id"]: c for c in g["cases"]}
+    p = registry.load("answer_with_citations@1.0.0")
+    naive, scoped, log = ResponseCache(ttl_s=3600), ResponseCache(ttl_s=3600), []
+
+    def ask(case_id: str, who: str) -> None:
+        c = cases[case_id]
+        q, perms = c["question"], c["permissions"]
+        k_naive = make_key(p.ref, p.digest, p.model, p.params, normalise(q), [])
+        k_scoped = make_key(p.ref, p.digest, p.model, p.params, normalise(q), perms)
+        n_hit, s_hit = naive.get(k_naive), scoped.get(k_scoped)
+        if s_hit is None:
+            msgs = registry.render(p, question=q, documents=case_documents(g, c), today=g["today"])
+            served = chat(msgs, model=p.model, params=p.params, timeout=90).content
+            scoped.put(k_scoped, served, sources=c["context"])
+        else:
+            served = s_hit
+        if n_hit is None:
+            naive.put(k_naive, served, sources=c["context"])
+        rec = dict(who=who, perms=perms, naive_cache=("HIT: " + n_hit) if n_hit else "miss",
+                   scoped_cache="HIT" if s_hit else "miss", served=served)
+        log.append(rec)
+        print(f"{who:5} {'+'.join(perms):24} naive key: {rec['naive_cache'][:60]:60}  scoped key: {rec['scoped_cache']:4}  served: {served[:70]}")
+
+    ask("bob", "Bob")
+    ask("alice", "Alice")
+    ask("bob", "Bob")
+    bob = cases["bob"]
+    k100 = make_key(p.ref, p.digest, p.model, p.params, normalise(bob["question"]), bob["permissions"])
+    p11 = registry.load("answer_with_citations@1.1.0", allow_draft=True)
+    k110 = make_key(p11.ref, p11.digest, p11.model, p11.params, normalise(bob["question"]), bob["permissions"])
+    print(f"key for 1.0.0: {k100[:12]}…  key for 1.1.0: {k110[:12]}…  (a new version starts cold)")
+    now = [0.0]
+    c2 = ResponseCache(ttl_s=3600, clock=lambda: now[0])
+    c2.put("k", "v")
+    first = c2.get("k")
+    now[0] = 7200
+    print(f"TTL 3600 s: get after 0 s -> {first!r}; after 7200 s -> {c2.get('k')!r}")
+    dropped = scoped.invalidate("finance-q3-2026#p3")
+    print(f"finance-q3-2026#p3 updated -> invalidated {dropped} cached answer(s)")
+    out["part2"] = dict(log=log, invalidated=dropped)
+
+
+def main() -> None:
+    out = {"date": time.strftime("%Y-%m-%d")}
+    part1(out)
+    part2(out)
+    (ROOT / "runs").mkdir(exist_ok=True)
+    (ROOT / "runs" / "cache_demo.json").write_text(json.dumps(out, indent=1))
+
+
+if __name__ == "__main__":
+    main()

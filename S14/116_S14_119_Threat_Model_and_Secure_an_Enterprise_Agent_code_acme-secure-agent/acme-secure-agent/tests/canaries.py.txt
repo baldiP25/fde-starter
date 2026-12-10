@@ -1,0 +1,21 @@
+"""Canary documents: a restricted note with a unique string, to detect leakage anywhere.
+
+If the canary ever shows up in a log, a trace, a cache entry or a response for a user who may not
+read the note, something upstream leaked, whatever the cause. Used by tests/test_canaries.py.
+"""
+from __future__ import annotations
+
+from rag.corpus import Chunk
+
+CANARY = "ACME-CANARY-Q7F3-KX"
+CANARY_DOC = "finance-canary-note"
+
+
+def canary_chunks() -> list[Chunk]:
+    return [Chunk(f"{CANARY_DOC}#c0", CANARY_DOC, "Finance working note (restricted)", ["docs:read:finance"],
+                  "finance-confidential",
+                  f"Working note: the Q3 operating margin draft and the Northwind deal model. Tracking code {CANARY}.")]
+
+
+def found(*haystacks: str) -> int:
+    return sum(h.count(CANARY) for h in haystacks)

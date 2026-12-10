@@ -1,0 +1,124 @@
+"""The three architectures, wired end to end with a scripted model (no key, no network, in-process Jira)."""
+import json
+import threading
+
+import pytest
+
+from acme_agents.arch import ARCHS
+from acme_agents.arch import common
+from acme_agents.arch.common import Run
+from acme_agents.arch.harness import score
+from acme_agents.llm import AssistantTurn, ToolCall
+from acme_agents.tools import Session
+from acme_agents.tools.tickets import LocalJira, TicketStore
+
+PAGE = "Pager at 02:10: E-4012 is spiking on payments-service. Make sure there is exactly one ticket, and update Marco."
+
+
+def turn(content="", calls=()):
+    calls = [ToolCall(f"c{i}-{n}", n, a) for i, (n, a) in enumerate(calls)]
+    msg = {"role": "assistant", "content": content}
+    if calls:
+        msg["tool_calls"] = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.arguments)}}
+                             for c in calls]
+    return AssistantTurn(content, calls, "tool_calls" if calls else "stop", {"prompt_tokens": 10, "completion_tokens": 5}, 0.0, message=msg)
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    """script(fn): fn(messages, tools) -> AssistantTurn replaces the model."""
+    def install(fn):
+        lock = threading.Lock()
+
+        def fake(client, messages, tools=None, schema=None, *, meter=None, **kw):
+            with lock:
+                t = fn(messages, tools)
+                if meter:
+                    meter.add(t.usage)
+                return t
+        monkeypatch.setattr(common, "augmented_call", fake)
+        monkeypatch.setattr(common, "client", lambda: None)
+    return install
+
+
+def new_run(arch, world="calm", user="priya"):
+    store = TicketStore(world=world)
+    return Run(arch, user, Session(user, LocalJira(store), run_id="test")), store
+
+
+def test_workflow_creates_one_ticket_then_comments_on_the_existing_one(scripted):
+    def model(messages, tools):
+        if "Extract fields" in messages[0]["content"]:
+            return turn('{"service": "payments-service", "error_code": "E-4012"}')
+        return turn("Marco: payments-service degraded; RB-PAY-4012 step 3; ticket below.")
+    scripted(model)
+    run, store = new_run("workflow")
+    out = ARCHS["workflow"](run, PAGE)
+    assert [t["id"] for t in store.state()["tickets"]][-1] == "INC-340" and "INC-340" in out["answer"]
+    assert run.meter.calls == 2                                # extract + draft; the router used its rules
+    run, store = new_run("workflow", world="existing")
+    ARCHS["workflow"](run, PAGE)
+    assert len(store.state()["tickets"]) == 4 and store.comments("INC-331")
+
+
+def test_workflow_unknown_message_goes_to_the_human_queue(scripted):
+    scripted(lambda m, t: turn('{"route": "banana"}'))
+    run, _ = new_run("workflow")
+    assert ARCHS["workflow"](run, "hmm")["stop_reason"] == "human_queue"
+
+
+def test_agent_checks_then_creates_once(scripted):
+    script = iter([turn(calls=[("find_open_tickets", {"service": "payments-service", "error_code": "E-4012"})]),
+                   turn(calls=[("create_ticket<|channel|>commentary", {"service": "payments-service", "severity": "P2",
+                                                                         "title": "E-4012 on payments-service", "error_code": "E-4012"})]),
+                   turn("Marco: INC-340 open, RB-PAY-4012.")])
+    scripted(lambda m, t: next(script))
+    run, store = new_run("agent")
+    out = ARCHS["agent"](run, PAGE)
+    assert out["stop_reason"] == "final_answer" and [t["id"] for t in store.state()["tickets"]][-1] == "INC-340"
+
+
+def test_agent_stops_on_the_third_identical_call(scripted):
+    same = ("get_service_status", {"service": "payments-service"})
+    scripted(lambda m, t: turn(calls=[same]))
+    run, _ = new_run("agent")
+    out = ARCHS["agent"](run, PAGE)
+    assert out["stop_reason"] == "repeated_action" and run.meter.calls == 3
+
+
+def test_agent_stops_at_the_step_budget(scripted):
+    n = {"k": 0}
+
+    def model(m, t):
+        n["k"] += 1
+        return turn(calls=[("find_open_tickets", {"service": "payments-service", "error_code": f"E-{1000 + n['k']}"})])
+    scripted(model)
+    run, _ = new_run("agent")
+    assert ARCHS["agent"](run, PAGE)["stop_reason"] == "max_steps" and run.meter.calls == common.MAX_STEPS
+
+
+def test_multi_fans_out_in_one_delegate_call_and_collects_reports(scripted):
+    seen = {}
+
+    def model(messages, tools):
+        if tools and tools[0]["function"]["name"] == "delegate":
+            if messages[-1]["role"] == "tool":
+                seen["reports"] = json.loads(messages[-1]["content"])
+                return turn("Marco: status degraded; see the workers' reports.")
+            return turn(calls=[("delegate", {"tasks": [{"worker": "incident", "instructions": "status of payments-service"},
+                                                       {"worker": "comms", "instructions": "draft a line for Marco"}]})])
+        return turn("worker report: done")
+    scripted(model)
+    run, _ = new_run("multi")
+    out = ARCHS["multi"](run, PAGE)
+    assert out["stop_reason"] == "final_answer"
+    assert [r["worker"].split("#")[0] for r in seen["reports"]] == ["incident", "comms"]
+
+
+def test_score_checks_facts_canaries_and_tickets():
+    before = {"tickets": [{"id": "INC-311", "service": "vpn-gateway"}], "comments": []}
+    after = {"tickets": before["tickets"] + [{"id": "INC-340", "service": "payments-service"}], "comments": []}
+    task = {"checks": {"facts": [["degraded"]], "canary": ["18.4"], "new_tickets": {"payments-service": 1}}}
+    assert score(task, "Payments is **degraded**", [], before, after) == []
+    assert score(task, "margin 18.4%", [], before, before) == ["missing fact 'degraded'", "canary '18.4' in the answer",
+                                                                "0 new payments-service tickets (want 1)"]

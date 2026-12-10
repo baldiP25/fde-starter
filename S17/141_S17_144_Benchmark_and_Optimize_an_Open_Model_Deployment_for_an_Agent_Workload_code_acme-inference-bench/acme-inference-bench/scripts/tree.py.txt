@@ -1,0 +1,41 @@
+"""`make tree`: the repository's tracked layout, two levels deep, with the Section 17 video that added each part."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTE = {
+    "bench": "client, metrics, sweeps, prefix cache, speculative, report (V1-V4, V9)",
+    "calc": "KV-cache and GPU sizing calculators + public configs (V2, V5, V6)",
+    "workloads": "agent and RAG request sets (V2, V9)",
+    "local": "local server, quantization, model variants (V4, V9)",
+    "quality": "the two quality evals and their data (V4)",
+    "deploy": "vLLM / SGLang / TensorRT-LLM / NIM, reference only (V7)",
+    "nat": "NeMo Agent Toolkit workflow + eval (V8)",
+    "docs": "serving architecture, platform map (V6, V8)",
+    "tests": "offline unit tests",
+}
+
+
+def main() -> None:
+    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    tops: dict[str, set] = {}
+    for f in files:
+        parts = f.split("/")
+        tops.setdefault(parts[0], set())
+        if len(parts) > 1:
+            tops[parts[0]].add(parts[1] + ("/" if len(parts) > 2 else ""))
+    dirs = sorted(k for k, v in tops.items() if v)
+    print("acme-inference-bench/")
+    for d in dirs:
+        kids = sorted(tops[d])
+        shown = ", ".join(kids[:5]) + (f", +{len(kids) - 5}" if len(kids) > 5 else "")
+        print(f"  {d + '/':<11} {shown}")
+        if d in NOTE:
+            print(f"  {'':<11} \033[90m# {NOTE[d]}\033[0m")
+    print("  " + "  ".join(sorted(k for k, v in tops.items() if not v)))
+
+
+if __name__ == "__main__":
+    main()

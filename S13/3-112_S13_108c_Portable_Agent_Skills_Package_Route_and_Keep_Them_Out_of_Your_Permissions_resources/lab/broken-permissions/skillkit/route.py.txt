@@ -1,0 +1,128 @@
+"""A deterministic, offline stand-in for how a host picks a skill: it only sees each skill's name and description
+(progressive disclosure level 1), never the body. Real hosts let the MODEL choose from those descriptions; this
+keyword scorer is a teaching model of that step, not a copy of any host's algorithm.
+
+score(request, skill) = sum of idf(word) over the content words shared by the request and the skill's
+name + description, where idf down-weights words that appear in many skills' descriptions, MINUS the same
+for words in a boundary sentence ("Not for reconciling invoices") - an explicit "this is not me".
+    best < MIN_SCORE                      -> "none"       (no skill should load)
+    second >= AMBIGUITY_RATIO * best      -> "ambiguous"  (two skills claim the request: fix the descriptions)
+    otherwise                             -> the best skill
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from itertools import combinations
+
+MIN_SCORE = 1.5
+AMBIGUITY_RATIO = 0.8
+OVERLAP_JACCARD = 0.25
+
+STOP = set("""a an and any are as ask asks asked at be by can do does for from get gets give has have how i in into is it its
+it's me my need needs of on or our please say should so some someone such than that the their them then there this to
+up us use used using we what when which who why will with you your not only one new also via if per each all other
+""".split())
+
+
+def stem(w: str) -> str:
+    for suf in ("ing", "ed", "es", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def words(text: str) -> set[str]:
+    return {stem(w) for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower()) if w not in STOP and len(w) > 1}
+
+
+NEG_RE = re.compile(r"(?i)(?:^|(?<=[.;]))\s*(?:not for|do not use (?:it |this )?(?:for|when))\b([^.;]*)")
+
+
+def split_description(description: str) -> tuple[str, str]:
+    """('what it is for', 'what it is NOT for'): sentences starting 'Not for ...' / 'Do not use for ...' mark boundaries."""
+    neg = " ".join(m.group(1) for m in NEG_RE.finditer(description))
+    return NEG_RE.sub(" ", description), neg
+
+
+def skill_words(name: str, description: str) -> set[str]:
+    pos, _ = split_description(description)
+    return words(pos) | words(name.replace("-", " "))
+
+
+def boundary_words(description: str) -> set[str]:
+    return words(split_description(description)[1])
+
+
+@dataclass(frozen=True)
+class Route:
+    outcome: str                       # a skill name, "none" or "ambiguous"
+    scores: tuple[tuple[str, float], ...]   # (skill, score) best first, scores rounded to 2 places
+    candidates: tuple[str, ...] = ()   # for "ambiguous": the skills that tie
+
+
+def idf_table(skills: dict[str, set[str]]) -> dict[str, float]:
+    n = len(skills)
+    df: dict[str, int] = {}
+    for ws in skills.values():
+        for w in ws:
+            df[w] = df.get(w, 0) + 1
+    return {w: math.log(1 + n / d) for w, d in df.items()}
+
+
+def route(request: str, skills: dict[str, str]) -> Route:
+    """skills: name -> description. Deterministic: ties are broken by name."""
+    sw = {name: skill_words(name, desc) for name, desc in skills.items()}
+    neg = {name: boundary_words(desc) for name, desc in skills.items()}
+    idf = idf_table(sw)
+    req = words(request)
+
+    def score(name: str) -> float:
+        return sum(idf[w] for w in req & sw[name]) - sum(idf.get(w, 1.0) for w in req & neg[name])
+    scored = sorted(((name, round(score(name), 2)) for name in sw), key=lambda x: (-x[1], x[0]))
+    if not scored or scored[0][1] < MIN_SCORE:
+        return Route("none", tuple(scored))
+    best = scored[0][1]
+    close = tuple(n for n, s in scored if s >= AMBIGUITY_RATIO * best)
+    if len(close) > 1:
+        return Route("ambiguous", tuple(scored), close)
+    return Route(scored[0][0], tuple(scored))
+
+
+def overlaps(skills: dict[str, str], threshold: float = OVERLAP_JACCARD) -> list[tuple[str, str, float, list[str]]]:
+    """Pairs of skills whose descriptions share too many content words: (a, b, jaccard, shared words)."""
+    sw = {name: words(split_description(desc)[0]) for name, desc in skills.items()}
+    out = []
+    for a, b in combinations(sorted(sw), 2):
+        union = sw[a] | sw[b]
+        if not union:
+            continue
+        j = len(sw[a] & sw[b]) / len(union)
+        if j >= threshold:
+            out.append((a, b, round(j, 2), sorted(sw[a] & sw[b])))
+    return out
+
+
+def evaluate(requests: list[dict], skills: dict[str, str]) -> dict:
+    """Route every {"request", "expect"} and count: correct, wrong, ambiguous, missed (none when a skill was expected),
+    false_trigger (a skill when none was expected)."""
+    rows, counts = [], {"correct": 0, "wrong": 0, "ambiguous": 0, "missed": 0, "false_trigger": 0}
+    for r in requests:
+        got = route(r["request"], skills)
+        exp = r["expect"]
+        if got.outcome == exp:
+            verdict = "correct"
+        elif got.outcome == "ambiguous":
+            verdict = "ambiguous"
+        elif got.outcome == "none":
+            verdict = "missed"
+        elif exp == "none":
+            verdict = "false_trigger"
+        else:
+            verdict = "wrong"
+        counts[verdict] += 1
+        rows.append({"id": r.get("id", ""), "request": r["request"], "expect": exp, "got": got.outcome, "verdict": verdict,
+                     "candidates": list(got.candidates)})
+    return {"rows": rows, "counts": counts, "total": len(requests)}

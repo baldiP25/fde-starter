@@ -1,0 +1,44 @@
+"""LOCAL MOCK of the Teams side of the Bot Connector (not Microsoft Teams).
+
+  POST /v3/conversations/{id}/activities   accepts a message Activity with an Adaptive Card
+                                           attachment (schema version <= 1.6) -> {"id": ...}
+
+The bearer token is only compared with a dev string. A real bot gets it from Microsoft Entra
+ID (client credentials), and validates INBOUND Bot Connector JWTs (issuer, audience = app id,
+signing keys from the OpenID metadata, serviceUrl claim). Not implemented here.
+"""
+import json
+import re
+import threading
+
+from server.integrations.httpkit import JSONHandler
+
+DEV_BEARER = "mock-entra-token-not-real"
+CONVERSATIONS = {"a:marco-chat"}
+
+
+class TeamsAPI(JSONHandler):
+    def do_POST(self):
+        m = re.fullmatch(r"/v3/conversations/([^/]+)/activities", self.path)
+        if not m:
+            return self.send_json(404, {"error": {"code": "NotFound"}})
+        if (self.headers.get("Authorization") or "") != f"Bearer {DEV_BEARER}":
+            return self.send_json(401, {"error": {"code": "Unauthorized"}})
+        if m.group(1) not in CONVERSATIONS:
+            return self.send_json(404, {"error": {"code": "ConversationNotFound"}})
+        act = json.loads(self.raw_body() or b"{}")
+        for a in act.get("attachments", []):
+            if a.get("contentType") == "application/vnd.microsoft.card.adaptive":
+                v = tuple(int(x) for x in a["content"].get("version", "0").split("."))
+                if v > (1, 6):
+                    return self.send_json(400, {"error": {"code": "BadArgument", "message": "(mock) Teams renders Adaptive Cards up to 1.6"}})
+        srv = self.server
+        with srv.lock:
+            srv.seq += 1
+            aid = f"1:mock-activity-{srv.seq}"
+            srv.activities.append({"conversation": m.group(1), "id": aid, "activity": act})
+        self.send_json(201, {"id": aid})
+
+
+def make_state():
+    return {"lock": threading.Lock(), "seq": 0, "activities": []}

@@ -1,0 +1,48 @@
+"""Exact-match response cache with permission-scoped keys and a TTL.
+
+key = sha256 of (prompt task@version + content digest, model, params, payload, permission set)
+- payload is the rendered messages (response cache) or the normalised question (question cache,
+  which also skips retrieval and is therefore the dangerous one without a permission scope).
+- A new prompt version, model or parameter gives a new key: old entries simply stop matching.
+- Entries expire after ttl_s; invalidate(source) drops entries built from an updated document.
+"""
+import hashlib
+import json
+import time
+
+
+def make_key(prompt_ref, prompt_digest, model, params, payload, permissions):
+    blob = json.dumps({
+        "prompt": prompt_ref, "digest": prompt_digest, "model": model, "params": params,
+        "payload": payload, "scope": sorted(permissions),
+    }, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def normalise(question):
+    return " ".join(question.lower().split()).rstrip("?!. ")
+
+
+class ResponseCache:
+    def __init__(self, ttl_s=3600, clock=time.time):
+        self.ttl_s, self.clock, self.store = ttl_s, clock, {}
+        self.hits = self.misses = 0
+
+    def get(self, key):
+        item = self.store.get(key)
+        if item is None or self.clock() - item["at"] > self.ttl_s:
+            self.store.pop(key, None)
+            self.misses += 1
+            return None
+        self.hits += 1
+        return item["value"]
+
+    def put(self, key, value, sources=()):
+        self.store[key] = {"value": value, "at": self.clock(), "sources": set(sources)}
+
+    def invalidate(self, source):
+        """Drop every entry whose answer was built from `source` (e.g. a document was updated)."""
+        gone = [k for k, v in self.store.items() if source in v["sources"]]
+        for k in gone:
+            del self.store[k]
+        return len(gone)

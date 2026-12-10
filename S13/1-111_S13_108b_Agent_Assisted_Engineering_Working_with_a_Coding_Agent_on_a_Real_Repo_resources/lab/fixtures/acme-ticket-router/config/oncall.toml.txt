@@ -1,0 +1,5 @@
+# Payments on-call rota. Owned by the payments team. Synthetic training data.
+[rota]
+primary = "payments-oncall-a"
+secondary = "payments-oncall-b"
+codes = ["E-4012", "E-4013"]

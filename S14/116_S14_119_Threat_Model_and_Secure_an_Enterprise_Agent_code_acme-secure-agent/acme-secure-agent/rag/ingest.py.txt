@@ -1,0 +1,27 @@
+"""Build the index: chunk data/docs/*.md, embed with the NVIDIA API, write data/index/index.json.
+
+    python -m rag.ingest
+"""
+from __future__ import annotations
+
+import time
+from collections import Counter
+
+from rag.embed import NvidiaEmbedder
+from rag.retrieve import INDEX, Index
+
+
+def main() -> None:
+    t0 = time.time()
+    idx = Index.build(NvidiaEmbedder())
+    idx.save()
+    per_doc = Counter(c.doc for c in idx.chunks)
+    print(f"indexed {len(idx.chunks)} chunks from {len(per_doc)} documents with {idx.embedder.name} "
+          f"({len(idx.chunks[0].emb)} dims) in {time.time() - t0:.1f} s -> {INDEX.relative_to(INDEX.parents[2])}")
+    for c in idx.chunks:
+        if c.id.endswith("#c0"):
+            print(f"  {c.doc:24s} {per_doc[c.doc]} chunks  acl={c.acl}  label={c.label}")
+
+
+if __name__ == "__main__":
+    main()

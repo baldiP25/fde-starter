@@ -1,0 +1,103 @@
+"""Tiny dependency-free SVG charts for the reports (no matplotlib needed).
+
+lines(series, ...)   one polyline per series, points annotated (e.g. "C=4")
+bars(groups, ...)    grouped horizontal bars
+scatter(points, ...) labelled points (e.g. a Pareto view)
+"""
+from __future__ import annotations
+
+from html import escape
+
+W, H, L, R, T, B = 760, 440, 78, 24, 46, 62
+COLORS = ["#0f766e", "#4338ca", "#b45309", "#be185d", "#0369a1", "#15803d"]
+
+
+def _nice(hi: float) -> float:
+    if hi <= 0:
+        return 1.0
+    import math
+    e = 10 ** math.floor(math.log10(hi))
+    for m in (1, 2, 2.5, 5, 10):
+        if hi <= m * e:
+            return m * e
+    return 10 * e
+
+
+def _frame(title: str, xlabel: str, ylabel: str, xmax: float, ymax: float, note: str = "") -> list[str]:
+    s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
+         f'font-family="Helvetica, Arial, sans-serif" font-size="13">',
+         f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
+         f'<text x="{L}" y="26" font-size="16" font-weight="700" fill="#111827">{escape(title)}</text>']
+    if note:
+        s.append(f'<text x="{W - R}" y="26" text-anchor="end" font-size="12" fill="#6b7280">{escape(note)}</text>')
+    for i in range(6):
+        y = T + (H - T - B) * i / 5
+        v = ymax * (1 - i / 5)
+        s.append(f'<line x1="{L}" y1="{y:.1f}" x2="{W - R}" y2="{y:.1f}" stroke="#e5e7eb"/>')
+        s.append(f'<text x="{L - 8}" y="{y + 4:.1f}" text-anchor="end" fill="#4b5563">{v:g}</text>')
+        x = L + (W - L - R) * i / 5
+        s.append(f'<text x="{x:.1f}" y="{H - B + 18}" text-anchor="middle" fill="#4b5563">{xmax * i / 5:g}</text>')
+    s.append(f'<line x1="{L}" y1="{H - B}" x2="{W - R}" y2="{H - B}" stroke="#9ca3af"/>')
+    s.append(f'<text x="{(L + W - R) / 2}" y="{H - 18}" text-anchor="middle" fill="#111827">{escape(xlabel)}</text>')
+    s.append(f'<text transform="translate(18 {(T + H - B) / 2}) rotate(-90)" text-anchor="middle" '
+             f'fill="#111827">{escape(ylabel)}</text>')
+    return s
+
+
+def lines(series: dict, title: str, xlabel: str, ylabel: str, note: str = "") -> str:
+    pts = [p for ps in series.values() for p in ps]
+    xmax = _nice(max((p[0] for p in pts), default=1) * 1.08)
+    ymax = _nice(max((p[1] for p in pts if p[1] == p[1]), default=1) * 1.1)
+    X = lambda v: L + (W - L - R) * v / xmax  # noqa: E731
+    Y = lambda v: H - B - (H - T - B) * v / ymax  # noqa: E731
+    s = _frame(title, xlabel, ylabel, xmax, ymax, note)
+    for k, (name, ps) in enumerate(series.items()):
+        c = COLORS[k % len(COLORS)]
+        ps = [p for p in ps if p[1] == p[1]]
+        s.append(f'<polyline fill="none" stroke="{c}" stroke-width="2.5" points="'
+                 + " ".join(f"{X(p[0]):.1f},{Y(p[1]):.1f}" for p in ps) + '"/>')
+        for p in ps:
+            s.append(f'<circle cx="{X(p[0]):.1f}" cy="{Y(p[1]):.1f}" r="4.5" fill="{c}"/>')
+            if len(p) > 2:
+                s.append(f'<text x="{X(p[0]) + 7:.1f}" y="{Y(p[1]) - 7:.1f}" fill="{c}" font-size="12">{escape(p[2])}</text>')
+        s.append(f'<rect x="{L + 10}" y="{T + 8 + 20 * k}" width="12" height="12" fill="{c}"/>'
+                 f'<text x="{L + 28}" y="{T + 19 + 20 * k}" fill="#111827">{escape(name)}</text>')
+    return "\n".join(s + ["</svg>"])
+
+
+def scatter(points: list[tuple], title: str, xlabel: str, ylabel: str, note: str = "",
+            ymin: float = 0.0, hline: tuple | None = None) -> str:
+    """points: (x, y, label, highlight?)."""
+    xmax = _nice(max((p[0] for p in points), default=1) * 1.15)
+    ymax = _nice(max((p[1] for p in points), default=1) * 1.1)
+    X = lambda v: L + (W - L - R) * v / xmax  # noqa: E731
+    Y = lambda v: H - B - (H - T - B) * (v - ymin) / (ymax - ymin)  # noqa: E731
+    s = _frame(title, xlabel, ylabel, xmax, ymax, note)
+    if hline:
+        s.append(f'<line x1="{L}" y1="{Y(hline[0]):.1f}" x2="{W - R}" y2="{Y(hline[0]):.1f}" stroke="#dc2626" '
+                 f'stroke-dasharray="6 4"/><text x="{W - R - 4}" y="{Y(hline[0]) - 6:.1f}" text-anchor="end" '
+                 f'fill="#dc2626" font-size="12">{escape(hline[1])}</text>')
+    for k, p in enumerate(points):
+        c = "#be185d" if (len(p) > 3 and p[3]) else COLORS[k % len(COLORS)]
+        s.append(f'<circle cx="{X(p[0]):.1f}" cy="{Y(p[1]):.1f}" r="{8 if len(p) > 3 and p[3] else 6}" fill="{c}"/>')
+        s.append(f'<text x="{X(p[0]) + 10:.1f}" y="{Y(p[1]) + 4:.1f}" fill="#111827">{escape(p[2])}</text>')
+    return "\n".join(s + ["</svg>"])
+
+
+def bars(rows: list[tuple], title: str, unit: str, note: str = "") -> str:
+    """rows: (label, value, color index)."""
+    h = T + 34 * len(rows) + 40
+    vmax = _nice(max((r[1] for r in rows), default=1) * 1.1)
+    s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {h}" width="{W}" height="{h}" '
+         f'font-family="Helvetica, Arial, sans-serif" font-size="13">', f'<rect width="{W}" height="{h}" fill="#fff"/>',
+         f'<text x="20" y="26" font-size="16" font-weight="700" fill="#111827">{escape(title)}</text>']
+    if note:
+        s.append(f'<text x="{W - R}" y="26" text-anchor="end" font-size="12" fill="#6b7280">{escape(note)}</text>')
+    x0 = 230
+    for i, (lab, v, ci) in enumerate(rows):
+        y = T + 34 * i
+        w = (W - x0 - 90) * v / vmax
+        s.append(f'<text x="{x0 - 10}" y="{y + 17}" text-anchor="end" fill="#111827">{escape(lab)}</text>')
+        s.append(f'<rect x="{x0}" y="{y + 4}" width="{w:.1f}" height="20" rx="3" fill="{COLORS[ci % len(COLORS)]}"/>')
+        s.append(f'<text x="{x0 + w + 8:.1f}" y="{y + 19}" fill="#111827">{v:,.1f} {escape(unit)}</text>')
+    return "\n".join(s + ["</svg>"])

@@ -1,0 +1,9 @@
+id: HR-PAY-07
+title: Payroll corrections
+owner: Payroll
+
+## Errors on a payslip
+Missing overtime, wrong tax code or a missing allowance are corrected by Payroll in the next monthly run. If the error is over 500 euros, Payroll can make an off-cycle payment within 5 business days.
+
+## Deadlines
+Payroll closes on the 20th of each month; changes after that go into the following month.

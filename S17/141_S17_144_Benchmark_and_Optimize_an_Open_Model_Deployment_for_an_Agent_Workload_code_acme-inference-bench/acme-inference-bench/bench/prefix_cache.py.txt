@@ -1,0 +1,112 @@
+"""Prefix caching, measured: the same Acme agent prompt in two layouts against any OpenAI-compatible server.
+
+  stable_first    system = [2.4k-token Acme prefix]           user = [timestamp + request id + question]
+  variable_first  system = [timestamp + request id + prefix]  user = [question]
+Same text, only the order differs. A server with prefix caching can reuse the KV cache of the stable
+prefix in the first layout; in the second the very first tokens change on every call, so nothing matches.
+
+  python -m bench.prefix_cache --base-url http://127.0.0.1:8080/v1 --calls 8
+  python -m bench.prefix_cache --base-url ... --mode sweep      # cold vs warm TTFT by prefix length
+  python -m bench.prefix_cache --base-url ... --mode evict      # 4 tenants round-robin vs the cache size
+
+Per call: TTFT, prompt_tokens and cached_tokens (when the server reports usage.prompt_tokens_details).
+A "hit" = at least half of the prompt came from the cache. Output: one summary line per layout:
+  layout <name>  <n> calls  median TTFT <ms> ms  cached <c> of <p> tokens  hits <h>/<n>
+Servers: mlx_lm.server keeps prompt caches by default (--prompt-cache-size N); llama-server reuses a
+slot's cache (cache_prompt, default true); vLLM: --enable-prefix-caching; SGLang: RadixAttention.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import statistics
+import time
+from pathlib import Path
+
+import httpx
+
+from bench import client
+from workloads.acme_prefix import QUESTIONS, build_messages, stable_prefix
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+async def call(c: httpx.AsyncClient, base: str, model: str, messages: list[dict], rid: str, max_tokens: int = 8) -> dict:
+    r = await client.stream_one(c, base, model, messages, max_tokens, rid, "prefix")
+    ok = r.error is None and r.t_first is not None
+    return {"rid": rid, "ok": ok, "error": r.error, "ttft": (r.t_first - r.t_send) if ok else None,
+            "prompt_tokens": r.prompt_tokens, "cached_tokens": r.cached_tokens or 0}
+
+
+def is_hit(row: dict) -> bool:
+    return bool(row["prompt_tokens"]) and row["cached_tokens"] >= 0.5 * row["prompt_tokens"]
+
+
+def summary_line(name: str, rows: list[dict]) -> str:
+    ok = [r for r in rows if r["ok"]]
+    if not ok:
+        return f"layout {name}  {len(rows)} calls  all failed"
+    med = lambda k: statistics.median(r[k] for r in ok)  # noqa: E731
+    return (f"layout {name:<15} {len(rows)} calls  median TTFT {1000 * med('ttft'):.0f} ms  "
+            f"cached {med('cached_tokens'):.0f} of {med('prompt_tokens'):.0f} tokens  "
+            f"hits {sum(is_hit(r) for r in ok)}/{len(rows)}")
+
+
+async def run(a) -> dict:
+    out: dict = {"mode": a.mode, "base_url": a.base_url, "when": time.strftime("%Y-%m-%d %H:%M:%S"), "rows": []}
+    async with httpx.AsyncClient() as c:
+        for i in range(2):   # warm-up (not recorded)
+            await call(c, a.base_url, a.model, [{"role": "user", "content": "Say OK."}], f"warm-{i}", 2)
+        if a.mode == "layout":
+            for lay in ("stable_first", "variable_first"):
+                for i in range(a.calls):
+                    k = a.offset + i
+                    r = {"layout": lay, "call": i, **await call(c, a.base_url, a.model, build_messages(lay, k), f"{lay}-{k}")}
+                    out["rows"].append(r)
+                    if a.verbose:
+                        print(f"  {lay:<15} call {i + 1}  prompt {r['prompt_tokens']}  cached {r['cached_tokens']}  "
+                              f"TTFT {1000 * (r['ttft'] or 0):.0f} ms", flush=True)
+                print(summary_line(lay, [r for r in out["rows"] if r["layout"] == lay]), flush=True)
+        elif a.mode == "sweep":
+            big = stable_prefix(40)
+            for chars in (2000, 4000, 8000, 16000):
+                prefix = f"# Tenant: sweep-{a.offset}-{chars}\n" + big[:chars]      # a never-seen prefix
+                for phase, q in (("cold", QUESTIONS[0]), ("warm", QUESTIONS[1])):
+                    msgs = [{"role": "system", "content": prefix}, {"role": "user", "content": q}]
+                    r = {"chars": chars, "phase": phase, **await call(c, a.base_url, a.model, msgs, f"{phase}-{chars}")}
+                    out["rows"].append(r)
+                    print(f"{phase} prefix {r['prompt_tokens']:>5} tokens  cached {r['cached_tokens']:>5}  "
+                          f"TTFT {1000 * (r['ttft'] or 0):6.0f} ms", flush=True)
+        else:  # evict: tenants round-robin; with fewer cache slots than tenants every call misses
+            prefixes = [stable_prefix(0, tenant=f"Acme Corp · tenant {n + 1}") for n in range(a.tenants)]
+            for rd in range(a.rounds):
+                for n, p in enumerate(prefixes):
+                    msgs = [{"role": "system", "content": p}, {"role": "user", "content": QUESTIONS[(rd + n) % 12]}]
+                    r = {"round": rd, "tenant": n + 1, **await call(c, a.base_url, a.model, msgs, f"t{n + 1}-r{rd}")}
+                    out["rows"].append(r)
+                    print(f"round {rd + 1} tenant {n + 1}  cached {r['cached_tokens']:>5} of {r['prompt_tokens']}  "
+                          f"TTFT {1000 * (r['ttft'] or 0):6.0f} ms", flush=True)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    ap.add_argument("--model", default="default_model")
+    ap.add_argument("--mode", choices=["layout", "sweep", "evict"], default="layout")
+    ap.add_argument("--calls", type=int, default=8)
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--tenants", type=int, default=4)
+    ap.add_argument("--offset", type=int, default=0, help="first request number (new timestamps / ids)")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--out", default="results/prefix_cache.json")
+    a = ap.parse_args()
+    res = asyncio.run(run(a))
+    (ROOT / a.out).parent.mkdir(parents=True, exist_ok=True)
+    (ROOT / a.out).write_text(json.dumps(res, indent=1))
+    print(f"wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

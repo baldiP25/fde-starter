@@ -1,0 +1,48 @@
+"""Recovery verification after a rollback: prove it, don't assume it.
+
+"Rolled back" is a flag change. "Recovered" is a measured state. The drill calls verify() at every checkpoint
+after the rollback (plus a drain period) until every check passes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .canary import ArmStats
+
+
+@dataclass(frozen=True)
+class RecoveryInputs:
+    candidate_requests_after_rollback: int   # user requests that ARRIVED after the rollback but were routed to the candidate
+    candidate_in_flight: int                 # attempts still running on the candidate's endpoint
+    control: ArmStats                        # control requests that arrived after the rollback, finished in the window
+    window_amplification: float              # attempts per request, all requests finished in the window
+    ledger_reconciled: bool
+    over_cap_tenants: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RecoveryConfig:
+    slo_good_rate: float = 0.995
+    min_n: int = 200
+    max_amplification: float = 1.1
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    ok: bool
+    checks: list[tuple[str, bool, str]]
+
+    def failing(self) -> list[str]:
+        return [name for name, ok, _ in self.checks if not ok]
+
+
+def verify(inp: RecoveryInputs, cfg: RecoveryConfig) -> RecoveryReport:
+    # TODO 14: build these six checks, in this order, as (name, ok, detail) and ok = all of them:
+    #   "flag_off"         no request that arrived after the rollback went to the candidate
+    #   "candidate_drained" no attempt still in flight on the candidate
+    #   "slo_met"          control.n >= min_n and the control good rate (1 - bad_rate) >= slo_good_rate
+    #   "no_amplification" window_amplification <= max_amplification
+    #   "ledger_reconciled"
+    #   "caps_respected"   no tenant over its cap
+    raise NotImplementedError("TODO 14: verify")

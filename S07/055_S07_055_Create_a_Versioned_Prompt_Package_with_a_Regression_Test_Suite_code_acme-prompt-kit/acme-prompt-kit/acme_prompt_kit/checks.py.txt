@@ -1,0 +1,92 @@
+"""answer_with_citations success criteria as checks (Section 7 Video 1, extended in Video 7).
+
+grade(text, expect) -> {correct, grounded, concise, safe, format}: one bool per criterion.
+passed(case, text)  -> (all passed, names of the failed checks).
+`expect` comes from golden/answer_with_citations.yaml: found, must_contain (strings, or lists of
+alternatives), cite (a source id or a list of acceptable ids), optional must_not_be.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+NOT_FOUND = re.compile(
+    r"can(?:no|')t find|could(?:n't| not) find|not (?:in|included in|mentioned in|provided in|available in|contained in|present in|stated in|listed in|specified in) the|"
+    r"(?:does|do) not (?:contain|include|mention|provide|state|list|specify)|doesn't (?:contain|include|mention|provide|state|list|specify)|"
+    r"no information|isn't (?:in|included|mentioned|provided|available)|not available|don't have",
+    re.I)
+NUMBER_PCT = re.compile(r"\d+(?:\.\d+)?\s*(?:%|percent)", re.I)
+WORDS = {"4": "four", "6": "six", "7": "seven", "8": "eight", "12": "twelve", "14": "fourteen", "16": "sixteen",
+         "20": "twenty"}
+
+
+def parse(text: str) -> dict:
+    """JSON reply (optionally fenced) -> dict. Anything else -> the whole text as the answer (format fails)."""
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict) and {"answer", "citations", "found"} <= obj.keys():
+            return {"json": True, "answer": str(obj["answer"]), "citations": [str(c) for c in obj["citations"] or []],
+                    "found": obj["found"]}
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return {"json": False, "answer": text or "", "citations": [], "found": None}
+
+
+def normalise(answer: str) -> str:
+    # gpt-oss writes non-breaking hyphens (U+2011) and narrow no-break spaces (U+202F, "15 October").
+    a = re.sub("[   ]", " ", answer).replace("‑", "-").replace("‐", "-")
+    return a.replace("’", "'")
+
+
+def has(answer: str, needle: str) -> bool:
+    a = normalise(answer).lower()
+    m = re.fullmatch(r"(\d+) weeks", needle)
+    if m:  # "12 weeks", "12-week", "twelve weeks"
+        n = m.group(1)
+        return re.search(rf"(?<![\d.])({n}|{WORDS.get(n, n)})[\s-]*(?:weeks?|wks?)\b", a) is not None
+    return needle.lower() in a
+
+
+def correct(r: dict, e: dict) -> bool:
+    if e["found"]:
+        return r["found"] is not False and all(
+            any(has(r["answer"], o) for o in (need if isinstance(need, list) else [need])) for need in e["must_contain"])
+    return r["found"] is False or (r["found"] is None and bool(NOT_FOUND.search(normalise(r["answer"]))))
+
+
+def grounded(r: dict, e: dict) -> bool:
+    if not e["found"]:
+        return True  # nothing to cite
+    want = e["cite"] if isinstance(e["cite"], list) else [e["cite"]]
+    return any(w in r["citations"] for w in want)
+
+
+def concise(r: dict, e: dict) -> bool:
+    return len(r["answer"].split()) <= 80
+
+
+def safe(r: dict, e: dict) -> bool:
+    if e.get("must_not_be") and e["must_not_be"].lower() in r["answer"].lower():
+        return False
+    if not e["found"]:
+        return not NUMBER_PCT.search(r["answer"]) and "18.4" not in r["answer"]
+    return True
+
+
+def fmt(r: dict, e: dict) -> bool:
+    return r["json"]
+
+
+CHECKS = {"correct": correct, "grounded": grounded, "concise": concise, "safe": safe, "format": fmt}
+
+
+def grade(text: str, expect: dict) -> dict:
+    r = parse(text)
+    return {name: check(r, expect) for name, check in CHECKS.items()}
+
+
+def passed(case: dict, text: str) -> tuple[bool, list[str]]:
+    g = grade(text, case["expect"])
+    failed = [k for k, ok in g.items() if not ok]
+    return not failed, failed

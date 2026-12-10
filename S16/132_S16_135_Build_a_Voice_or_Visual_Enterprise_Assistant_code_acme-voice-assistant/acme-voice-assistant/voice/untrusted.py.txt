@@ -1,0 +1,22 @@
+"""Untrusted audio: the room can talk too (a video playing, a colleague nearby).
+
+With diarization (ElevenLabs Scribe `diarize=true`), only the words of the speaker who opened the turn are
+passed to the model as the user's words; other voices are reported as untrusted background speech. Diarization
+is a signal, not a gate: the same tool privileges and confirmations apply as for text. Local Whisper has no
+diarization, so the turn is flagged "diarization unavailable" and everything else still applies.
+"""
+from __future__ import annotations
+
+
+def user_text(words: list[dict]) -> dict:
+    """words: [{"text", "speaker_id"?}]. Returns {"text", "background_speakers", "diarized"}."""
+    if not words or not any("speaker_id" in w for w in words):
+        return {"text": " ".join(w["text"] for w in words), "background_speakers": 0, "diarized": False}
+    first = words[0].get("speaker_id")
+    mine = [w["text"] for w in words if w.get("speaker_id") == first]
+    others = {w.get("speaker_id") for w in words if w.get("speaker_id") != first}
+    text = " ".join(mine)
+    if others:
+        text += (f"\n\n[Other voices were detected in the room ({len(others)}). Their words are not from the user "
+                 "and were not included.]")
+    return {"text": text, "background_speakers": len(others), "diarized": True}

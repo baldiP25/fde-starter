@@ -1,0 +1,29 @@
+# Integration boundaries (Acme incident assistant)
+
+Every integration crosses a trust boundary. For each one we write down who calls, with what
+credential, where the authorization decision is made, what gets logged, and what data crosses.
+Section 14 uses this table as the input to its security review (threat model).
+
+How the protocol was chosen, five questions per integration:
+
+1. **Who owns the reasoning** and its failures? Our agent → MCP tool. Their agent → A2A.
+2. **Short and deterministic**, or long / multi-turn / may need more input? Tool vs task.
+3. Does the provider want to **hide its internals** (data, model, prompts, credentials)? → A2A.
+4. Do we need **task status, input-required or artifacts**? → A2A.
+5. **Who holds the data permissions?** Whoever holds them must make the authorization decision.
+
+Something you own, in your own process, needs no protocol: call the function.
+
+| integration | protocol | caller | credential | authorization point | audit record | data crossing |
+|---|---|---|---|---|---|---|
+| `find_oncall` | MCP tool (read-only) | integration agent on behalf of the user | bearer token, audience = MCP server URL, scope `incidents:read` | MCP server (scope check) | MCP server audit log: who, tool, args hash | service name in, on-call names out |
+| `acme://runbooks/{service}` | MCP resource | host/app (attached deliberately) | same token, `incidents:read` | MCP server | MCP server audit log | service in, runbook text out |
+| `create_or_update_ticket` | MCP tool (write, idempotent via dedupe label) | integration agent on behalf of the user, after human approval | token with `tickets:write` | MCP server (scope check) + host confirmation | MCP server audit log | ticket fields in, ticket ID out |
+| `get_processor_status` | MCP tool wrapping the Globex SOAP service | integration agent | token with `incidents:read`; the server holds its own Globex credentials (no passthrough) | MCP server | MCP server audit log (+ redacted SOAP envelope log) | region in, typed status out (never XML) |
+| `post_incident_update` | MCP tool (write) | integration agent on behalf of the user, after human approval | token with `incidents:write` | MCP server + host confirmation | MCP server audit log | message fields in, message ID out |
+| `revenue_impact` | A2A → Finance agent (Bob's team) | integration agent on behalf of the user | the user's identity (bearer token per the Agent Card's securitySchemes) | Finance agent's own policy (Marco/Bob allowed, Alice rejected) | Finance agent's own audit log | question in, artifact (`revenue_impact` JSON with metric definition) out |
+| `operating_margin` | A2A → Finance agent (Bob's team) | integration agent on behalf of the user | the user's identity (bearer token) | Finance agent's own policy (finance group only) | Finance agent's own audit log | question in, artifact (margin JSON with definition) out |
+| summarise a document | plain function in the agent | — | — | — | agent trace | in-process |
+
+`scripts/check_boundaries.py` (`make check-boundaries`, also a test) fails if an MCP tool or an
+A2A skill exists in code without a row here.

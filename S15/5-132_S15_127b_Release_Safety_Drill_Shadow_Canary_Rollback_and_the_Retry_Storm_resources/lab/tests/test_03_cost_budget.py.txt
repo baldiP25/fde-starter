@@ -1,0 +1,130 @@
+"""Part 3 - cost attribution per tenant and budget caps (TODO 7-11)."""
+
+import pytest
+from conftest import mod
+
+ledger_mod = mod("ledger")
+budget_mod = mod("budget")
+
+PRICES = {"acme-chat": {"in": 0.20, "out": 0.60}, "acme-chat-2": {"in": 0.30, "out": 0.90}}
+MODELS = {"v1": "acme-chat", "v2": "acme-chat-2"}
+C1 = (1000 * 0.20 + 500 * 0.60) / 1e6          # one v1 attempt, 1000 in / 500 out
+C2 = (1000 * 0.30 + 500 * 0.90) / 1e6
+
+
+def new_ledger():
+    return ledger_mod.CostLedger(PRICES, MODELS)
+
+
+def test_every_billed_attempt_is_charged_including_retries_and_timeouts():
+    L = new_ledger()
+    L.record_attempt("hr-assistant", "v2", "timeout", 1000, 500, 1.0)
+    L.record_attempt("hr-assistant", "v2", "ok", 1000, 500, 7.0, retry=True)
+    a = L.report()["hr-assistant"]
+    assert a["cost_eur"] == pytest.approx(2 * C2)
+    assert a["retry_cost_eur"] == pytest.approx(C2)
+    assert (a["attempts"], a["retries"], a["failed_attempts"]) == (2, 1, 1)
+
+
+def test_unbilled_failures_are_counted_but_cost_nothing():
+    L = new_ledger()
+    assert L.record_attempt("sales-faq", "v1", "overloaded", 0, 0, 1.0, retry=True) == 0.0
+    a = L.report()["sales-faq"]
+    assert a["attempts"] == 1 and a["retries"] == 1 and a["failed_attempts"] == 1 and a["cost_eur"] == 0.0
+
+
+def test_shadow_attempts_go_to_the_platform_account_not_the_tenant():
+    L = new_ledger()
+    L.record_attempt("finance-batch", "v2", "ok", 1000, 500, 1.0, shadow=True)
+    rep = L.report()
+    assert rep[ledger_mod.SHADOW_ACCOUNT]["cost_eur"] == pytest.approx(C2)
+    assert L.spent("finance-batch") == 0.0
+
+
+def test_cost_per_success_puts_failures_on_top():
+    L = new_ledger()
+    for i in range(3):
+        L.record_attempt("it-incident", "v1", "timeout" if i < 2 else "ok", 1000, 500, float(i))
+    L.record_outcome("it-incident", good=True)
+    L.record_outcome("it-incident", good=False)
+    a = L.report()["it-incident"]
+    assert a["requests"] == 2 and a["successes"] == 1
+    assert a["cost_per_success_eur"] == pytest.approx(3 * C1)
+    assert a["attempts_per_request"] == pytest.approx(1.5)
+
+
+def test_spent_since_uses_the_time_of_each_charge():
+    L = new_ledger()
+    L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, 10.0)
+    L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, 20.0)
+    L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, 30.0)
+    assert L.spent("hr-assistant", since=0.0) == pytest.approx(3 * C1)
+    assert L.spent("hr-assistant", since=20.0) == pytest.approx(2 * C1)    # boundary: a charge AT `since` counts
+    assert L.spent("hr-assistant", since=30.5) == 0.0
+    assert L.spent("nobody") == 0.0
+
+
+def test_ledger_reconciles_with_the_invoice_only_when_complete():
+    L = new_ledger()
+    L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, 1.0)
+    L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, 2.0, retry=True)
+    assert L.reconciles(2 * C1)
+    assert not L.reconciles(3 * C1)
+
+
+def guard(caps, soft=0.8):
+    L = new_ledger()
+    return budget_mod.BudgetGuard(caps, L, soft_ratio=soft), L
+
+
+def test_tenant_without_a_cap_is_denied():
+    g, _ = guard({"hr-assistant": 1.0})
+    a = g.admit("unknown-team", "interactive", 0.001, 0.0)
+    assert a.decision == "deny" and g.denied["unknown-team"] == 1
+
+
+def test_hard_cap_denies_the_attempt_that_would_cross_it():
+    g, L = guard({"sales-faq": 10 * C1})
+    for i in range(9):
+        L.record_attempt("sales-faq", "v1", "ok", 1000, 500, float(i))
+    assert g.admit("sales-faq", "interactive", C1, 10.0).decision == "allow"        # exactly at the cap: allowed
+    g.settle("sales-faq", C1)
+    L.record_attempt("sales-faq", "v1", "ok", 1000, 500, 11.0)
+    assert g.admit("sales-faq", "interactive", C1, 12.0).decision == "deny"
+
+
+def test_soft_limit_throttles_batch_but_serves_interactive():
+    g, L = guard({"finance-batch": 10 * C1, "hr-assistant": 10 * C1})
+    for i in range(8):
+        L.record_attempt("finance-batch", "v1", "ok", 1000, 500, float(i))
+        L.record_attempt("hr-assistant", "v1", "ok", 1000, 500, float(i))
+    assert g.admit("finance-batch", "batch", C1, 9.0).decision == "throttle"
+    assert g.throttled["finance-batch"] == 1
+    assert g.admit("hr-assistant", "interactive", C1, 9.0).decision == "allow"
+
+
+def test_reservations_stop_concurrent_attempts_from_overshooting():
+    g, L = guard({"it-incident": 5 * C1})
+    admitted = [g.admit("it-incident", "interactive", C1, 0.0).decision for _ in range(8)]   # 8 in flight at once
+    assert admitted.count("allow") == 5
+    for _ in range(5):
+        L.record_attempt("it-incident", "v1", "ok", 1000, 500, 1.0)
+        g.settle("it-incident", C1)
+    assert L.spent("it-incident") <= 5 * C1 + 1e-12
+    assert g.over_cap(2.0) == []
+
+
+def test_settle_releases_the_reservation_and_never_goes_negative():
+    g, _ = guard({"hr-assistant": 1.0})
+    g.admit("hr-assistant", "interactive", 0.2, 0.0)
+    g.settle("hr-assistant", 0.2)
+    g.settle("hr-assistant", 0.2)
+    assert g.reserved["hr-assistant"] == 0.0
+
+
+def test_the_cap_resets_in_the_next_window():
+    g, L = guard({"sales-faq": 2 * C1})
+    L.record_attempt("sales-faq", "v1", "ok", 1000, 500, 10.0)
+    L.record_attempt("sales-faq", "v1", "ok", 1000, 500, 20.0)
+    assert g.admit("sales-faq", "interactive", C1, 30.0).decision == "deny"
+    assert g.admit("sales-faq", "interactive", C1, 3600.0).decision == "allow"

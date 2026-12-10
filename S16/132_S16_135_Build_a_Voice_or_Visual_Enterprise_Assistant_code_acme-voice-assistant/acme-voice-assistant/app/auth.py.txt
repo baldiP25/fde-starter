@@ -1,0 +1,47 @@
+"""Local dev identity: HS256 tokens signed with DEV_JWT_SECRET (from .env; a fixed dev default otherwise).
+
+A token stands for an authenticated session on an enrolled device (in production: your IdP's OIDC session).
+Groups come from data/users.json via the token's subject, never from the request body.
+
+    python -m app.auth priya          (make token USER=priya)
+"""
+from __future__ import annotations
+
+import json
+import time
+
+import jwt
+
+from acme import config
+from voice.policy import Identity
+
+ALG = "HS256"
+
+
+def secret() -> str:
+    return config.env("DEV_JWT_SECRET", "dev-only-secret-change-me-0123456789abcdef")
+
+
+def users() -> dict:
+    return json.loads((config.DATA / "users.json").read_text())
+
+
+def issue(user: str, hours: float = 8.0) -> str:
+    if user not in users():
+        raise KeyError(f"unknown user {user!r}: one of {', '.join(users())}")
+    now = int(time.time())
+    return jwt.encode({"sub": user, "iat": now, "exp": now + int(hours * 3600), "dev": True}, secret(), algorithm=ALG)
+
+
+def identity(token: str) -> Identity:
+    """Raises jwt.InvalidTokenError (bad signature, expired) or KeyError (unknown user)."""
+    claims = jwt.decode(token, secret(), algorithms=[ALG])
+    u = users()[claims["sub"]]
+    return Identity(user=claims["sub"], roles=set(u["groups"]), device_bound=bool(u.get("device_bound")),
+                    session_id=f"dev-{claims['sub']}-{claims['iat']}")
+
+
+if __name__ == "__main__":
+    import sys
+
+    print(issue(sys.argv[1] if len(sys.argv) > 1 else "priya"))

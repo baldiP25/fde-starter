@@ -1,0 +1,105 @@
+"""Acme tools for the voice assistant. Every system here is a LOCAL MOCK (no real systems are touched):
+
+  find_oncall        local mock of the on-call schedule (deliberately slow: ACME_SLOW_TOOL_S, default 1.5 s)
+  get_incident       local mock of the incident tracker (read)
+  create_incident    local mock of the Jira incident API (stored in var/jira.json, so its count survives restarts)
+  credit_merchant    local mock of the payments back office
+  get_finance_metric local mock of the finance warehouse (Q3 operating margin 18.4%, fictional)
+  get_hr_case        local mock of the HR case system (fictional case)
+  close_incidents    bulk / destructive: exists so the policy can refuse it by voice
+  search_runbook / search_evidence are wired to the evidence index by the agent (agent/turn.py).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+from acme import config
+
+_LOCK = threading.Lock()
+CALLS: list[str] = []
+
+SCHEMAS = [
+    {"type": "function", "function": {
+        "name": "find_oncall", "description": "Who is on call for a service right now.",
+        "parameters": {"type": "object", "properties": {"service": {"type": "string"}}, "required": ["service"]}}},
+    {"type": "function", "function": {
+        "name": "search_runbook", "description": "Search the Acme documents this user may read (runbooks, post-mortems, the HR handbook). Returns numbered evidence with sources.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "get_incident", "description": "Status of the open incident for an error code.",
+        "parameters": {"type": "object", "properties": {"error_code": {"type": "string"}}, "required": ["error_code"]}}},
+    {"type": "function", "function": {
+        "name": "create_incident", "description": "Open an incident ticket in Jira.",
+        "parameters": {"type": "object", "properties": {
+            "error_code": {"type": "string", "description": "Acme error code, format E-1234"},
+            "service": {"type": "string"},
+            "severity": {"type": "string", "enum": ["P1", "P2", "P3"]}},
+            "required": ["error_code", "service", "severity"]}}},
+    {"type": "function", "function": {
+        "name": "get_finance_metric", "description": "Read a finance metric such as the quarterly operating margin.",
+        "parameters": {"type": "object", "properties": {"metric": {"type": "string"}, "quarter": {"type": "string"}},
+                       "required": ["metric", "quarter"]}}},
+    {"type": "function", "function": {
+        "name": "get_hr_case", "description": "Read an HR case about an employee (leave, conduct, health).",
+        "parameters": {"type": "object", "properties": {"employee": {"type": "string"}}, "required": ["employee"]}}},
+    {"type": "function", "function": {
+        "name": "close_incidents", "description": "Close incidents in bulk.",
+        "parameters": {"type": "object", "properties": {"severity": {"type": "string"}}, "required": ["severity"]}}},
+]
+
+
+def jira_path() -> Path:
+    return config.VAR / "jira.json"
+
+
+def jira_issues() -> list[dict]:
+    p = jira_path()
+    return json.loads(p.read_text()) if p.exists() else []
+
+
+def jira_reset() -> None:
+    p = jira_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("[]")
+
+
+def normalise_error_code(s: str) -> str:
+    m = re.search(r"\bE\s*-?\s*(\d{4})\b", str(s).upper())
+    return f"E-{m.group(1)}" if m else str(s)
+
+
+def run(name: str, args: dict) -> dict:
+    CALLS.append(name)
+    if name == "find_oncall":
+        time.sleep(float(os.environ.get("ACME_SLOW_TOOL_S", "1.5")))
+        return {"service": "card-processing", "primary": "Dev Patel", "secondary": "Sara Lind", "until": "08:00 CET",
+                "source": "local mock of the on-call schedule"}
+    if name == "get_incident":
+        open_ = [i for i in jira_issues() if i["error_code"] == normalise_error_code(args.get("error_code", ""))]
+        return {"error_code": normalise_error_code(args.get("error_code", "")),
+                "open_tickets": [i["key"] for i in open_], "error_rate_last_15_min": "3.1% of authorisations"}
+    if name == "create_incident":
+        with _LOCK:
+            issues = jira_issues()
+            key = f"PAY-{1401 + len(issues)}"
+            inc = {"key": key, "severity": args["severity"], "error_code": normalise_error_code(args["error_code"]),
+                   "service": args["service"], "status": "Open", "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            issues.append(inc)
+            jira_path().parent.mkdir(parents=True, exist_ok=True)
+            jira_path().write_text(json.dumps(issues, indent=1))
+        return {**inc, "source": "local mock of the Jira API"}
+    if name == "credit_merchant":
+        return {"ok": True, "merchant_id": str(args["merchant_id"]), "amount_eur": float(args["amount_eur"])}
+    if name == "get_finance_metric":
+        return {"metric": "operating margin", "quarter": "Q3 2026", "value": "18.4%", "source": "finance-q3-note.md"}
+    if name == "get_hr_case":
+        return {"employee": args.get("employee"), "case": "HR-2026-0412", "type": "leave", "status": "open",
+                "summary": "Extended leave request under review (fictional case)."}
+    if name == "close_incidents":
+        return {"closed": 0, "note": "never reached by voice: the policy refuses it"}
+    raise KeyError(name)

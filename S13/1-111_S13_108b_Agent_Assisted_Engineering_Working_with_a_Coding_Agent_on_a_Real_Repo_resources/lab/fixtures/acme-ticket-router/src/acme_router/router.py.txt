@@ -1,0 +1,36 @@
+"""Route an inbound Acme support ticket to a queue.
+
+Synthetic training fixture. Every name, ticket and code here is made up.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .config import load_queues
+
+# Error codes owned by the payments on-call rota (see config/oncall.toml).
+PAYMENTS_CODES = {"E-4012", "E-4013"}
+
+
+@dataclass(frozen=True)
+class Ticket:
+    id: str
+    subject: str
+    tier: str = "standard"          # "standard" | "enterprise"
+    error_code: str | None = None   # as parsed from the customer's email
+    locale: str = "en-GB"           # BCP 47 tag from the help-centre form
+
+
+def route(ticket: Ticket) -> str:
+    """Return the name of the queue this ticket goes to."""
+    queues = load_queues()
+    if ticket.error_code in PAYMENTS_CODES:
+        queue = "payments-oncall"
+    elif ticket.tier == "enterprise":
+        queue = "priority"
+    else:
+        queue = "general"
+    if queue not in queues:
+        raise KeyError(f"unknown queue {queue!r}")
+    return queue

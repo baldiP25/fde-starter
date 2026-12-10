@@ -1,0 +1,21 @@
+"""The three architectures compared in Video 10: same tools, same model, same budgets."""
+from __future__ import annotations
+
+from acme_agents.arch.agent import run_agent_arch
+from acme_agents.arch.multi import run_multi
+from acme_agents.arch.workflow import run_workflow
+
+ARCHS = {"workflow": run_workflow, "agent": run_agent_arch, "multi": run_multi}
+
+
+def graphs_for_drawing() -> dict:
+    """The compiled graphs (no model calls are made while drawing)."""
+    from acme_agents.arch.agent import build_agent
+    from acme_agents.arch.common import AGENT_TOOLS, Run
+    from acme_agents.arch.multi import build_team
+    from acme_agents.arch.workflow import build
+    from acme_agents.tools import Session
+
+    run = Run("draw", "priya", Session("priya"))
+    return {"workflow": build(run).get_graph(), "agent": build_agent(run, "agent", AGENT_TOOLS).get_graph(),
+            "multi": build_team(run).get_graph()}

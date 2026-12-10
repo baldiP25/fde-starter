@@ -1,0 +1,150 @@
+"""Architecture 3, `multi`: a supervisor + three workers, as a LangGraph graph (Videos 5, 8 and 9).
+
+supervisor (one tool: delegate(tasks=[{worker, instructions}])) --Send x N--> worker (the `agent`
+graph as a subgraph, with its own tool subset, prompt and fresh context) --reducer--> supervisor ...
+-> END when the supervisor answers. Video 9's three fixes are built in: one delegate call fans out
+in parallel, every worker gets the single agent's step budget, and a worker hands back its report AND
+the raw results of its tool calls.
+
+  incident worker  find_oncall, get_service_status, search_runbook, find_open_tickets,
+                   create_ticket, add_ticket_comment
+  policy worker    search_policies (acme-rag with the END USER's token)
+  comms worker     find_oncall (writes updates for managers from the facts it is given)
+"""
+from __future__ import annotations
+
+import json
+import operator
+import threading
+from typing import Annotated, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+
+from acme_agents.arch.agent import build_agent
+from acme_agents.arch.common import MAX_STEPS, MAX_SUPERVISOR_TURNS, RULES, Run, system_for
+
+WORKERS = {
+    "incident": (["find_oncall", "get_service_status", "search_runbook", "find_open_tickets", "create_ticket",
+                  "add_ticket_comment"], "Acme's incident worker (on-call roster, status page, runbooks, tickets)"),
+    "policy": (["search_policies"], "Acme's policy worker (searches Acme documents with the user's permissions)"),
+    "comms": (["find_oncall"], "Acme's comms worker (writes short updates for managers from the facts you are given)"),
+}
+DELEGATE = {"type": "function", "function": {
+    "name": "delegate",
+    "description": "Send subtasks to workers; they all run in parallel. Returns each worker's report and its tool results.",
+    "parameters": {"type": "object", "required": ["tasks"], "properties": {"tasks": {"type": "array", "items": {
+        "type": "object", "required": ["worker", "instructions"], "properties": {
+            "worker": {"type": "string", "enum": list(WORKERS),
+                       "description": "incident: status, runbooks, on-call, tickets. policy: Acme documents. comms: manager updates."},
+            "instructions": {"type": "string", "description": "Self-contained instructions with every fact the worker needs."}}}}}}}}
+SUPERVISOR = ("You coordinate three workers through one tool, delegate, and have no other tools: incident (on-call "
+              "roster, status page, runbooks, tickets), policy (Acme documents: HR, travel, finance, with the user's "
+              "permissions) and comms (short updates for managers from facts you pass on). Split the request into "
+              "independent subtasks and send them ALL in one delegate call: they run in parallel. Workers cannot see "
+              "this conversation, so make every instruction self-contained. Then write the final answer for the user "
+              "from their results; for an incident, a short update for Marco (at most 80 words) with the status, the "
+              "runbook step and the ticket id. ")
+
+
+def add_or_reset(a: list | None, b: list | None) -> list:
+    """Reducer: parallel workers append their reports; the supervisor resets with None."""
+    return [] if b is None else (a or []) + b
+
+
+class TeamState(TypedDict, total=False):
+    messages: Annotated[list[dict], operator.add]
+    turns: int
+    pending: dict                                     # the delegate call being served: {id, tasks}
+    reports: Annotated[list[dict], add_or_reset]      # one per worker task, merged by the reducer
+    answer: str
+    stop_reason: str
+    nudged: bool
+
+
+def build_team(run: Run):
+    counter = {"n": 0}
+    lock = threading.Lock()
+
+    def supervisor(s: TeamState) -> dict:
+        turn = run.model(f"supervisor#{s.get('turns', 0) + 1}", s["messages"], tools=[DELEGATE])
+        msg = dict(turn.message)
+        msg["content"] = turn.content or ""
+        upd: dict = {"messages": [msg], "turns": s.get("turns", 0) + 1, "reports": None}
+        calls = [c for c in turn.tool_calls if c.name.split("<|channel|>")[0] == "delegate"]
+        if not turn.tool_calls:
+            if not (turn.content or "").strip() and not s.get("nudged"):     # gpt-oss sometimes spends max_tokens thinking
+                upd["messages"] = [msg, {"role": "user", "content": "Your last reply was empty. Reply now with your final answer."}]
+                return upd | {"nudged": True}
+            return upd | {"answer": (turn.content or "").strip(), "stop_reason": "final_answer"}
+        if not calls:                                  # an unknown tool: tell it, and loop
+            upd["messages"] = [msg] + [{"role": "tool", "tool_call_id": c.id, "content": json.dumps(
+                {"ok": False, "error": {"code": "unknown_tool", "hint": "use delegate"}})} for c in turn.tool_calls]
+            return upd
+        tasks = calls[0].arguments.get("tasks") if isinstance(calls[0].arguments.get("tasks"), list) else []
+        extra = [{"role": "tool", "tool_call_id": c.id, "content": json.dumps({"ok": False, "error": {
+            "code": "one_delegate_per_turn", "hint": "put every subtask in one delegate call"}})} for c in turn.tool_calls if c is not calls[0]]
+        return upd | {"pending": {"id": calls[0].id, "tasks": tasks[:8], "extra": extra}}
+
+    def route(s: TeamState):
+        if s.get("stop_reason") == "final_answer":
+            return END
+        if s.get("turns", 0) >= MAX_SUPERVISOR_TURNS:
+            return "give_up"
+        tasks = (s.get("pending") or {}).get("tasks")
+        if s.get("pending") is None or not tasks:
+            return "collect" if s.get("pending") is not None else "supervisor"
+        return [Send("worker", {"task": t, "index": i}) for i, t in enumerate(tasks)]
+
+    def worker(payload: dict) -> dict:
+        task = payload["task"]
+        name = task.get("worker")
+        if name not in WORKERS:
+            return {"reports": [{"index": payload["index"], "worker": name, "error": f"unknown worker; use one of {list(WORKERS)}"}]}
+        with lock:
+            counter["n"] += 1
+            wid = f"{name}#{counter['n']}"
+        tools, role = WORKERS[name]
+        sub = build_agent(run, wid, tools, max_steps=MAX_STEPS)        # the agent graph as a subgraph
+        system = system_for(run.user, role) + " Report back to the coordinator with the facts you found and what you did."
+        out = sub.invoke({"messages": [{"role": "system", "content": system},
+                                       {"role": "user", "content": task.get("instructions", "")}], "steps": 0},
+                         {"recursion_limit": 4 * MAX_STEPS + 10})
+        evidence = [{"tool": r["tool"], "args": r["args"], "result": r["result"]} for r in out.get("tool_results", [])]
+        return {"reports": [{"index": payload["index"], "worker": wid,
+                             "report": out.get("answer") or "(no report: step budget used up)",
+                             "stop": out.get("stop_reason") or "final_answer", "tool_results": evidence}]}
+
+    def collect(s: TeamState) -> dict:
+        p = s.get("pending") or {}
+        reports = sorted(s.get("reports", []), key=lambda r: r["index"])
+        content = json.dumps(reports, ensure_ascii=False) if reports else json.dumps(
+            {"ok": False, "error": {"code": "invalid_argument", "hint": "tasks must be a non-empty list of {worker, instructions}"}})
+        msgs = [{"role": "tool", "tool_call_id": p.get("id", "x"), "content": content[:12000]}] + p.get("extra", [])
+        return {"messages": msgs, "pending": None}
+
+    def give_up(s: TeamState) -> dict:
+        run.log(kind="stop", who="supervisor", reason="max_steps")
+        return {"stop_reason": "max_steps"}
+
+    g = StateGraph(TeamState)
+    g.add_node("supervisor", supervisor)
+    g.add_node("worker", worker)
+    g.add_node("collect", collect)
+    g.add_node("give_up", give_up)
+    g.add_edge(START, "supervisor")
+    g.add_conditional_edges("supervisor", route, ["worker", "collect", "supervisor", "give_up", END])
+    g.add_edge("worker", "collect")
+    g.add_edge("collect", "supervisor")
+    g.add_edge("give_up", END)
+    return g.compile()
+
+
+def run_multi(run: Run, message: str) -> dict:
+    system = system_for(run.user, "the supervisor of Acme's incident desk") + " " + SUPERVISOR
+    out = build_team(run).invoke({"messages": [{"role": "system", "content": system}, {"role": "user", "content": message}],
+                                  "turns": 0}, {"recursion_limit": 6 * MAX_SUPERVISOR_TURNS + 10})
+    reason = out.get("stop_reason") or "final_answer"
+    if reason == "final_answer":
+        run.log(kind="stop", who="supervisor", reason=reason)
+    return {"answer": out.get("answer", ""), "stop_reason": reason}

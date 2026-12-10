@@ -1,0 +1,16 @@
+"""Measure, don't guess: wall time and peak memory for the run summary."""
+
+from __future__ import annotations
+
+import sys
+
+
+def peak_rss_mb() -> float | None:
+    """Peak resident memory of this process so far, in MB (None where unsupported, e.g. Windows)."""
+    try:
+        import resource
+    except ImportError:          # Windows
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports bytes, Linux reports kilobytes.
+    return peak / 1e6 if sys.platform == "darwin" else peak * 1024 / 1e6

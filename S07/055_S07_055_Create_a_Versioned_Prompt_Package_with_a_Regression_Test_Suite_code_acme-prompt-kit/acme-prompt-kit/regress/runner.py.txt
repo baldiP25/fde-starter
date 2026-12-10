@@ -1,0 +1,194 @@
+"""Run a prompt version against its golden cases: live (real calls, N repeats) or offline (cassettes).
+
+live    calls the NVIDIA API N times per case (concurrency cap, transport retries in the client) and
+        saves every reply to runs/<ref>[~model].jsonl. Outputs vary run to run: we report pass rates.
+offline replays cassettes/<ref>.jsonl: the real replies recorded when the version was released, looked
+        up by a hash of (prompt version + digest + model + params + rendered messages). If the prompt
+        or a golden case changed, the key misses and the replay fails: re-record. No network.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import statistics as st
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from acme_prompt_kit import registry
+from acme_prompt_kit.config import ROOT
+
+from . import suite
+from .graders import GRADERS
+
+RUNS = ROOT / "runs"
+CASSETTES = ROOT / "cassettes"
+
+
+def run_id(ref: str, model: str | None = None) -> str:
+    return ref if not model else f"{ref}~{model.split('/')[-1]}"
+
+
+def grade_case(p: registry.Prompt, case: dict, raw: str) -> dict:
+    reply = suite.interpret(p, raw)
+    return {name: bool(GRADERS[name](reply, case)) for name in case["checks"]}
+
+
+def live(ref: str, n: int = 3, model: str | None = None, workers: int = 4, quiet: bool = False) -> dict:
+    p = registry.load(ref, allow_draft=True)
+    use_model, params = suite.target(p, model)
+    cases = suite.cases(p)
+    jobs = [(c, k) for k in range(n) for c in cases]
+    rows, done, t0 = [], 0, time.perf_counter()
+    if not quiet:
+        print(f"{ref}{'' if p.released else ' (draft)'} · {use_model} · {len(cases)} cases × {n} runs = {len(jobs)} calls"
+              f" · {workers} at a time", flush=True)
+
+    def one(job):
+        c, k = job
+        messages = registry.render(p, **c["values"])
+        key = suite.cassette_key(p, use_model, params, messages)
+        try:
+            rec = suite.call(p, messages, use_model, params)
+        except Exception as e:  # noqa: BLE001 - a failed call is a failed run, reported
+            rec = {"raw": "", "error": f"{type(e).__name__}: {str(e)[:160]}", "finish": None,
+                   "prompt_tokens": 0, "completion_tokens": 0, "latency_s": 0.0}
+        return {"key": key, "case": c["id"], "rep": k, "model": use_model, **rec}
+
+    with ThreadPoolExecutor(workers) as ex:
+        futs = [ex.submit(one, j) for j in jobs]
+        for f in as_completed(futs):
+            rows.append(f.result())
+            done += 1
+            if not quiet and (done % 10 == 0 or done == len(jobs)):
+                print(f"  {done}/{len(jobs)} calls · {time.perf_counter() - t0:.0f} s", flush=True)
+    rows.sort(key=lambda r: (r["rep"], [c["id"] for c in cases].index(r["case"])))
+    meta = {"ref": ref, "model": use_model, "params": params, "digest": p.digest, "n": n, "source": "live",
+            "at": dt.datetime.now().isoformat(timespec="seconds"), "wall_s": round(time.perf_counter() - t0, 1)}
+    RUNS.mkdir(exist_ok=True)
+    path = RUNS / f"{run_id(ref, model if model and model != p.model else None)}.jsonl"
+    path.write_text(json.dumps({"_meta": meta}) + "\n" + "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    return summarize(p, cases, rows, meta)
+
+
+def read_jsonl(path: Path) -> tuple[dict, list[dict]]:
+    lines = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    return lines[0]["_meta"], lines[1:]
+
+
+def offline(ref: str) -> dict:
+    """Replay the cassettes of a version through today's renderer and graders."""
+    p = registry.load(ref, allow_draft=True)
+    path = CASSETTES / f"{ref}.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"no cassettes for {ref}: run `make regress-live` and `make record` (or `make release`)")
+    meta, recorded = read_jsonl(path)
+    by_key = {}
+    for r in recorded:
+        by_key.setdefault((r["key"], r["case"]), []).append(r)
+    cases = suite.cases(p)
+    rows = []
+    for c in cases:
+        messages = registry.render(p, **c["values"])
+        key = suite.cassette_key(p, meta["model"], meta["params"], messages)
+        hits = by_key.get((key, c["id"]))
+        if not hits:
+            rows.append({"key": key, "case": c["id"], "rep": 0, "raw": "", "error": "cassette miss: prompt or case changed",
+                         "prompt_tokens": 0, "completion_tokens": 0, "latency_s": 0.0})
+            continue
+        rows += hits
+    return summarize(p, cases, rows, {**meta, "source": "cassettes", "recorded_at": meta["at"]})
+
+
+def load_run(ref: str, model: str | None = None) -> dict | None:
+    """The newest live run of a version, if any."""
+    p = registry.load(ref, allow_draft=True)
+    path = RUNS / f"{run_id(ref, model if model and model != p.model else None)}.jsonl"
+    if not path.exists():
+        return None
+    meta, rows = read_jsonl(path)
+    return summarize(p, suite.cases(p), rows, meta)
+
+
+def summarize(p: registry.Prompt, cases: list[dict], rows: list[dict], meta: dict) -> dict:
+    by_case = {c["id"]: c for c in cases}
+    per_case, per_check = {}, {}
+    for r in rows:
+        c = by_case[r["case"]]
+        g = grade_case(p, c, r["raw"]) if not r.get("error") else {k: False for k in c["checks"]}
+        r["grades"], r["passed"] = g, all(g.values())
+        pc = per_case.setdefault(c["id"], {"passed": 0, "runs": 0, "failed": {}, "anchor": c["anchor"]})
+        pc["runs"] += 1
+        pc["passed"] += r["passed"]
+        for k, ok in g.items():
+            pcheck = per_check.setdefault(k, [0, 0])
+            pcheck[0] += ok
+            pcheck[1] += 1
+        why = ["call failed"] if r.get("error") else [k for k, ok in g.items() if not ok]
+        for k in why:
+            pc["failed"][k] = pc["failed"].get(k, 0) + 1
+    lat = sorted(r["latency_s"] for r in rows if not r.get("error"))
+    ok_runs = [r for r in rows if not r.get("error")]
+    return {
+        "ref": p.ref, "task": p.task, "version": p.version, "released": p.released, "meta": meta,
+        "runs": len(rows), "passed": sum(r["passed"] for r in rows),
+        "pass_rate": sum(r["passed"] for r in rows) / max(1, len(rows)),
+        "anchors": [sum(v["passed"] for v in per_case.values() if v["anchor"]),
+                    sum(v["runs"] for v in per_case.values() if v["anchor"])],
+        "per_case": per_case, "per_check": per_check,
+        "errors": sum(bool(r.get("error")) for r in rows),
+        "cut_off": sum(r.get("finish") == "length" for r in rows),   # hit max_tokens (reasoning counts too)
+        "p50_s": round(st.median(lat), 2) if lat else None,
+        "p95_s": round(lat[min(len(lat) - 1, int(0.95 * len(lat)))], 2) if lat else None,
+        "prompt_tokens_mean": round(st.mean(r["prompt_tokens"] for r in ok_runs)) if ok_runs else 0,
+        "completion_tokens_mean": round(st.mean(r["completion_tokens"] for r in ok_runs)) if ok_runs else 0,
+        "tokens_total": sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows),
+        "rows": rows,
+    }
+
+
+# ---------------------------------------------------------------- the release gate
+def gate(a: dict, b: dict, max_drop_pp: float = 5.0) -> tuple[bool, list[str]]:
+    """B may replace A only if: every anchor case passes every run, no case that always passed now fails
+    most runs, and the overall pass rate falls by at most `max_drop_pp` percentage points."""
+    reasons = []
+    for cid, v in b["per_case"].items():
+        if v["anchor"] and v["passed"] < v["runs"]:
+            reasons.append(f"anchor {cid} {v['passed']}/{v['runs']}")
+    newly = []
+    for cid, v in b["per_case"].items():
+        av = a["per_case"].get(cid)
+        if av and av["passed"] == av["runs"] and v["passed"] * 2 < v["runs"] and not v["anchor"]:
+            newly.append(f"{cid} {av['passed']}/{av['runs']} -> {v['passed']}/{v['runs']}")
+    if len(newly) == 1:
+        reasons.append(f"newly failing {newly[0]}")
+    elif newly:
+        reasons.append(f"{len(newly)} newly failing cases ({', '.join(n.split()[0] for n in newly[:4])}"
+                       + (f", +{len(newly) - 4}" if len(newly) > 4 else "") + ")")
+    drop = 100 * (a["pass_rate"] - b["pass_rate"])
+    if drop > max_drop_pp:
+        reasons.append(f"pass rate fell {drop:.1f} pp (max {max_drop_pp:g})")
+    if b["errors"]:
+        reasons.append(f"{b['errors']} failed calls")
+    return not reasons, reasons
+
+
+def status(av: dict | None, bv: dict) -> str:
+    if av is None:
+        return "new case"
+    ra, rb = av["passed"] / av["runs"], bv["passed"] / bv["runs"]
+    if ra == 1 and rb * 2 < 1:
+        return "NEWLY FAILING"
+    if ra * 2 < 1 and rb == 1:
+        return "newly passing"
+    if rb < ra:
+        return "dropped"
+    if rb > ra:
+        return "improved"
+    return ""
+
+
+def die(msg: str) -> None:
+    print(msg, file=sys.stderr)
+    raise SystemExit(1)

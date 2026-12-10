@@ -1,0 +1,25 @@
+"""Settings from the environment and .env (twelve-factor style). The key is a SecretStr: never logged."""
+
+from typing import Annotated
+
+from pydantic import SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    app_env: str = "dev"
+    database_url: str = "sqlite:///./acme.db"
+    nvidia_api_key: SecretStr | None = None
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    llm_model: str = "openai/gpt-oss-20b"
+    llm_timeout: float = 30.0  # seconds; never wait forever on an outbound call
+    llm_max_retries: int = 2   # the SDK retries 429 / 5xx / connection errors with backoff
+    # Exact origins only. "*" is never combined with credentials (see app/main.py).
+    cors_origins: Annotated[list[str], NoDecode] = ["https://intranet.acme.example"]
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def split_origins(cls, v: object) -> object:
+        return [o.strip() for o in v.split(",") if o.strip()] if isinstance(v, str) else v

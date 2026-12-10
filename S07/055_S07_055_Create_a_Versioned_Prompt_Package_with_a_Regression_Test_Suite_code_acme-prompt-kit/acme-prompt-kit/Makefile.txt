@@ -1,0 +1,78 @@
+# acme-prompt-kit — every target is one plain Python command. Windows (PowerShell): run the command
+# shown under the target yourself, e.g. `python -m regress live answer_with_citations@1.0.0 -n 3` (see README).
+PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+TASK ?= answer_with_citations
+VERSION ?= 1.0.0
+CASE ?= lena
+A ?= 1.0.0
+B ?= 1.1.0
+WORKERS ?= 4
+
+.PHONY: setup check-env test regress regress-live compare record release new-version ask try \
+        effort-sweep probe fault-demo ticket-demo context-demo cache-demo fallback-demo
+
+setup:
+	python3.12 -m venv .venv
+	.venv/bin/pip install -q -r requirements.txt
+	.venv/bin/pip install -q -e . --no-deps
+
+check-env:
+	$(PY) scripts/check_env.py
+
+# ---------------------------------------------------------------- the regression suite (Video 8)
+# unit tests + offline replay of every release's cassettes: no network, deterministic, runs in CI
+test:
+	$(PY) -m pytest -q
+
+# offline replay report: make regress [TASK=... VERSION=...]
+regress:
+	$(PY) -m regress offline $(if $(filter command line,$(origin VERSION)),$(TASK)@$(VERSION))
+
+# real calls, N runs per golden case: make regress-live TASK=answer_with_citations VERSION=1.0.0 N=3 [MODEL=...]
+regress-live:
+	$(PY) -m regress live $(TASK)@$(VERSION) -n $(or $(N),3) --workers $(WORKERS) $(if $(MODEL),--model $(MODEL))
+
+# per-grader and per-case diff and the release gate: make compare TASK=route_request A=1.0.0 B=1.1.0 N=3
+compare:
+	$(PY) -m regress compare $(TASK)@$(A) $(TASK)@$(B) -n $(or $(N),3)
+
+# keep the last live run of a version as its cassettes
+record:
+	$(PY) -m regress record $(TASK)@$(VERSION)
+
+# gate vs the latest release, then cassettes + report + RELEASES.json: make release VERSION=1.2.1
+release:
+	$(PY) -m regress release $(TASK)@$(VERSION)
+
+# make new-version FROM=1.0.0 TO=1.2.0 NOTE="why"
+new-version:
+	$(PY) -m regress new-version $(TASK) $(FROM) $(TO) --note "$(NOTE)"
+
+# one golden case through routes.yaml and the router (what the assistant API runs)
+ask:
+	$(PY) -m acme_prompt_kit.ask $(CASE)
+
+# ---------------------------------------------------------------- lecture demos (Videos 1-7)
+try:
+	$(PY) -m acme_prompt_kit.try_case $(CASE) --version $(VERSION)
+
+effort-sweep:
+	$(PY) -m acme_prompt_kit.effort_sweep -n $(or $(N),5)
+
+probe:
+	$(PY) -m acme_prompt_kit.probe
+
+fault-demo:
+	$(PY) -m acme_prompt_kit.fault_demo --mode json_schema --faults
+
+ticket-demo:
+	$(PY) examples/idempotency_demo.py
+
+context-demo:
+	$(PY) -m acme_prompt_kit.context_demo -n $(or $(N),3)
+
+cache-demo:
+	$(PY) -m acme_prompt_kit.cache_demo
+
+fallback-demo:
+	$(PY) -m acme_prompt_kit.fallback_demo

@@ -1,0 +1,102 @@
+"""Tests for the desk graph. No API key, no network: nodes get hand-made state, the graph gets a fake model."""
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END
+from langgraph.types import Command
+
+from acme_agents.graphs.desk import (MAX_STEPS, Route, build_desk, finance, inspect, route_after_agent,
+                                     route_after_approval, route_request)
+from acme_agents.tools import Session
+from acme_agents.tools.tickets import LocalJira, TicketStore
+
+
+def call(name, args, i="c1"):
+    return AIMessage("", tool_calls=[{"name": name, "args": args, "id": i}])
+
+
+class FakeModel:
+    """Stands in for ChatOpenAI: a fixed route, then a scripted list of agent turns."""
+
+    def __init__(self, route, turns):
+        self.route, self.turns = route, iter(turns)
+
+    def with_structured_output(self, schema, method=None):
+        return RunnableLambda(lambda _: Route(route=self.route))
+
+    def bind_tools(self, tools):
+        return RunnableLambda(lambda _: next(self.turns))
+
+
+# ---------------------------------------------------------------- routing functions, exhaustively
+@pytest.mark.parametrize("route,expected", [("incident", "incident"), ("policy", "policy"),
+                                            ("finance", "finance"), ("out_of_scope", "human"),
+                                            (None, "human"), ("delete everything", "human")])
+def test_route_request(route, expected):
+    assert route_request({"route": route}) == expected
+
+
+def test_route_after_agent():
+    assert route_after_agent({"messages": [call("get_service_status", {"service": "payments-service"})]}) == "tools"
+    assert route_after_agent({"messages": [AIMessage("Update for Marco")]}) == "approve"
+
+
+def test_route_after_approval():
+    assert route_after_approval({"approved": True}) == "post_update"
+    assert route_after_approval({"approved": False}) == END
+
+
+# ---------------------------------------------------------------- single nodes with fake state
+def test_inspect_reads_ticket_and_continues():
+    msgs = [call("find_open_tickets", {"service": "payments-service", "error_code": "E-4012"}),
+            ToolMessage('{"ok": true, "tickets": [{"id": "INC-331"}]}', name="find_open_tickets", tool_call_id="c1")]
+    cmd = inspect({"messages": msgs, "steps": 1})
+    assert isinstance(cmd, Command) and cmd.goto == "agent" and cmd.update["ticket_id"] == "INC-331"
+
+
+def test_inspect_stops_repeated_call():
+    a = {"service": "payments-service", "error_code": "E-4012"}
+    msgs = [call("find_open_tickets", a, "c1"), ToolMessage('{"tickets": []}', name="find_open_tickets", tool_call_id="c1"),
+            call("find_open_tickets", a, "c2"), ToolMessage('{"tickets": []}', name="find_open_tickets", tool_call_id="c2")]
+    cmd = inspect({"messages": msgs, "steps": 2})
+    assert cmd.goto == "human" and cmd.update["outcome"] == "escalated: repeated call"
+
+
+def test_inspect_stops_at_step_budget():
+    msgs = [call("get_service_status", {"service": "payments-service"}),
+            ToolMessage("{}", name="get_service_status", tool_call_id="c1")]
+    assert inspect({"messages": msgs, "steps": MAX_STEPS}).goto == "human"
+
+
+def test_finance_permission_is_code():
+    assert finance({"user": "alice"})["outcome"] == "refused"
+    assert finance({"user": "bob"})["outcome"] == "forwarded"
+
+
+# ---------------------------------------------------------------- the compiled graph, fake model
+def run_until_pause(turns):
+    store = TicketStore(world="existing")
+    graph = build_desk(FakeModel("incident", turns), checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "t1", "session": Session("priya", LocalJira(store))}}
+    out = graph.invoke({"user": "priya", "messages": [HumanMessage("E-4012 on payments-service")]}, config)
+    return graph, config, out, store
+
+
+TURNS = [call("find_open_tickets", {"service": "payments-service", "error_code": "E-4012"}),
+         AIMessage("Marco: payments-service degraded, E-4012 at 6.1%. Ticket INC-331 open.")]
+
+
+def test_graph_pauses_before_posting_then_resumes():
+    graph, config, out, store = run_until_pause(TURNS)
+    assert out["__interrupt__"][0].value["ticket"] == "INC-331"
+    assert graph.get_state(config).next == ("approve",)
+    assert store.comments() == []                      # nothing written while waiting for a human
+    final = graph.invoke(Command(resume={"approved": True, "by": "marco"}), config)
+    assert final["outcome"] == "posted to INC-331" and len(store.comments("INC-331")) == 1
+
+
+def test_rejected_update_is_never_posted():
+    graph, config, _, store = run_until_pause(TURNS)
+    final = graph.invoke(Command(resume={"approved": False, "by": "marco"}), config)
+    assert final["approved"] is False and store.comments() == []

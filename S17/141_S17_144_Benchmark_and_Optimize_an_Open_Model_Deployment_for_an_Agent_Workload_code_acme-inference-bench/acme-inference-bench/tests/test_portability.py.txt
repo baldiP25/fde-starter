@@ -1,0 +1,58 @@
+"""Portability: the validate-and-repair path offline, and the live smoke test (s17-v7).
+
+Live: pytest -m live tests/test_portability.py   (needs NVIDIA_API_KEY and/or a local server; skips otherwise)
+"""
+import os
+
+import httpx
+import pytest
+
+from bench import portability as P
+
+
+def test_validate_accepts_schema_and_rejects_prose():
+    obj, err = P.validate('{"severity": "high", "team": "payments", "summary": "E-4012 on EU card payments"}')
+    assert obj and err is None
+    obj, err = P.validate("This alert indicates a security issue with the payments API.")
+    assert obj is None and "not valid JSON" in err
+    obj, err = P.validate('{"severity": "urgent", "team": "payments", "summary": "x"}')
+    assert obj is None and "severity" in err
+
+
+def test_repair_turn_quotes_the_error_and_schema():
+    msgs = P.repair_messages([{"role": "user", "content": "classify"}], "prose", "not valid JSON")
+    assert msgs[-2] == {"role": "assistant", "content": "prose"}
+    assert "not valid JSON" in msgs[-1]["content"] and '"severity"' in msgs[-1]["content"]
+
+
+def test_line_format():
+    res = {"target": "local", "base_url": "http://127.0.0.1:18911/v1", "chat": [{"ttft_s": 0.09}],
+           "tools": [{"pass": True}] * 3, "json": [{"pass": False, "repair": {"pass": True}}] * 3}
+    assert P.line(res).startswith("local            tools 3/3  json 0/3 -> repair 3/3")
+    assert P.passed(res)
+
+
+def test_targets_file_has_one_base_url_per_backend():
+    t = P.load_targets()
+    assert t["hosted-nim"]["base_url"] == "https://integrate.api.nvidia.com/v1"
+    assert all("base_url" in v and "model" in v for v in t.values())
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("name", ["hosted-nim", "local"])
+def test_live_smoke(name):
+    t = P.load_targets()[name]
+    if t.get("key_env") and not os.environ.get(t["key_env"]):
+        pytest.skip(f"{t['key_env']} not set")
+    if not t.get("key_env"):
+        try:
+            httpx.get(t["base_url"].rsplit("/v1", 1)[0] + "/health", timeout=3)
+        except httpx.HTTPError:
+            pytest.skip("no local server")
+    assert P.passed(P.run_target(name, t, 1))
+
+
+def test_deploy_files_are_marked_reference():
+    from pathlib import Path
+    for f in (Path(__file__).resolve().parents[1] / "deploy").iterdir():
+        assert "REFERENCE" in f.read_text().splitlines()[0] + f.read_text().splitlines()[1]

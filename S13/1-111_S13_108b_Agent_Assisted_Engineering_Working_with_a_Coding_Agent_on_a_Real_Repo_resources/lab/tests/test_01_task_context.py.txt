@@ -1,0 +1,78 @@
+"""Capability 1-2: frame a bounded task (TASK.md) and collect a context pack (CONTEXT.md)."""
+
+import re
+import tomllib
+
+import pytest
+
+from conftest import read
+
+GOOD = """# TASK: x
+## Goal
+Route tickets with lower-case error codes to payments-oncall.
+## Non-goals
+- no config changes
+## Acceptance tests
+- `python -m pytest -q` passes
+## Allowed files
+- `src/acme_router/router.py`
+## Forbidden actions
+- `git push`
+## Branch
+`task/codes-fix`
+"""
+
+
+# ---------------------------------------------------------------- the learner's TASK.md
+def test_task_md_passes_your_task_gate(ws, gate):
+    assert gate("task_check").validate_task(read(ws, "TASK.md")) == []
+
+
+def test_task_md_has_every_section_and_no_todo(ws):
+    text = read(ws, "TASK.md").lower()
+    for h in ["goal", "non-goals", "acceptance tests", "allowed files", "forbidden actions", "branch"]:
+        assert re.search(rf"^##\s+{h}\s*$", text, re.M), f"missing ## {h}"
+    assert "todo" not in text
+
+
+def test_task_allowed_files_equal_scope_allow_list(ws, gate):
+    """What the task promises and what the gate enforces must be the same list."""
+    task = gate("task_check").allowed_files(read(ws, "TASK.md"))
+    scope = tomllib.loads(read(ws, "scope.toml"))
+    assert task, "no allowed files in TASK.md"
+    assert set(task) == set(scope["files"]["allow"])
+
+
+def test_task_names_a_task_branch(ws, gate):
+    b = gate("task_check").branch(read(ws, "TASK.md"))
+    assert b and b.startswith("task/") and b != "task/"
+
+
+# ---------------------------------------------------------------- the learner's gate, unit-tested
+def test_gate_accepts_a_good_task(gate):
+    assert gate("task_check").validate_task(GOOD) == []
+
+
+@pytest.mark.parametrize("mutate,expect", [
+    (lambda s: s.replace("## Non-goals\n- no config changes\n", ""), "non-goals"),
+    (lambda s: s.replace("`src/acme_router/router.py`", "`**`"), "allowed files"),
+    (lambda s: s.replace("`task/codes-fix`", "`main`"), "branch"),
+    (lambda s: s.replace("Route tickets", "TODO route tickets"), "todo"),
+    (lambda s: s.replace("`python -m pytest -q` passes", "it works"), "acceptance"),
+    (lambda s: s.replace("- `git push`", ""), "forbidden"),
+])
+def test_gate_rejects_a_bad_task(gate, mutate, expect):
+    errors = gate("task_check").validate_task(mutate(GOOD))
+    assert errors, "a broken TASK.md was accepted"
+    assert any(expect in e.lower() for e in errors), errors
+
+
+# ---------------------------------------------------------------- CONTEXT.md
+def test_context_pack_is_complete(ws):
+    text = read(ws, "CONTEXT.md")
+    low = text.lower()
+    for h in ["relevant files", "conventions", "how to run tests", "known pitfalls"]:
+        assert re.search(rf"^##\s+{h}\s*$", low, re.M), f"missing ## {h}"
+    assert "todo" not in low
+    assert "src/acme_router/router.py" in text
+    assert "python -m pytest" in text

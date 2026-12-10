@@ -1,0 +1,11 @@
+---
+id: hr-handbook-2026
+title: HR Handbook 2026
+acl: [docs:read:hr]
+label: internal
+---
+HR Handbook 2026, page 14. Section 4.3 Parental leave by country.
+Germany: employees receive 16 weeks of paid parental leave.
+France: employees receive 14 weeks of paid parental leave.
+Netherlands: employees receive 12 weeks of paid parental leave.
+Requests go through the HR portal at least 8 weeks before the planned start date. Leave is approved by your manager and HR.

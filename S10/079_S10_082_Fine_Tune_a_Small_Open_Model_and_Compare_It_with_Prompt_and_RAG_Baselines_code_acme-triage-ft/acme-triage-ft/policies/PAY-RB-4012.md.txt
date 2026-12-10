@@ -1,0 +1,12 @@
+id: PAY-RB-4012
+title: Payments runbook: card authorisation errors
+owner: Payments-OnCall
+
+## Error codes
+E-4010 invalid card number: reject, do not retry. E-4011 card expired: ask the customer for a new card. E-4012 issuer timeout, the card issuer did not answer within 8 seconds: retry once after 30 seconds with the same idempotency key. E-4013 duplicate idempotency key: return the original result, do not charge again. E-5001 acquirer unavailable: fail over to the backup acquirer.
+
+## Escalation
+If E-4012 exceeds 5% of authorisations for 5 minutes, page the Payments on-call engineer (P1) and switch traffic with the flag payments.acquirer=backup. Any checkout failure affecting many customers is P1.
+
+## Rollback
+If a deploy preceded the spike, roll back and keep the incident open until the error rate is below 1% for 15 minutes.

@@ -1,0 +1,89 @@
+"""GraphQL: Bob's dashboard query, the N+1 guard (SQL count), the depth limit, tagDocument."""
+
+import pytest
+from sqlalchemy import event
+
+from app.db import Document, Team
+from tests.conftest import LENA_QUESTION
+
+BOB_Q3 = """query Q3Docs($dept: Department!) {
+  documents(department: $dept, quarter: "Q3") { id title summary owner { name } recentQuestions(last: 3) { text } }
+}"""
+
+
+def gql(client, query, user="bob", variables=None):
+    r = client.post("/graphql", json={"query": query, "variables": variables or {}}, headers={"X-Acme-User": user})
+    return r.json()
+
+
+@pytest.fixture
+def sql_count(engine):
+    """Counts the SQL statements sent to the test database while the test runs."""
+    seen: list[str] = []
+    listener = lambda conn, cur, statement, *rest: seen.append(statement)  # noqa: E731
+    event.listen(engine, "before_cursor_execute", listener)
+    yield seen
+    event.remove(engine, "before_cursor_execute", listener)
+
+
+def test_bob_gets_his_dashboard_in_one_query(client, as_user):
+    client.post("/v1/ask", json={"question": "What was the Q3 operating margin?"}, headers=as_user("bob"))
+    docs = gql(client, BOB_Q3, variables={"dept": "FINANCE"})["data"]["documents"]
+    assert [d["id"] for d in docs] == ["finance-q3-report"]
+    assert docs[0]["owner"] == {"name": "Finance Reporting"}
+    assert docs[0]["recentQuestions"] == [{"text": "What was the Q3 operating margin?"}]
+    assert "18.4" in docs[0]["summary"]
+
+
+def test_alice_does_not_see_finance_documents(client):
+    assert gql(client, BOB_Q3, user="alice", variables={"dept": "FINANCE"}) == {"data": {"documents": []}}
+
+
+def test_sql_count_stays_constant_as_documents_grow(client, db, sql_count):
+    query = "{ documents(first: 50) { id owner { name } recentQuestions { text } } }"
+    sql_count.clear()
+    assert len(gql(client, query)["data"]["documents"]) == 10
+    with_10 = len(sql_count)
+    team = Team(name="Treasury")
+    db.add(team)
+    db.flush()
+    db.add_all(
+        [
+            Document(
+                id=f"finance-memo-{i}",
+                title=f"Memo {i}",
+                department="finance",
+                sha256=f"{i:064x}",
+                owner_team_id=team.id,
+                visibility="finance",
+            )
+            for i in range(15)
+        ]
+    )
+    db.commit()
+    sql_count.clear()
+    assert len(gql(client, query)["data"]["documents"]) == 25
+    assert len(sql_count) == with_10 == 3  # documents + owners + questions, however many documents
+
+
+def test_a_too_deep_query_is_rejected(client):
+    deep = "{ documents { owner { documents { owner { documents { owner { name } } } } } } }"
+    body = gql(client, deep)
+    assert body["data"] is None and "exceeds maximum operation depth" in body["errors"][0]["message"]
+
+
+def test_tag_document_adds_the_tag_once(client):
+    m = 'mutation { tagDocument(id: "finance-q3-report", tag: "board-pack") { id tags } }'
+    gql(client, m)
+    assert gql(client, m)["data"]["tagDocument"] == {"id": "finance-q3-report", "tags": ["board-pack"]}
+
+
+def test_mutations_are_not_allowed_over_get(client):
+    r = client.get("/graphql", params={"query": 'mutation { tagDocument(id: "x", tag: "y") { id } }'})
+    assert 400 <= r.status_code < 500
+
+
+def test_recent_questions_come_from_v1_ask(client, as_user):
+    client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    doc = gql(client, '{ document(id: "hr-handbook-2026") { recentQuestions { text } } }', user="lena")
+    assert doc["data"]["document"]["recentQuestions"] == [{"text": LENA_QUESTION}]

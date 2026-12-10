@@ -1,0 +1,16 @@
+"""Fictional Acme reference data used by the MCP server."""
+
+ROSTER = {
+    "payments-service": {"team": "Payments", "primary": "Priya", "manager": "Marco"},
+    "checkout-web": {"team": "Web", "primary": "Sam", "manager": "Marco"},
+}
+
+RUNBOOKS = {
+    "payments-service": (
+        "# payments-service runbook\n"
+        "E-4012 (card processor timeout):\n"
+        "1. Check Globex Payments status.\n"
+        "2. If degraded, enable retry queue.\n"
+        "3. Post an update to #payments-incidents every 30 min."
+    ),
+}

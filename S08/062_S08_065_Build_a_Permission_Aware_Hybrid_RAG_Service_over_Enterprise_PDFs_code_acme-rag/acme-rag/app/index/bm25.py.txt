@@ -1,0 +1,53 @@
+"""BM25 as Qdrant sparse vectors.
+
+Each chunk becomes a sparse vector: one dimension per token (a stable CRC32 id) whose
+value is BM25's term-frequency part, tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avg_len)).
+The IDF part is applied by Qdrant at query time (the collection's sparse vector uses
+Modifier.IDF), so scores stay correct as documents are added or removed. The query
+vector is just its unique tokens with weight 1. This is the same scheme as FastEmbed's
+Bm25 model, written out in 30 lines so you can see it.
+"""
+
+from __future__ import annotations
+
+import re
+import zlib
+from collections import Counter
+
+K1, B = 1.2, 0.75
+AVG_LEN = 60.0     # typical chunk length in tokens for this corpus (fixed, like FastEmbed's avg_len)
+
+STOP = set("a an and are as at be by can do for from has have how i if in is it its my of on or our "
+           "should that the their this to was we were what when where which who why will with you your".split())
+TOKEN = re.compile(r"[a-z0-9]+(?:[-.][a-z0-9]+)*")
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase words; codes like E-4012 stay whole and are also split into their parts."""
+    out: list[str] = []
+    for tok in TOKEN.findall(text.lower()):
+        parts = re.split(r"[-.]", tok)
+        for t in [tok, *parts] if len(parts) > 1 else [tok]:
+            if t not in STOP and (len(t) > 1 or t.isdigit()):
+                out.append(t)
+    return out
+
+
+def token_id(token: str) -> int:
+    return zlib.crc32(token.encode("utf-8")) & 0x7FFFFFFF
+
+
+def doc_vector(text: str) -> tuple[list[int], list[float]]:
+    tf = Counter(tokenize(text))
+    n = sum(tf.values()) or 1
+    weights: dict[int, float] = {}
+    for tok, f in tf.items():
+        w = f * (K1 + 1) / (f + K1 * (1 - B + B * n / AVG_LEN))
+        tid = token_id(tok)
+        weights[tid] = weights.get(tid, 0.0) + w
+    return list(weights), list(weights.values())
+
+
+def query_vector(text: str) -> tuple[list[int], list[float]]:
+    ids = sorted({token_id(t) for t in tokenize(text)})
+    return ids, [1.0] * len(ids)

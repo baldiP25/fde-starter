@@ -1,0 +1,277 @@
+"""Generate the synthetic Acme PDF corpus into data/pdfs/.
+
+Everything here is fictional. The output is deterministic (reportlab invariant mode),
+so re-running the script gives byte-identical PDFs and `make ingest` sees no change.
+
+    python scripts/make_corpus.py
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+OUT = Path(__file__).resolve().parents[1] / "data" / "pdfs"
+
+H1 = ParagraphStyle("H1", fontName="Helvetica-Bold", fontSize=18, leading=22, spaceAfter=8, textColor=colors.HexColor("#0B3D5C"))
+H2 = ParagraphStyle("H2", fontName="Helvetica-Bold", fontSize=13, leading=17, spaceBefore=8, spaceAfter=4, textColor=colors.HexColor("#1F5F7A"))
+BODY = ParagraphStyle("Body", fontName="Helvetica", fontSize=10.5, leading=14.5, spaceAfter=6)
+COVER = ParagraphStyle("Cover", fontName="Helvetica-Bold", fontSize=26, leading=32, spaceAfter=14, textColor=colors.HexColor("#0B3D5C"))
+
+# A document is a list of pages; a page is a list of blocks:
+#   ("h1", text) | ("h2", text) | ("p", text) | ("table", [[header...], [row...], ...]) | ("cover", text)
+Page = list[tuple[str, object]]
+
+
+CELL = ParagraphStyle("Cell", fontName="Helvetica", fontSize=10, leading=13)
+HEAD = ParagraphStyle("Head", parent=CELL, fontName="Helvetica-Bold")
+
+
+def table(rows: list[list[str]]) -> Table:
+    # Column widths proportional to the longest cell, within the 170 mm text width; cells wrap.
+    longest = [max(14, *(len(r[i]) for r in rows)) for i in range(len(rows[0]))]
+    widths = [170 * mm * n / sum(longest) for n in longest]
+    cells = [[Paragraph(c, HEAD if i == 0 else CELL) for c in row] for i, row in enumerate(rows)]
+    t = Table(cells, colWidths=widths, hAlign="LEFT")
+    t.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DCEBF2")),
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#5A7A8C")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    return t
+
+
+def build(filename: str, title: str, label: str, pages: list[Page]) -> None:
+    def footer(canvas, doc) -> None:  # noqa: ANN001 - reportlab callback signature
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#667788"))
+        canvas.drawString(20 * mm, 12 * mm, f"Acme Corp  |  {title}  |  {label}")
+        canvas.drawRightString(190 * mm, 12 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    story = []
+    for i, page in enumerate(pages):
+        if i:
+            story.append(PageBreak())
+        for kind, value in page:
+            if kind == "cover":
+                story += [Spacer(1, 30 * mm), Paragraph(str(value), COVER)]
+            elif kind == "h1":
+                story.append(Paragraph(str(value), H1))
+            elif kind == "h2":
+                story.append(Paragraph(str(value), H2))
+            elif kind == "p":
+                story.append(Paragraph(str(value), BODY))
+            elif kind == "table":
+                story += [Spacer(1, 4), table(value), Spacer(1, 8)]  # type: ignore[arg-type]
+    doc = SimpleDocTemplate(
+        str(OUT / filename), pagesize=A4, title=title, author="Acme Corp (fictional)",
+        leftMargin=20 * mm, rightMargin=20 * mm, topMargin=20 * mm, bottomMargin=22 * mm,
+        invariant=1,
+    )
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+
+
+def hr_handbook() -> list[Page]:
+    return [
+        [("cover", "Acme HR Handbook 2026"),
+         ("p", "This handbook applies to all Acme employees in the United Kingdom, Germany and France. "
+               "Where local law gives you more, local law wins. Questions go to people@acme.example."),
+         ("h2", "How to use this handbook"),
+         ("p", "Each chapter covers one topic. Country-specific rules are shown in tables. "
+               "Parental leave by country is on page 14.")],
+        [("h1", "1. Employment basics"),
+         ("h2", "Contracts"),
+         ("p", "Every employee receives a written contract before their first day. Contracts are issued by the local Acme entity: Acme UK Ltd, Acme GmbH or Acme SAS."),
+         ("h2", "Probation"),
+         ("p", "The probation period is six months. During probation either side may end the contract with two weeks' notice.")],
+        [("h1", "2. Working hours"),
+         ("p", "The standard working week is 40 hours in the UK and Germany and 35 hours in France. Core hours are 10:00 to 16:00 local time."),
+         ("h2", "Overtime"),
+         ("p", "Overtime must be agreed with your manager in advance. It is compensated with time off in lieu within three months.")],
+        [("h1", "3. Remote and hybrid work"),
+         ("p", "You may work remotely up to three days per week, agreed with your team. Your home workspace must meet the safety checklist."),
+         ("h2", "Working from another country"),
+         ("p", "You may work from another country for up to 20 working days per calendar year. Longer stays need approval from People and Tax.")],
+        [("h1", "4. Annual leave"),
+         ("table", [["Country", "Annual leave (days)", "Carry-over"],
+                    ["United Kingdom", "28 including bank holidays", "5 days until 31 March"],
+                    ["Germany", "30 plus public holidays", "5 days until 31 March"],
+                    ["France", "25 plus RTT days", "per local agreement"]]),
+         ("p", "Book leave in the HR portal at least two weeks ahead for periods longer than five days.")],
+        [("h1", "5. Sick leave"),
+         ("p", "If you are ill, tell your manager before 10:00 on the first day."),
+         ("h2", "Medical certificates"),
+         ("p", "A doctor's certificate is required from the fourth calendar day of absence. In Germany this is the certificate of incapacity for work, sent electronically by your doctor.")],
+        [("h1", "6. Benefits"),
+         ("p", "Acme provides private health insurance in the UK and supplementary health insurance in Germany and France."),
+         ("h2", "Wellbeing allowance"),
+         ("p", "Every employee receives a wellbeing allowance of 40 euros per month (35 pounds in the UK), usable for gyms, sports clubs or counselling.")],
+        [("h1", "7. Pension"),
+         ("p", "Acme matches employee pension contributions up to 5% of base salary. You are enrolled automatically after the probation period."),
+         ("h2", "Changing your contribution"),
+         ("p", "You can change your contribution once per quarter in the HR portal.")],
+        [("h1", "8. Learning and development"),
+         ("p", "Each employee has a learning budget of 1,500 euros per year and three paid learning days."),
+         ("h2", "Certifications"),
+         ("p", "Exam fees for role-relevant certifications are covered in addition to the learning budget.")],
+        [("h1", "9. Equipment and IT"),
+         ("p", "You receive a laptop and a phone allowance. Company devices must use full-disk encryption and automatic updates."),
+         ("h2", "Lost or stolen devices"),
+         ("p", "Report a lost or stolen device to security@acme.example within 24 hours.")],
+        [("h1", "10. Expenses"),
+         ("p", "Submit expenses with receipts within 30 days in the expense tool. Travel rules, hotel limits and per diems are in the Acme Travel Policy."),
+         ("h2", "Approval"),
+         ("p", "Your manager approves expenses up to 1,000 euros; above that, your director also approves.")],
+        [("h1", "11. Code of conduct"),
+         ("p", "Treat colleagues, customers and partners with respect. Harassment and discrimination are not tolerated."),
+         ("h2", "Speaking up"),
+         ("p", "Raise concerns with your manager, People, or the confidential ethics line. Retaliation against anyone who speaks up is a disciplinary offence.")],
+        [("h1", "12. Leave overview"),
+         ("p", "Besides annual and sick leave, Acme offers bereavement leave (five days), leave for jury service, and unpaid study leave by agreement."),
+         ("h2", "Family leave"),
+         ("p", "Maternity, paternity and shared parental rights follow local law. Acme's enhanced parental leave, by country, is set out in chapter 13 on page 14.")],
+        [("h1", "13. Parental leave"),
+         ("p", "All employees with at least six months of service are eligible for Acme's enhanced parental leave, whatever their gender, and for adoption as well as birth."),
+         ("h2", "Parental leave by country"),
+         ("table", [["Country", "Fully paid parental leave", "Notice to manager"],
+                    ["United Kingdom", "12 weeks", "8 weeks before start"],
+                    ["Germany", "16 weeks", "7 weeks before start"],
+                    ["France", "14 weeks", "8 weeks before start"]]),
+         ("p", "Fully paid weeks are in addition to statutory benefits such as Elterngeld in Germany. Leave can be split into at most two blocks within 12 months of the birth or adoption.")],
+    ]
+
+
+def payments_runbook() -> list[Page]:
+    return [
+        [("h1", "Payments Platform Runbook"),
+         ("p", "Owner: Payments SRE. Audience: on-call engineers. This runbook covers card authorisation errors returned by the payments gateway."),
+         ("h2", "Alerting"),
+         ("p", "Alerts fire in the payments-oncall channel. Every alert links to the error code below. Always check the gateway status page first."),
+         ("h2", "Error codes"),
+         ("table", [["Code", "Meaning", "Action"],
+                    ["E-4010", "Invalid card number", "Reject. Do not retry."],
+                    ["E-4011", "Card expired", "Reject. Ask the customer for a new card."],
+                    ["E-4012", "Issuer timeout: the card issuer did not answer within 8 seconds",
+                     "Retry once after 30 seconds with the same idempotency key."],
+                    ["E-4013", "Duplicate idempotency key", "Return the original result. Do not charge again."],
+                    ["E-5001", "Acquirer unavailable", "Fail over to the backup acquirer."]])],
+        [("h1", "Escalation"),
+         ("h2", "When E-4012 spikes"),
+         ("p", "If E-4012 exceeds 5% of authorisations for 5 minutes, page the payments on-call engineer and switch traffic to the backup acquirer with the flag payments.acquirer=backup."),
+         ("h2", "Rollback"),
+         ("p", "If a deploy preceded the spike, roll back with the deploy tool and keep the incident open until the error rate is below 1% for 15 minutes.")],
+    ]
+
+
+def gdpr_procedure() -> list[Page]:
+    return [
+        [("h1", "GDPR Article 17 Erasure Procedure"),
+         ("p", "Owner: Legal and Privacy. Scope: requests under Article 17 GDPR, the right to erasure, from customers, employees or other data subjects."),
+         ("h2", "Step 1: Log the request"),
+         ("p", "Open a PRIV ticket in the privacy desk within one business day of receiving the request, and attach the original message."),
+         ("h2", "Step 2: Verify identity"),
+         ("p", "Confirm the requester's identity with the account email or a signed form. Never ask for more personal data than needed to verify."),
+         ("h2", "Step 3: Find the data"),
+         ("p", "Search the systems register: CRM, billing, support tickets, product analytics and marketing lists. Record each system and the records found.")],
+        [("h1", "Exceptions and deadlines"),
+         ("h2", "Step 4: Apply exceptions"),
+         ("p", "Keep data we must retain by law, such as invoices and tax records (ten years), or data needed for legal claims. Record the legal basis for each exception."),
+         ("h2", "Step 5: Delete and confirm"),
+         ("p", "Delete or anonymise the remaining records, then reply to the requester within one month of receipt. The deadline can be extended by two further months for complex requests. Backups expire within 35 days.")],
+    ]
+
+
+def privacy_summary() -> list[Page]:
+    return [
+        [("h1", "Handling Privacy Requests: Employee Summary"),
+         ("p", "Customers and colleagues have the right to ask Acme to remove their personal information. This is the right to erasure, sometimes called the right to be forgotten, under Article 17 GDPR."),
+         ("h2", "What you should do"),
+         ("p", "Do not remove any records yourself. Forward the message to privacy@acme.example within two business days. The Legal and Privacy team handles every request and replies to the person within one month."),
+         ("h2", "Why it matters"),
+         ("p", "Personal information is spread across many systems. Legal checks what must be kept by law before anything is removed.")],
+    ]
+
+
+def q3_report() -> list[Page]:
+    return [
+        [("h1", "Q3 2026 Finance Report"),
+         ("p", "Confidential. Finance team only. Figures are unaudited."),
+         ("h2", "Summary"),
+         ("p", "Revenue for the third quarter of 2026 was 412.6 million euros, up 9% year on year, driven by payments volume and cloud subscriptions.")],
+        [("h1", "Revenue by segment"),
+         ("table", [["Segment", "Q3 2026 revenue (EUR m)", "Change year on year"],
+                    ["Payments", "236.4", "+11%"],
+                    ["Cloud", "121.8", "+10%"],
+                    ["Services", "54.4", "+1%"]]),
+         ("p", "Payments growth came from new merchants in Germany and France.")],
+        [("h1", "Profitability"),
+         ("h2", "Operating margin"),
+         ("p", "Operating margin for Q3 2026 was 18.4%, up from 16.9% in Q2 2026. Operating income was 75.9 million euros."),
+         ("h2", "Outlook"),
+         ("p", "We expect Q4 operating margin between 18% and 19%, with hiring held flat.")],
+    ]
+
+
+def travel_policy() -> list[Page]:
+    return [
+        [("h1", "Acme Travel Policy"),
+         ("p", "Applies to all business travel. Book through the Acme travel portal so we can reach you in an emergency."),
+         ("h2", "Getting there"),
+         ("p", "Take the train when the journey is under four hours. Fly economy for flights under six hours; business class for longer flights needs VP approval."),
+         ("h2", "Hotels"),
+         ("p", "The nightly hotel limit is 180 euros, or 220 pounds in London. Book the corporate rate where one exists.")],
+        [("h1", "Meals and per diems"),
+         ("table", [["Country", "Per diem (full day)"],
+                    ["United Kingdom", "45 pounds"],
+                    ["Germany", "28 euros"],
+                    ["France", "40 euros"]]),
+         ("p", "Per diems cover meals and small expenses. Claim them in the expense tool within 30 days of your return.")],
+    ]
+
+
+def board_minutes() -> list[Page]:
+    return [
+        [("h1", "Board Minutes, September 2026"),
+         ("p", "Strictly confidential. Not for distribution."),
+         ("h2", "Acquisition"),
+         ("p", "The board approved the acquisition of Northwind Analytics for 120 million euros, subject to regulatory approval. The deal stays confidential until the public announcement.")],
+    ]
+
+
+DOCS = [
+    ("hr-handbook-2026.pdf", "Acme HR Handbook 2026", "Internal", hr_handbook),
+    ("payments-runbook.pdf", "Payments Platform Runbook", "Engineering", payments_runbook),
+    ("gdpr-erasure-procedure.pdf", "GDPR Article 17 Erasure Procedure", "Legal", gdpr_procedure),
+    ("privacy-summary.pdf", "Handling Privacy Requests: Employee Summary", "Internal", privacy_summary),
+    ("q3-report.pdf", "Q3 2026 Finance Report", "Confidential: Finance", q3_report),
+    ("travel-policy.pdf", "Acme Travel Policy", "Internal", travel_policy),
+    ("board-minutes.pdf", "Board Minutes, September 2026", "Strictly confidential", board_minutes),
+]
+
+
+def main() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    total = 0
+    for filename, title, label, make in DOCS:
+        pages = make()
+        build(filename, title, label, pages)
+        total += len(pages)
+        print(f"wrote data/pdfs/{filename:<28} {len(pages):>2} page{"s" if len(pages) > 1 else ""}")
+    print(f"{len(DOCS)} PDFs, {total} pages")
+
+
+if __name__ == "__main__":
+    main()

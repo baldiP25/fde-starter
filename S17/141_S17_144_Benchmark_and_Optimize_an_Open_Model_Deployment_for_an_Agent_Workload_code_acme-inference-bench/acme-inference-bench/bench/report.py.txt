@@ -1,0 +1,256 @@
+"""`make report`: one page from the results of this run -> reports/bench.md and reports/bench.html.
+
+Reads only results/ (nothing is measured here): hosted sweeps, speed.json, quality.json, prefix_cache.json,
+sweep.csv, spec.json. Picks a configuration with stated rules:
+  1. quality first: only variants that pass the quality gate (results/quality.json) are candidates;
+  2. then speed: the fastest candidate (decode tokens/s);
+  3. server setting: the sweep point with the highest goodput under the laptop SLO;
+  4. a speed-up that changes outputs is not adopted until the quality eval passes with it.
+Local numbers: one shared laptop (Apple M5); hosted numbers: shared hosted endpoint, includes network.
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import html
+import json
+import statistics
+from pathlib import Path
+
+import yaml
+
+from bench import svgplot
+from bench.metrics import get
+
+ROOT = Path(__file__).resolve().parents[1]
+RES = ROOT / "results"
+OUT = ROOT / "reports"
+LABEL = {"bf16": "bf16", "q8": "8-bit", "q4": "4-bit"}
+HW = "Apple M5 laptop (Metal), shared with other jobs: medians and ranges"
+HOSTED = "shared hosted endpoint · includes network · not a hardware benchmark"
+
+
+def load(name: str):
+    p = RES / name
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def hosted_rows() -> list[dict]:
+    rows = []
+    for f in sorted(RES.glob("hosted*_agent*_conc.json")):
+        d = json.loads(f.read_text())
+        for r in d["runs"]:
+            s = r["summary"]
+            mt = f.stem.split("_max")[1].split("_")[0] if "_max" in f.stem else "200"
+            rows.append({"model": d["model"], "budget": mt, "c": r["concurrency"], "n": s["requests"], "ok": s["ok"],
+                         "ans": s.get("answered", s["ok"]), "e429": s["http_429"],
+                         "ttft": get(s, "ttft"), "ttft95": get(s, "ttft", "p95"), "ttfo": get(s, "ttfo"),
+                         "itl": 1000 * get(s, "itl"), "e2e": get(s, "e2e"), "tok_s": s["output_tok_s"],
+                         "good": s["good"], "when": d["when_utc"]})
+    return rows
+
+
+def sweep_rows() -> list[dict]:
+    p = RES / "sweep.csv"
+    if not p.exists():
+        return []
+    rows = list(csv.DictReader(p.open()))
+    for r in rows:
+        for k in r:
+            if k != "label":
+                r[k] = float(r[k])
+    return rows
+
+
+def choose(speed, quality, sweep, spec) -> dict:
+    ch: dict = {"reasons": []}
+    gates = {v: m["metrics"]["gate"] for v, m in (quality or {}).get("variants", {}).items()}
+    tps = {v: m["decode_tps_median"] for v, m in (speed or {}).get("variants", {}).items()}
+    cands = [v for v in tps if gates.get(v, "pass") == "pass"]
+    if cands:
+        best = max(cands, key=lambda v: tps[v])
+        ch["variant"] = best
+        failed = [f"{LABEL[v]} ({gates[v]})" for v in tps if gates.get(v, "pass") != "pass"]
+        ch["reasons"].append(f"{LABEL[best]} weights: the fastest variant that passes the quality gate "
+                             f"({tps[best]:.0f} tok/s decode at batch 1)" + (f"; rejected: {', '.join(failed)}" if failed else ""))
+    if sweep:
+        best = max(sweep, key=lambda r: (r["goodput"], -r["concurrency"]))
+        ch["server"] = best
+        ch["reasons"].append(f"{best['label'].replace('=', ' ')}: highest goodput in the sweep, {best['goodput']:.2f} req/s at "
+                             f"C={best['concurrency']:.0f} ({best['out_tok_s']:.0f} tok/s, TTFT p50 {best['ttft_p50']:.2f} s, "
+                             f"ITL p50 {1000 * best['itl_p50']:.0f} ms)")
+    pc = load("prefix_cache.json")
+    if pc:
+        ch["reasons"].append("stable text first in every prompt, so the server's prefix cache hits (see the prefix-cache table)")
+    if spec:
+        g = next((r for r in spec["summary"] if r["k"] == 3 and r["shape"] == "grounded"), None)
+        o = next((r for r in spec["summary"] if r["k"] == 3 and r["shape"] == "open"), None)
+        if g and o:
+            ch["reasons"].append(f"speculative decoding NOT adopted yet: x{g['speedup']:.2f} on grounded answers at batch 1, but "
+                                 f"{o['n'] - o['identical']}/{o['n']} open-ended outputs changed and the server runs batched; "
+                                 f"re-run the quality eval with the draft before adopting it")
+    return ch
+
+
+def build() -> tuple[str, str]:
+    speed, quality, spec, pc = load("speed.json"), load("quality.json"), load("spec.json"), load("prefix_cache.json")
+    hosted, sweep = hosted_rows(), sweep_rows()
+    slo = yaml.safe_load((ROOT / "slo.yaml").read_text())["laptop"]
+    ch = choose(speed, quality, sweep, spec)
+    md = [f"# Acme inference benchmark: agent workload", "",
+          f"Generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} from `results/` by `make report`. "
+          f"Local: {HW}. Hosted: {HOSTED}. Laptop SLO (illustrative, `slo.yaml`): TTFT <= {slo['ttft_s']} s, "
+          f"ITL <= {1000 * slo['itl_s']:.0f} ms.", ""]
+    charts: dict[str, str] = {}
+
+    md += ["## Chosen configuration", ""]
+    v = ch.get("variant")
+    srv = ch.get("server")
+    if v and srv:
+        md.append(f"**Qwen2.5-1.5B-Instruct {LABEL[v]} on `mlx_lm.server`, {srv['label'].replace('=', ' ')}, prefix caching on, "
+                  f"stable prefix first.**")
+    md += [""] + [f"- {r}" for r in ch["reasons"]] + [""]
+
+    if hosted:
+        md += ["## Hosted NVIDIA API endpoints (agent workload)", "", f"_{HOSTED}._", "",
+               "| model | max tokens | C | ok/n | answered | 429 | TTFT p50 | TTFT p95 | first answer p50 | ITL p50 | E2E p50 | tok/s | good |",
+               "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in hosted:
+            ttfo = "-" if r["ttfo"] != r["ttfo"] else f"{r['ttfo']:.2f} s"
+            md.append(f"| {r['model']} | {r['budget']} | {r['c']} | {r['ok']}/{r['n']} | {r['ans']}/{r['n']} | {r['e429']} | {r['ttft']:.2f} s | "
+                      f"{r['ttft95']:.2f} s | {ttfo} | {r['itl']:.0f} ms | {r['e2e']:.2f} s | {r['tok_s']:.0f} | {r['good']}/{r['n']} |")
+        md.append("")
+        series = {}
+        for r in hosted:
+            series.setdefault(f"{r['model']} (max {r['budget']})", []).append((r["tok_s"], 1000 * r["ttft"], f"C={r['c']}"))
+        charts["hosted"] = svgplot.lines(series, "Hosted endpoints · agent calls", "output tokens/s", "TTFT p50 (ms)", note=HOSTED)
+
+    if speed:
+        md += ["## Local variants: speed, memory, quality", "", f"_{HW}; batch 1, greedy._", "",
+               "| variant | weights | decode tok/s (range) | agent TTFT (range) | QA all-5 | triage JSON | priority | team | gate |",
+               "|---|---|---|---|---|---|---|---|---|"]
+        pts = []
+        for name, s in speed["variants"].items():
+            q = (quality or {}).get("variants", {}).get(name, {}).get("metrics", {})
+            nq = len((quality or {}).get("variants", {}).get(name, {}).get("qa", {}).get("items", [])) or 40
+            nt = len((quality or {}).get("variants", {}).get(name, {}).get("triage", {}).get("items", [])) or 94
+            f = lambda k, n: f"{q[k]}/{n}" if k in q else "-"  # noqa: E731
+            md.append(f"| {LABEL[name]} | {s['weights_gb']:.2f} GB | {s['decode_tps_median']:.0f} ({s['decode_tps_min']:.0f}-"
+                      f"{s['decode_tps_max']:.0f}) | {s['agent_ttft_ms_median']:.0f} ms ({s['agent_ttft_ms_min']:.0f}-"
+                      f"{s['agent_ttft_ms_max']:.0f}) | {f('qa_all5', nq)} | {f('triage_valid', nt)} | {f('triage_priority', nt)} | "
+                      f"{f('triage_team', nt)} | {q.get('gate', '-')} |")
+            if "qa_all5" in q:
+                pts.append((s["decode_tps_median"], 100 * q["qa_all5"] / nq, f"{LABEL[name]} · {s['weights_gb']:.2f} GB",
+                            name == v))
+        md.append("")
+        if pts:
+            base = next((p for p in pts if p[2].startswith("bf16")), None)
+            gate = (quality or {}).get("gate_pts", 5)
+            charts["pareto"] = svgplot.scatter(pts, "Quality vs speed vs memory (local variants)", "decode tokens/s (batch 1)",
+                                               "QA: all five checks pass (%)", note=HW.split(",")[0],
+                                               hline=(base[1] - gate, f"gate: bf16 - {gate:g} pts") if base else None)
+    if pc:
+        md += ["## Prefix caching (agent prompt, 2.4k-token shared prefix)", "", "| layout | calls | median TTFT | cached of prompt | hits |",
+               "|---|---|---|---|---|"]
+        for lay in ("stable_first", "variable_first"):
+            rows = [r for r in pc["rows"] if r.get("layout") == lay and r["ok"]]
+            if rows:
+                md.append(f"| {lay} | {len(rows)} | {1000 * statistics.median(r['ttft'] for r in rows):.0f} ms | "
+                          f"{statistics.median(r['cached_tokens'] for r in rows):.0f} of {statistics.median(r['prompt_tokens'] for r in rows):.0f} | "
+                          f"{sum(r['cached_tokens'] >= 0.5 * r['prompt_tokens'] for r in rows)}/{len(rows)} |")
+        md.append("")
+    if sweep:
+        md += ["## Batching sweep (agent workload, local server)", "", "| server | C | out tok/s | TTFT p50 | TTFT p95 | ITL p50 | goodput |",
+               "|---|---|---|---|---|---|---|"]
+        for r in sweep:
+            md.append(f"| {r['label']} | {r['concurrency']:.0f} | {r['out_tok_s']:.0f} | {r['ttft_p50']:.2f} s | {r['ttft_p95']:.2f} s | "
+                      f"{1000 * r['itl_p50']:.0f} ms | {r['goodput']:.2f} req/s |")
+        md.append("")
+        series = {}
+        for r in sweep:
+            series.setdefault(r["label"], []).append((r["concurrency"], r["goodput"], f"{r['out_tok_s']:.0f} tok/s"))
+        charts["sweep"] = svgplot.lines(series, "Goodput under the laptop SLO", "concurrency (calls in flight)",
+                                        "goodput (req/s)", note=HW.split(",")[0])
+    if spec:
+        md += [f"## Speculative decoding (target {LABEL.get(spec['target'], spec['target'])}, draft {spec['draft']}, batch 1)", "",
+               "| config | prompts | tok/s | speed-up | acceptance | tokens/pass | same as target alone |", "|---|---|---|---|---|---|---|"]
+        for r in spec["summary"]:
+            acc = f"{100 * r['acceptance']:.0f}% | {r['tokens_per_target_pass']:.2f}" if r["k"] else "- | -"
+            md.append(f"| {'target alone' if not r['k'] else 'k=' + str(r['k'])} | {r['shape']} | {r['decode_tps_median']:.0f} | "
+                      f"x{r['speedup']:.2f} | {acc} | {r['identical']}/{r['n']} |")
+        md.append("")
+    md += ["## What changes on an NVIDIA GPU (plan, not run here)", "",
+           "- Serve the same workload with `vllm serve` (`deploy/vllm.sh`: prefix caching, tool-call parser) or a NIM container "
+           "(`deploy/nim-compose.yaml`), then re-run exactly these commands against its base URL: `make bench-hosted`-style sweeps, "
+           "`bench/sweep.py`, `make quality`, `make portability-test`.",
+           "- Quantization becomes FP8 (Hopper) or NVFP4 (Blackwell) weights and an FP8 KV cache; speculative decoding (EAGLE, "
+           "draft models) is measured under batching, where its gain shrinks as the batch grows.",
+           "- Size GPUs with `python -m calc.plan` and confirm by benchmark; scale out with Dynamo (KV-aware routing, then "
+           "disaggregation only if the triggers in `docs/serving-architecture.md` fire).", ""]
+    return "\n".join(md), html_page(md, charts)
+
+
+def html_page(md: list[str], charts: dict[str, str]) -> str:
+    """A small standalone HTML rendering of the markdown (tables, lists, headings) plus the SVG charts."""
+    out, in_table = [], False
+    place = {"## Hosted": "hosted", "## Local variants": "pareto", "## Batching sweep": "sweep"}
+    pending = None
+    for ln in md:
+        if ln.startswith("|"):
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if set(ln) <= set("|-"):
+                continue
+            if not in_table:
+                out.append("<table><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in cells) + "</tr>")
+                in_table = True
+            else:
+                out.append("<tr>" + "".join(f"<td>{fmt(c)}</td>" for c in cells) + "</tr>")
+            continue
+        if in_table:
+            out.append("</table>")
+            in_table = False
+            if pending:
+                out.append(f'<div class="chart">{charts[pending]}</div>')
+                pending = None
+        if ln.startswith("# "):
+            out.append(f"<h1>{html.escape(ln[2:])}</h1>")
+        elif ln.startswith("## "):
+            out.append(f"<h2>{html.escape(ln[3:])}</h2>")
+            pending = next((k for p, k in place.items() if ln.startswith(p) and k in charts), None)
+        elif ln.startswith("- "):
+            out.append(f"<li>{fmt(ln[2:])}</li>")
+        elif ln.strip():
+            out.append(f"<p>{fmt(ln)}</p>")
+    if in_table:
+        out.append("</table>")
+    css = ("body{font-family:-apple-system,Helvetica,Arial,sans-serif;max-width:1180px;margin:28px auto;color:#111827;"
+           "font-size:15px}h1{font-size:26px;margin-bottom:4px}h2{font-size:19px;margin-top:30px;border-bottom:2px solid #e5e7eb;"
+           "padding-bottom:4px}table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #d1d5db;padding:5px 10px;"
+           "text-align:left}th{background:#f3f4f6}li{margin:5px 0}.chart{margin:12px 0}code{background:#f3f4f6;padding:1px 4px}"
+           "p strong{background:#ecfdf5;padding:3px 6px;border-radius:4px}")
+    return (f"<!doctype html><html><head><meta charset='utf-8'><title>Acme inference benchmark</title><style>{css}</style>"
+            f"</head><body>{''.join(out)}</body></html>")
+
+
+def fmt(s: str) -> str:
+    import re
+    s = html.escape(s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"`(.+?)`", r"<code>\1</code>", s)
+    return re.sub(r"_(.+?)_$", r"<em>\1</em>", s)
+
+
+def main() -> None:
+    md, page = build()
+    OUT.mkdir(exist_ok=True)
+    (OUT / "bench.md").write_text(md + "\n")
+    (OUT / "bench.html").write_text(page)
+    for ln in md.splitlines():
+        if ln.startswith("**") or (ln.startswith("- ") and "speculative" not in ln and "vllm" not in ln
+                                   and "FP8" not in ln and "calc.plan" not in ln):
+            print(ln.replace("**", ""))
+    print("wrote reports/bench.md and reports/bench.html")
+
+
+if __name__ == "__main__":
+    main()

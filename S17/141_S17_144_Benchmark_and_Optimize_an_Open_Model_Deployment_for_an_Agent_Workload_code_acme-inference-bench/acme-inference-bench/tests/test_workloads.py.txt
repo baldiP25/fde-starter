@@ -1,0 +1,25 @@
+"""Workload builder and report rules (s17-final)."""
+from bench import report
+from workloads.acme_prefix import stable_prefix
+from workloads.build import agent_calls
+
+
+def test_agent_calls_share_the_prefix_and_are_unique():
+    calls = agent_calls(200)
+    assert len(calls) == 200 and len({c["id"] for c in calls}) == 200
+    p = stable_prefix()
+    assert all(c["messages"][0]["content"] == p for c in calls)          # stable text first: cacheable
+    assert all("request id" in c["messages"][1]["content"] for c in calls)
+    assert agent_calls(200) == calls                                       # deterministic
+
+
+def test_report_picks_the_fastest_variant_that_passes_quality():
+    speed = {"variants": {"bf16": {"decode_tps_median": 40}, "q8": {"decode_tps_median": 70},
+                          "q4": {"decode_tps_median": 120}}}
+    quality = {"variants": {"bf16": {"metrics": {"gate": "pass"}}, "q8": {"metrics": {"gate": "pass"}},
+                            "q4": {"metrics": {"gate": "FAIL: qa_all5"}}}}
+    sweep = [{"label": "parallel=1", "concurrency": 8, "goodput": 0.2, "out_tok_s": 50, "ttft_p50": 5, "itl_p50": 0.02},
+             {"label": "parallel=8", "concurrency": 8, "goodput": 3.0, "out_tok_s": 140, "ttft_p50": 0.3, "itl_p50": 0.04}]
+    ch = report.choose(speed, quality, sweep, None)
+    assert ch["variant"] == "q8" and ch["server"]["label"] == "parallel=8"
+    assert "rejected: 4-bit" in ch["reasons"][0]

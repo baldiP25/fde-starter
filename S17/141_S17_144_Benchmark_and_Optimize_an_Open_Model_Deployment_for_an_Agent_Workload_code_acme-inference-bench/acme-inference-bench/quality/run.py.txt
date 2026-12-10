@@ -1,0 +1,123 @@
+"""Is the faster model still right? Both Acme evals on every local variant, greedy, side by side.
+
+  python -m quality.run                          # bf16, q8, q4 on both sets
+  python -m quality.run --variants bf16,q4 --sets qa --limit 10
+
+qa      40 grounded questions (Section 15) answered by the base model with Section 15's v1 prompt,
+        five code graders; reported: all five pass.
+triage  90 held-out tickets + 4 hand-written anchors (Section 10, acme-triage-ft) answered by the
+        fine-tuned triage model (TRIAGE_MODEL) and its 8/4-bit versions: valid JSON envelope, category,
+        priority, team, policy id (exact match).
+Also: outputs identical to bf16, and paired lost/gained items vs bf16.
+Gate (this repo's rule, quality/README in the main README): a variant FAILS if any metric drops
+more than --gate-pts percentage points below bf16. Results -> results/quality.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+from local import models as M
+from quality import graders as G
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "quality" / "data"
+
+
+def run_variant(name: str, items: list[dict], make_msgs, grade, max_tokens: int) -> dict:
+    model, tok = M.load(name)
+    M.generate(model, tok, M.chat_tokens(tok, make_msgs(items[0])), 8)          # warm-up
+    rows, t0 = [], time.time()
+    for it in items:
+        o = M.generate(model, tok, M.chat_tokens(tok, make_msgs(it)), max_tokens)
+        rows.append({"id": it["id"], "output": o["text"], "n_out": o["n_out"], "decode_tps": o["decode_tps"],
+                     **grade(it, o["text"])})
+    del model, tok
+    return {"seconds": round(time.time() - t0, 1), "items": rows,
+            "decode_tps_median": statistics.median(r["decode_tps"] for r in rows if r["decode_tps"])}
+
+
+def count(rows: list[dict], key) -> int:
+    return sum(1 for r in rows if (key(r) if callable(key) else r[key]))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--variants", default="bf16,q8,q4")
+    ap.add_argument("--sets", default="qa,triage")
+    ap.add_argument("--limit", type=int, default=0, help="first N items per set (0 = all)")
+    ap.add_argument("--gate-pts", type=float, default=5.0)
+    ap.add_argument("--out", default="results/quality.json")
+    a = ap.parse_args()
+    variants = a.variants.split(",")
+    sets = a.sets.split(",")
+    res: dict = {"when": time.strftime("%Y-%m-%d %H:%M"), "variants": {}, "gate_pts": a.gate_pts}
+    qa = M.read_jsonl(DATA / "s15_cases.jsonl")
+    tri = M.read_jsonl(DATA / "triage_test.jsonl") + [
+        {**x, "policy_refs": [x["policy"]]} for x in M.read_jsonl(DATA / "triage_anchors.jsonl")]
+    if a.limit:
+        qa, tri = qa[: a.limit], tri[: a.limit]
+    for v in variants:
+        r = res["variants"][v] = {"size_gb": round(M.weight_bytes(v) / 1e9, 2)}
+        if "qa" in sets:
+            r["qa"] = run_variant(v, qa, G.qa_messages, G.grade_qa, 300)
+            print(f"qa      {M.LABELS[v]:<6} {len(qa)} questions in {r['qa']['seconds']:.0f} s", flush=True)
+        tv = f"triage-{v}"
+        if "triage" in sets and M.available(tv):
+            r["triage"] = run_variant(tv, tri, G.triage_messages, G.grade_triage, 220)
+            print(f"triage  {M.LABELS[v]:<6} {len(tri)} tickets in {r['triage']['seconds']:.0f} s", flush=True)
+        elif "triage" in sets:
+            print(f"triage  {M.LABELS[v]:<6} skipped: {tv} not available (set TRIAGE_MODEL, run make quantize)")
+    # the table
+    nq, nt = len(qa), len(tri)
+    cols = []
+    for v in variants:
+        r = res["variants"][v]
+        m = {"size_gb": r["size_gb"], "tok_s": r.get("qa", {}).get("decode_tps_median")}
+        if "qa" in r:
+            m["qa_all5"] = count(r["qa"]["items"], G.qa_all_five)
+        if "triage" in r:
+            for k in ("valid", "priority", "team", "policy"):
+                m[f"triage_{k}"] = count(r["triage"]["items"], k)
+        r["metrics"] = m
+        cols.append((v, m))
+    base = res["variants"][variants[0]]["metrics"]
+    print()
+    print(f"{'variant':<8} {'size':>7} {'tok/s':>6} {'QA all-5':>9} {'triage':>7} {'prio':>6} {'team':>6} {'policy':>7}  gate")
+    for v, m in cols:
+        fails = []
+        for k, n in (("qa_all5", nq), ("triage_valid", nt), ("triage_priority", nt), ("triage_team", nt), ("triage_policy", nt)):
+            if k in m and k in base and 100 * (base[k] - m[k]) / n > a.gate_pts:
+                fails.append(k.replace("triage_", ""))
+        m["gate"] = "FAIL: " + ", ".join(fails) if fails else "pass"
+        f = lambda k, n: f"{m[k]}/{n}" if k in m else "-"  # noqa: E731
+        tps = f"{m['tok_s']:.0f}" if m.get("tok_s") else "-"
+        print(f"{M.LABELS[v]:<8} {m['size_gb']:>5.2f}GB {tps:>6} {f('qa_all5', nq):>9} {f('triage_valid', nt):>7} "
+              f"{f('triage_priority', nt):>6} {f('triage_team', nt):>6} {f('triage_policy', nt):>7}  {m['gate']}")
+    # identical outputs and paired changes vs the first variant
+    b0 = variants[0]
+    print()
+    for s, key in (("qa", G.qa_all_five), ("triage", lambda r: r["valid"] and r["team"] and r["priority"])):
+        if s not in res["variants"][b0]:
+            continue
+        ref = {r["id"]: r for r in res["variants"][b0][s]["items"]}
+        for v in variants[1:]:
+            if s not in res["variants"][v]:
+                continue
+            rows = res["variants"][v][s]["items"]
+            same = sum(r["output"] == ref[r["id"]]["output"] for r in rows)
+            lost = sum(key(ref[r["id"]]) and not key(r) for r in rows)
+            gained = sum(key(r) and not key(ref[r["id"]]) for r in rows)
+            res["variants"][v][s]["vs_" + b0] = {"identical": same, "lost": lost, "gained": gained}
+            print(f"{s:<7} {M.LABELS[v]} vs {b0}: identical {same}/{len(rows)}  lost {lost}  gained {gained}")
+    p = ROOT / a.out
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(res, indent=1, ensure_ascii=False))
+    print(f"wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

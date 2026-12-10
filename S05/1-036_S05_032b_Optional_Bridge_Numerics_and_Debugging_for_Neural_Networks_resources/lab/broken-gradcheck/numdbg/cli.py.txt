@@ -1,0 +1,163 @@
+"""GIVEN: the lab's command line. Every number it prints is computed on the spot from the synthetic fixture.
+
+    python -m numdbg softmax      overflow/underflow of the naive formula vs the stable one
+    python -m numdbg gradcheck    the planted backward bug: central + relative vs one-sided + absolute
+    python -m numdbg sweep        relative error vs epsilon (central, one-sided, float32)
+    python -m numdbg leak         random vs group split; leak report; scaler fitted on all rows vs train rows
+    python -m numdbg variance     is "B" really better than "A"? seeds, bootstrap, splits
+"""
+
+from __future__ import annotations
+
+import argparse
+import warnings
+
+import numpy as np
+
+from . import leakage as L
+from . import model as M
+from . import variance as V
+from .data import TEAMS, accuracy, load_fixture
+from .gradcheck import grad_check, numerical_grad
+from .stable import cross_entropy_from_logits, logsumexp, naive_softmax, stable_softmax
+
+K = len(TEAMS)
+
+
+def _fmt(a, nd=4):
+    return np.array2string(np.asarray(a, dtype=np.float64), precision=nd, separator=" ", suppress_small=False)
+
+
+def _caught(fn):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        with np.errstate(all="warn"):
+            out = fn()
+    msgs = sorted({str(x.message).replace(" encountered", "") for x in w})
+    return out, (f"\n    ! RuntimeWarning: {'; '.join(msgs)}" if msgs else "")
+
+
+def cmd_softmax(_a) -> None:
+    lim32, lim64 = np.log(np.finfo(np.float32).max), np.log(np.finfo(np.float64).max)
+    print(f"exp(x) overflows to inf above x = {lim32:.2f} in float32, {lim64:.2f} in float64")
+    for label, x in [("logits [1000, 999, 998] float64", np.array([1000.0, 999.0, 998.0])),
+                     ("logits [-1000, -1001, -1002] float64", np.array([-1000.0, -1001.0, -1002.0])),
+                     ("logits [90, 89, 88] float32", np.array([90.0, 89.0, 88.0], dtype=np.float32))]:
+        print(label)
+        out, warn = _caught(lambda: naive_softmax(x))
+        print(f"  naive  softmax  {_fmt(out)}{warn}")
+        print(f"  stable softmax  {_fmt(stable_softmax(x))}   logsumexp {float(logsumexp(x)):.4f}")
+    z = np.array([[1000.0, 0.0]])
+    out, warn = _caught(lambda: -np.log(naive_softmax(z)[0, 1]))
+    print("cross-entropy, logits [[1000, 0]], true class 1")
+    print(f"  -log(naive softmax)       {float(out)}{warn}")
+    print(f"  cross_entropy_from_logits {float(cross_entropy_from_logits(z, np.array([1]))):.4f}")
+
+
+def _batch():
+    X, y, g = load_fixture()
+    tr, _ = L.group_split(g, 0.25, 0)
+    Xtr = L.Standardizer().fit(X[tr]).transform(X[tr])
+    return Xtr[:64], y[tr][:64]
+
+
+def cmd_gradcheck(_a) -> None:
+    Xb, yb = _batch()
+    lam = 1e-3
+    theta = M.init_params(Xb.shape[1], K, seed=0)
+    f = lambda t: M.loss(t, Xb, yb, K, lam)
+    print(f"softmax regression, batch of {len(yb)}, {theta.size} parameters, L2 lambda {lam}, float64")
+    print(f"{'backward':<12}{'checker':<38}{'max error':>10}   verdict")
+    for name, fn in [("correct", M.loss_and_grad), ("planted bug", M.loss_and_grad_planted_bug)]:
+        _, g = fn(theta, Xb, yb, K, lam)
+        # The "old" checker many codebases still have: one-sided difference, ABSOLUTE error.
+        abs_err = float(np.max(np.abs(numerical_grad(f, theta.copy(), 1e-4, "forward") - g)))
+        print(f"{name:<12}{'one-sided h=1e-4, absolute tol 1e-4':<38}{abs_err:>10.1e}   {'PASS' if abs_err <= 1e-4 else 'FAIL'}")
+        r = grad_check(f, theta.copy(), g)
+        print(f"{'':<12}{'central h=1e-6, relative tol 1e-6':<38}{r.max_rel_error:>10.1e}   {'PASS' if r.passed else 'FAIL'}"
+              + ("" if r.passed else f"  (worst: parameter {r.worst_index})"))
+
+
+def cmd_sweep(_a) -> None:
+    Xb, yb = _batch()
+    lam = 1e-3
+    theta = M.init_params(Xb.shape[1], K, seed=0)
+    _, g = M.loss_and_grad(theta, Xb, yb, K, lam)
+    f64 = lambda t: M.loss(t, Xb, yb, K, lam)
+    X32, th32 = Xb.astype(np.float32), theta.astype(np.float32)
+    f32 = lambda t: M.loss(t, X32, yb, K, np.float32(lam))
+    print("max relative error of a CORRECT gradient vs step size h")
+    print(f"{'h':>7}  {'central f64':>11}  {'one-sided f64':>13}  {'central f32':>11}")
+    for e in range(1, 13):
+        h = 10.0 ** -e
+        c = grad_check(f64, theta.copy(), g, eps=h).max_rel_error
+        o = grad_check(f64, theta.copy(), g, eps=h, method="forward").max_rel_error
+        c32 = grad_check(f32, th32.copy(), g, eps=h).max_rel_error
+        print(f"{h:>7.0e}  {c:>11.1e}  {o:>13.1e}  {c32:>11.1e}")
+
+
+def cmd_leak(_a) -> None:
+    X, y, g = load_fixture()
+    print(f"synthetic router features: {len(y):,} rows · {len(np.unique(g))} templates · {X.shape[1]} features · {K} teams")
+    print(f"{'split':<8}{'train/test':>11}{'exact dup':>11}{'near dup':>15}{'shared tmpl':>13}{'1-NN acc':>10}")
+    for split in ("random", "group"):
+        r = L.evaluate(X, y, g, split=split, seed=0)
+        rep = r["report"]
+        near = f"{rep['near_dups']} ({rep['near_dup_frac']:.0%})"
+        tt = f"{len(r['train_idx'])}/{len(r['test_idx'])}"
+        print(f"{split:<8}{tt:>11}{rep['exact_dups']:>11}{near:>15}{rep['shared_groups']:>13}{r['accuracy']:>10.3f}")
+    tr, te = L.group_split(g, 0.25, 0)
+    sc_all = L.Standardizer().fit(X)
+    acc_all = accuracy(y[te], L.nn1_predict(sc_all.transform(X[tr]), y[tr], sc_all.transform(X[te])))
+    sc_tr = L.Standardizer().fit(X[tr])
+    acc_tr = accuracy(y[te], L.nn1_predict(sc_tr.transform(X[tr]), y[tr], sc_tr.transform(X[te])))
+    print("group split, scaler fitted on:")
+    print(f"  all rows (leak)   1-NN acc {acc_all:.3f}   feature-0 mean {sc_all.mean_[0]:.2f}")
+    print(f"  train rows only   1-NN acc {acc_tr:.3f}   feature-0 mean {sc_tr.mean_[0]:.2f}")
+
+
+def cmd_variance(a) -> None:
+    X, y, g = load_fixture()
+    tr, te = L.group_split(g, 0.25, 0)
+    sc = L.Standardizer().fit(X[tr])
+    Xtr, Xte, ytr, yte = sc.transform(X[tr]), sc.transform(X[te]), y[tr], y[te]
+    seeds = range(a.seeds)
+    A = [M.predict(M.train(Xtr, ytr, K, s, epochs=20), Xte, K) for s in seeds]
+    B = [M.predict(M.train(Xtr, ytr, K, s, epochs=40), Xte, K) for s in seeds]
+    acc_a, acc_b = [accuracy(yte, p) for p in A], [accuracy(yte, p) for p in B]
+    deltas = [b - a_ for a_, b in zip(acc_a, acc_b)]
+    best = int(np.argmax(deltas))
+    print(f"A: softmax regression, 20 epochs · B: same, 40 epochs · test {len(yte)} rows (group split, seed 0)")
+    print(f"the claim: on training seed {best}, B beats A by {deltas[best] * 100:+.1f} points")
+    d, lo, hi = V.paired_bootstrap_diff(yte, A[best], B[best], n_boot=2000, seed=0)
+    print(f"paired bootstrap, seed {best}: B - A = {d * 100:+.1f} points, 95% CI [{lo * 100:+.1f}, {hi * 100:+.1f}]")
+    s = V.seed_variance(deltas)
+    wins = sum(x > 0 for x in deltas)
+    print(f"over {s['n']} training seeds: B - A mean {s['mean'] * 100:+.2f} points, sd {s['std'] * 100:.2f}, "
+          f"B wins {wins}, ties {sum(x == 0 for x in deltas)}, loses {sum(x < 0 for x in deltas)}")
+    print(f"verdict: {V.verdict((d, lo, hi), deltas)}")
+    print("how much does A's score move? (one source at a time)")
+    sa = V.seed_variance(acc_a)
+    p, blo, bhi = V.bootstrap_ci(yte, A[0], n_boot=2000, seed=0)
+    print(f"  training seed (10 seeds)        {sa['min']:.3f} .. {sa['max']:.3f}   sd {sa['std']:.3f}")
+    print(f"  test rows (bootstrap, 95% CI)   {blo:.3f} .. {bhi:.3f}   point {p:.3f}")
+    split_acc = []
+    for ss in seeds:
+        tr2, te2 = L.group_split(g, 0.25, ss)
+        sc2 = L.Standardizer().fit(X[tr2])
+        split_acc.append(accuracy(y[te2], M.predict(M.train(sc2.transform(X[tr2]), y[tr2], K, 0), sc2.transform(X[te2]), K)))
+    sp = V.seed_variance(split_acc)
+    print(f"  split seed (10 group splits)    {sp['min']:.3f} .. {sp['max']:.3f}   sd {sp['std']:.3f}")
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="numdbg", description="Numerics and debugging bridge (S05 2b lab)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("softmax")
+    sub.add_parser("gradcheck")
+    sub.add_parser("sweep")
+    sub.add_parser("leak")
+    v = sub.add_parser("variance")
+    v.add_argument("--seeds", type=int, default=10)
+    a = ap.parse_args(argv)
+    {"softmax": cmd_softmax, "gradcheck": cmd_gradcheck, "sweep": cmd_sweep, "leak": cmd_leak, "variance": cmd_variance}[a.cmd](a)

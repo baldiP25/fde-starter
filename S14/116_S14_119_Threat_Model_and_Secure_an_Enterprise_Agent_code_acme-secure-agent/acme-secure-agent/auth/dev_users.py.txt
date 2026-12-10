@@ -1,0 +1,28 @@
+"""The five Acme test users (fictional) and what the identity provider says about them.
+
+Groups mirror AD-style groups; roles are the app roles the IdP maps them to (the same mapping as
+keycloak/realm-acme.json: group -> client role, roles inherited from parent groups). The local
+stand-in IdP (auth/idp.py) issues these claims; the API only trusts them inside a validated token.
+Offline tests use `offline_claims()` instead of a token.
+"""
+
+GROUPS = {
+    "lena": ["/all-employees/hr"],
+    "priya": ["/all-employees/engineering/payments-oncall"],
+    "marco": ["/all-employees/engineering/eng-managers", "/payments-approvers"],
+    "bob": ["/all-employees/finance"],
+    "alice": ["/all-employees"],
+}
+ROLES = {
+    "lena": ["employee", "hr"],
+    "priya": ["employee", "engineering", "oncall"],
+    "marco": ["employee", "engineering", "eng-manager", "payments-approver"],
+    "bob": ["employee", "finance"],
+    "alice": ["employee"],
+}
+USERS = list(ROLES)
+
+
+def offline_claims(user: str) -> dict:
+    """Claims shaped like a validated access token (for offline tests only)."""
+    return {"sub": f"dev-{user}", "preferred_username": user, "groups": list(GROUPS[user]), "roles": list(ROLES[user])}

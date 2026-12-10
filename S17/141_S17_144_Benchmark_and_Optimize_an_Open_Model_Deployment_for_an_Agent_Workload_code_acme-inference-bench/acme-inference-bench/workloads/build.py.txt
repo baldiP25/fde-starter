@@ -1,0 +1,131 @@
+"""`make workload`: build the request sets the benchmarks replay, deterministically (no clocks, no randomness
+except a fixed seed), and print real token statistics with the model's own tokenizer.
+
+agent.jsonl  200 agent calls. Every call starts with the same Acme prefix (system prompt, policy notes,
+             handbook quick reference, 14 tool schemas: workloads/acme_prefix.py). Then the variable part:
+             a Section 11 user task (acme-agent-patterns bench/tasks.jsonl, 24 tasks) and 0-3 earlier
+             steps of the same task (the agent's tool call + the tool's result), like a ReAct loop at step 1-4.
+             max_tokens 200 (agents answer with a tool call or a short reply).
+rag.jsonl    40 grounded questions (Section 15) with their retrieved source pages; max_tokens 300.
+
+  python -m workloads.build [--n 200]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import statistics
+from pathlib import Path
+
+from workloads.acme_prefix import stable_prefix
+
+ROOT = Path(__file__).resolve().parents[1]
+HERE = ROOT / "workloads"
+
+# Tool steps an agent takes for these tasks: (tool call JSON, tool result). Fictional Acme data.
+STEPS = {
+    "incident": [
+        ('{"tool": "get_incident", "arguments": {"incident_id": "INC-340"}}',
+         "INC-340: status=investigating, owner=payments-sre, opened 02:10 UTC, linked error E-4012, region eu-central, "
+         "6.1% of card authorisations failing for the last 5 minutes; status page: payments-service degraded."),
+        ('{"tool": "get_runbook", "arguments": {"key": "E-4012"}}',
+         "Runbook RB-PAY-4012 (Payments Platform Runbook): E-4012 = issuer timeout, the card issuer did not answer within "
+         "8 seconds. Step 1: retry once after 30 seconds with the same idempotency key. Step 2: if E-4012 exceeds 5% of "
+         "authorisations for 5 minutes, switch payments.acquirer=backup and page the payments on-call engineer. "
+         "Step 3: roll back only with human approval. Step 4: post an update in #payments-incidents every 30 minutes."),
+        ('{"tool": "search_logs", "arguments": {"error_code": "E-4012", "service": "payments-service", "since_minutes": 30, "limit": 5}}',
+         "5 of 412 matches: 02:09:58 issuer=DE-BANK-17 timeout 8001 ms; 02:10:03 issuer=DE-BANK-17 timeout 8000 ms; "
+         "02:10:11 issuer=FR-BANK-02 timeout 8002 ms; 02:10:19 issuer=DE-BANK-17 timeout 8000 ms; 02:10:24 issuer=DE-BANK-17 "
+         "timeout 8001 ms. 78% of matches come from one issuer (DE-BANK-17)."),
+    ],
+    "policy": [
+        ('{"tool": "search_handbook", "arguments": {"query": "parental leave", "country": "DE", "top_k": 3}}',
+         "HR Handbook 2026, p. 14: Parental leave by country. United Kingdom: 12 weeks fully paid, notice 8 weeks before "
+         "start. Germany: 16 weeks fully paid, notice 7 weeks before start. France: 14 weeks fully paid, notice 8 weeks."),
+        ('{"tool": "search_handbook", "arguments": {"query": "travel per diem hotel limit", "country": "DE", "top_k": 3}}',
+         "HR Handbook 2026, p. 58: Travel. Book through the travel portal; economy class for flights under six hours. "
+         "Hotel limit 160 EUR per night in Germany; per diem 28 EUR for a full day, 14 EUR for arrival and departure days."),
+    ],
+    "finance": [
+        ('{"tool": "query_finance", "arguments": {"sql": "SELECT operating_margin FROM quarterly WHERE quarter = \'2026-Q3\'"}}',
+         "permission check: user role finance -> allowed. Result: operating_margin = 18.4% (Q3 2026, finance warehouse, "
+         "table quarterly, refreshed 2026-10-02)."),
+    ],
+    "multi-part": [
+        ('{"tool": "get_incident", "arguments": {"incident_id": "INC-331"}}',
+         "INC-331: status=open, owner=payments-sre, linked error E-4012, last comment 01:55 UTC by Priya: watching."),
+        ('{"tool": "page_oncall", "arguments": {"team": "payments", "message": "E-4012 above 5% for 5 min", "severity": "P2"}}',
+         "paged: Payments on-call this week is Priya (escalates to Marco after 15 minutes without acknowledgement)."),
+    ],
+    "out-of-scope": [],
+}
+
+
+def agent_calls(n: int, seed: int = 17009) -> list[dict]:
+    tasks = [json.loads(x) for x in (HERE / "data" / "s11_tasks.jsonl").read_text().splitlines() if x.strip()]
+    prefix = stable_prefix()
+    rng = random.Random(seed)
+    out = []
+    for i in range(n):
+        t = tasks[i % len(tasks)]
+        steps = STEPS[t["family"]]
+        depth = rng.randint(0, min(3, len(steps)))          # 0-3 earlier steps of this task
+        user = (f"Current time: 2026-10-06T02:{i // 60 % 60:02d}:{i % 60:02d}Z · request id agent-{i:03d} · "
+                f"user {t['user']}\n{t['message']}")
+        msgs = [{"role": "system", "content": prefix}, {"role": "user", "content": user}]
+        for call, result in steps[:depth]:
+            msgs.append({"role": "assistant", "content": call})
+            msgs.append({"role": "user", "content": f"Tool result: {result}"})
+        out.append({"id": f"agent-{i:03d}", "task": t["id"], "step": depth + 1, "messages": msgs, "max_tokens": 200})
+    return out
+
+
+def rag_calls() -> list[dict]:
+    from quality.graders import qa_messages
+    cases = [json.loads(x) for x in (ROOT / "quality" / "data" / "s15_cases.jsonl").read_text().splitlines() if x.strip()]
+    return [{"id": f"rag-{c['id']}", "messages": qa_messages(c), "max_tokens": 300} for c in cases]
+
+
+def n_tokens(tok, messages: list[dict], gen: bool = True) -> int:
+    ids = tok.apply_chat_template(messages, add_generation_prompt=gen, tokenize=True)
+    return len(ids["input_ids"] if hasattr(ids, "keys") else ids)     # transformers 5 returns a BatchEncoding
+
+
+def stats(name: str, rows: list[dict], tok, prefix_tokens: int | None) -> None:
+    lens = [n_tokens(tok, r["messages"]) for r in rows]
+    line = (f"{name:<10} {len(rows):>4} calls  prompt tokens p50 {statistics.median(lens):,.0f}  "
+            f"min {min(lens):,}  max {max(lens):,}  max_tokens {rows[0]['max_tokens']}")
+    print(line)
+    if prefix_tokens:
+        var = [x - prefix_tokens for x in lens]
+        print(f"{'':<10} shared prefix {prefix_tokens:,} tokens + variable part {min(var):,}-{max(var):,} tokens "
+              f"({100 * prefix_tokens / statistics.median(lens):.0f}% of a median call is the shared prefix)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=200)
+    a = ap.parse_args()
+    agent, rag = agent_calls(a.n), rag_calls()
+    for name, rows in (("agent.jsonl", agent), ("rag.jsonl", rag)):
+        with open(HERE / name, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"wrote workloads/agent.jsonl ({len(agent)} calls, {len({r['task'] for r in agent})} Section 11 tasks, "
+          f"steps 1-4) and workloads/rag.jsonl ({len(rag)} calls)")
+    try:
+        import os
+        os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(os.environ.get("BASE_MODEL", "Qwen/Qwen2.5-1.5B-Instruct"))
+    except Exception as e:  # noqa: BLE001 - no tokenizer offline: the files are still valid
+        print(f"token statistics skipped ({type(e).__name__}): run `make model` first")
+        return
+    pre = n_tokens(tok, [{"role": "system", "content": stable_prefix()}], gen=False)
+    stats("agent", agent, tok, pre)
+    stats("rag", rag, tok, None)
+
+
+if __name__ == "__main__":
+    main()

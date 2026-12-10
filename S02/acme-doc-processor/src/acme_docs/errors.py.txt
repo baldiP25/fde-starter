@@ -1,0 +1,42 @@
+"""Our exceptions. Narrow types let each caller decide: skip this file, retry, or stop the run."""
+
+from __future__ import annotations
+
+
+class AcmeError(Exception):
+    """Base class for everything this package raises on purpose."""
+
+
+class ConfigError(AcmeError):
+    """Bad or missing configuration. Systemic: stop the run, with a clear message."""
+
+
+class DocumentError(AcmeError):
+    """One document can't be processed. Per-item: quarantine it and carry on."""
+
+    reason = "unprocessable document"
+
+    def __init__(self, doc_id: str, detail: str = "") -> None:
+        super().__init__(f"{doc_id}: {self.reason}" + (f" ({detail})" if detail else ""))
+        self.doc_id = doc_id
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[DocumentError], tuple[str, str]]:
+        # Raised in a worker process and pickled back: keep doc_id and detail, not just the message.
+        return (type(self), (self.doc_id, self.detail))
+
+
+class EmptyDocumentError(DocumentError):
+    reason = "empty file"
+
+
+class UnreadableDocumentError(DocumentError):
+    reason = "permission denied"
+
+
+class DocumentDecodeError(DocumentError):
+    reason = "not valid UTF-8"
+
+
+class RetryableAPIError(AcmeError):
+    """A transient API failure (429, 5xx, timeout): worth another try, after a pause."""

@@ -1,0 +1,51 @@
+"""The forty-request tool eval (Section 11, Video 6): given a user request, does the model pick the right
+FIRST tool with the right arguments? Needs NVIDIA_API_KEY (exits without it). Policy intents only check
+the tool name (acme-rag is not called: the eval stops at the model's proposal).
+
+    python -m bench.tool_eval.run_tool_eval
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from acme_agents.llm import Meter, augmented_call
+from acme_agents.tools import schemas
+from acme_agents.tools.registry import clean_name
+from acme_agents.workflows.common import client
+
+HERE = Path(__file__).parent
+SYSTEM = ("You are Acme's internal assistant, helping {user}. Use a tool when one fits the request; "
+          "otherwise answer briefly. Never invent ids or people.")
+
+
+def first_call(intent: dict, meter: Meter):
+    turn = augmented_call(client(), [{"role": "system", "content": SYSTEM.format(user=intent["user"])},
+                                     {"role": "user", "content": intent["text"]}], tools=schemas(), meter=meter)
+    return (clean_name(turn.tool_calls[0].name), turn.tool_calls[0].arguments) if turn.tool_calls else (None, {})
+
+
+def main() -> int:
+    if not os.environ.get("NVIDIA_API_KEY"):
+        print("skipped: NVIDIA_API_KEY is not set")
+        return 0
+    intents = [json.loads(line) for line in (HERE / "intents.jsonl").read_text().splitlines()]
+    meter = Meter()
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(lambda i: first_call(i, meter), intents))
+    right = 0
+    for i, (name, args) in zip(intents, got):
+        ok = name == i["expect_tool"] and all(args.get(k) == v for k, v in i["expect_args"].items())
+        right += ok
+        if not ok:
+            print(f"  miss {i['id']}: expected {i['expect_tool']} {i['expect_args']}, got {name} {args}")
+    print(f"tool eval: {right}/{len(intents)} first calls right  (model calls {meter.calls}, "
+          f"tokens {meter.prompt_tokens}+{meter.completion_tokens})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

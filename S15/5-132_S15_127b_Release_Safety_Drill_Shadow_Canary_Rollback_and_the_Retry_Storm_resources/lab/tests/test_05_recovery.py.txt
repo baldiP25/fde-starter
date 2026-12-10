@@ -1,0 +1,40 @@
+"""Part 5 - recovery verification (TODO 14)."""
+
+import pytest
+from conftest import mod
+
+recovery = mod("recovery")
+A = mod("canary").ArmStats
+CFG = recovery.RecoveryConfig(slo_good_rate=0.995, min_n=200, max_amplification=1.1)
+
+
+def inputs(**kw):
+    base = dict(candidate_requests_after_rollback=0, candidate_in_flight=0, control=A(1000, 1, 1010),
+                window_amplification=1.01, ledger_reconciled=True, over_cap_tenants=[])
+    base.update(kw)
+    return recovery.RecoveryInputs(**base)
+
+
+def test_all_checks_pass_in_order():
+    r = recovery.verify(inputs(), CFG)
+    assert r.ok and [c[0] for c in r.checks] == ["flag_off", "candidate_drained", "slo_met", "no_amplification",
+                                                 "ledger_reconciled", "caps_respected"]
+
+
+@pytest.mark.parametrize("kw,failing", [
+    (dict(candidate_requests_after_rollback=3), "flag_off"),
+    (dict(candidate_in_flight=7), "candidate_drained"),
+    (dict(control=A(1000, 6, 1000)), "slo_met"),             # 99.4 % < 99.5 %
+    (dict(control=A(199, 0, 199)), "slo_met"),               # too few requests to claim anything
+    (dict(window_amplification=1.17), "no_amplification"),
+    (dict(ledger_reconciled=False), "ledger_reconciled"),
+    (dict(over_cap_tenants=["sales-faq"]), "caps_respected"),
+])
+def test_each_check_fails_on_its_own(kw, failing):
+    r = recovery.verify(inputs(**kw), CFG)
+    assert not r.ok and r.failing() == [failing]
+
+
+def test_boundaries_pass():
+    r = recovery.verify(inputs(control=A(1000, 5, 1000), window_amplification=1.1), CFG)   # exactly 99.5 %, 1.1x
+    assert r.ok

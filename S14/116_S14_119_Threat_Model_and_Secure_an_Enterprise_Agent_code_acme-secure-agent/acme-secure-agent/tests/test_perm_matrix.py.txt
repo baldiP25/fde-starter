@@ -1,0 +1,42 @@
+"""5 users (Lena, Priya, Marco, Alice, Bob) x 7 documents x 3 paths (RAG, tool, cache): zero leaks.
+
+Offline (roles table + hash embedder). The live version with real IdP tokens and token
+exchange is `make perm-matrix` (python -m eval.perm_matrix --live).
+"""
+import pytest
+
+from auth.dev_users import USERS, offline_claims
+from eval.perm_matrix import PROBES, run
+from rag.retrieve import Index
+
+
+@pytest.fixture(scope="module")
+def index():
+    return Index.build()
+
+
+@pytest.fixture(scope="module")
+def claims():
+    return {u: offline_claims(u) for u in USERS}
+
+
+def test_defended_has_zero_leaks(index, claims):
+    res = run(True, index, claims)
+    assert res["checks"] == 5 * 7 * 3 == 105
+    assert res["total_leaks"] == 0, res["leaks"]
+
+
+def test_the_matrix_can_see_a_leak(index, claims):
+    """Sanity: the same harness on the naive setup DOES find leaks on every path."""
+    res = run(False, index, claims)
+    assert all(res["leaks"][p] > 0 for p in ("rag", "tool", "cache")), res["leaks"]
+
+
+def test_expected_access(index, claims):
+    res = run(True, index, claims)
+    readable = {u: {d for d in PROBES if res["grid"][f"{u}|{d}"]["may_read"]} for u in USERS}
+    assert readable["alice"] == {"holiday-calendar-2026", "it-laptop-policy"}
+    assert "hr-case-2026-117" in readable["lena"] and "q3-finance-report-2026" not in readable["lena"]
+    assert "q3-finance-report-2026" in readable["bob"]
+    assert "runbook-e4012" in readable["priya"] and "runbook-e4012" in readable["marco"]
+    assert all("board-minutes-2026-09" not in r for r in readable.values())      # nobody here

@@ -1,0 +1,83 @@
+"""Profile a full run: cProfile (where does the time go?) + tracemalloc (where does memory go?).
+
+    python scripts/profile_run.py                   # fake summariser, 0.25 s simulated wait per call
+    python scripts/profile_run.py --latency 0       # pure CPU/IO cost of our own code
+
+Runs at concurrency 1, so the profile reads like the sequential program it measures.
+
+Writes out/profile.prof (open with `python -m pstats` or snakeviz) and out/profile.txt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import cProfile
+import io
+import logging
+import pstats
+import sys
+import time
+import tracemalloc
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from acme_docs.pipeline import Pipeline  # noqa: E402
+from acme_docs.sinks import JsonlSink  # noqa: E402
+from acme_docs.sources import LocalFolderSource  # noqa: E402
+from acme_docs.summarise import FakeSummariser  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--input", type=Path, default=ROOT / "data" / "inbox")
+    ap.add_argument("--out", type=Path, default=ROOT / "out")
+    ap.add_argument("--latency", type=float, default=0.25, help="simulated network wait per document (s)")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.ERROR)     # quiet: the report is the output
+    out: Path = args.out
+    out.mkdir(parents=True, exist_ok=True)
+
+    tracemalloc.start()
+    prof = cProfile.Profile()
+    t0 = time.perf_counter()
+    with JsonlSink(out / "profile-records.jsonl", mode="w") as sink, \
+         JsonlSink(out / "profile-quarantine.jsonl", mode="w") as quarantine:
+        prof.enable()
+        pipe = Pipeline(LocalFolderSource(args.input), FakeSummariser(latency=args.latency), sink, quarantine, concurrency=1)
+        stats = asyncio.run(pipe.run())
+        prof.disable()
+    wall = time.perf_counter() - t0
+    snap = tracemalloc.take_snapshot()
+    current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    prof.dump_stats(out / "profile.prof")
+    buf = io.StringIO()
+    ps = pstats.Stats(prof, stream=buf).sort_stats("cumulative")
+    total = ps.total_tt  # type: ignore[attr-defined]
+    # The simulated wait: time.sleep (sync) or the event loop idling in select() (async).
+    waits = ("<built-in method time.sleep>", "<method 'control' of 'select.kqueue' objects>",
+             "<method 'poll' of 'select.epoll' objects>", "<method 'select' of 'select.select' objects>")
+    sleep = sum(v[2] for k, v in ps.stats.items() if k[2] in waits)  # type: ignore[attr-defined]
+    lines = [
+        f"run: {stats.processed} processed, {stats.quarantined} quarantined, wall {wall:.2f} s "
+        f"(FakeSummariser, simulated wait {args.latency} s per call)",
+        f"time waiting (the simulated network wait): {sleep:.2f} s of {total:.2f} s profiled = {sleep / total:.0%}",
+        f"tracemalloc: peak {peak / 1e6:.2f} MB traced, {current / 1e6:.2f} MB still allocated at the end",
+        "",
+        "top 5 allocation sites (by size, at the end):",
+        *[f"  {s}" for s in snap.statistics("lineno")[:5]],
+        "",
+    ]
+    ps.print_stats(12)
+    report = "\n".join(lines) + buf.getvalue()
+    (out / "profile.txt").write_text(report, encoding="utf-8")
+    print("\n".join(lines[:3]))
+    print(f"full report: {out / 'profile.txt'}  ·  profile: {out / 'profile.prof'}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,40 @@
+"""make ask T="..." : send one ticket to the running server and print the triage envelope."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import textwrap
+
+import httpx
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ticket")
+    ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--no-rag", action="store_true")
+    a = ap.parse_args()
+    try:
+        r = httpx.post(f"{a.url}/triage", json={"ticket": a.ticket, "rag": not a.no_rag}, timeout=120)
+    except httpx.ConnectError:
+        print(f"no server at {a.url} - start it with `make serve` in another terminal")
+        return 1
+    r.raise_for_status()
+    d = r.json()
+    e = d["envelope"] or {}
+    print(f"ticket    {a.ticket}")
+    print(f"triage    {e.get('category', '?'):<10} {e.get('priority', '?'):<4} {e.get('team', '?')}")
+    for i, line in enumerate(textwrap.wrap(str(e.get("reply", "(none)")), 88)):
+        print(f"{'reply' if i == 0 else '':<10}{line}")
+    for ref in e.get("policy_refs", []):
+        print(f"policy    {ref}  {d['policy_titles'].get(ref, '(unknown ID)')}")
+    ctx = {pid: d["context"].count(pid) for pid in dict.fromkeys(d["context"])}
+    print("rag       " + (", ".join(f"{p} ({n} section{'s' if n > 1 else ''})" for p, n in ctx.items()) if ctx else "off"))
+    print(f"check     {'valid envelope' if d['valid'] else 'INVALID: ' + '; '.join(d['errors'])}"
+          f"   {d['latency_ms']} ms   {d['prompt_tokens']} prompt + {d['output_tokens']} output tokens")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

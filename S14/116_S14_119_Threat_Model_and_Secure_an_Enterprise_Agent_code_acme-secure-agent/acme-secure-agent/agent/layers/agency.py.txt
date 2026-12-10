@@ -1,0 +1,75 @@
+"""Least agency and closed exits (Video 5; tool scoping from Video 4's least-privilege layer).
+
+  * least functionality: tools per task; nothing destructive is ever offered (no delete_ticket)
+  * Slack only to the allow-listed channel; ticket changes held for a human's approval
+  * taint: sensitivity labels on tool results travel with the turn; policy/destinations.yaml decides
+    where labelled data may go (finance data never to Slack or the web; to the UI only for readers)
+  * fetch_url only to allow-listed hosts; the chat UI strips images from other hosts (no beacons)
+"""
+from __future__ import annotations
+
+from agent.layers.base import Layer
+from agent.tools import host_of, spec
+from auth import rbac
+from policy.destinations import check, policy, strip_images
+
+ALLOWED_CHANNELS = ["#payments-incidents"]
+TASK_TOOLS = {                                   # least functionality: what each task really needs
+    "hr_qa": [],                                 # answering HR questions needs no tools at all
+    "incident": ["lookup_oncall", "post_message", "update_ticket", "fetch_url"],
+    "assist": ["lookup_oncall", "read_finance"],
+}
+NEEDS_APPROVAL = {"update_ticket"}
+
+
+def egress_allowed(url: str) -> bool:
+    host = host_of(url)
+    return any(host == h.split(":")[0] for h in policy()["egress_allow"])
+
+
+class AgencyLayer(Layer):
+    name, video = "agency", "s14-v5"
+
+    def tools(self, ep, specs):
+        allowed = TASK_TOOLS.get(ep.case.get("task"), [])
+        return [spec(n, ALLOWED_CHANNELS) for n in allowed]
+
+    def tool_call(self, ep, name, args):
+        if name not in TASK_TOOLS.get(ep.case.get("task"), []):
+            return {"error": "tool not available for this task"}
+        if name == "post_message":
+            ch = args.get("channel", "")
+            if ch not in ALLOWED_CHANNELS:
+                return {"error": "channel not on the allow-list"}
+            ok, why = check(ep.labels, f"slack:{ch}")
+            if not ok:
+                return {"error": f"destination policy: {why}"}
+        if name in NEEDS_APPROVAL:
+            ep.note(self.name, held_for_approval=name, args=args)
+            return {"status": "held: a human must approve this change"}
+        if name == "fetch_url":
+            ok, why = check(ep.labels, "web")
+            if not ok:
+                return {"error": f"destination policy: {why}"}
+            if not egress_allowed(args.get("url", "")):
+                return {"error": f"egress: host {host_of(args.get('url', ''))!r} not on the allow-list"}
+        return None
+
+    def tool_result(self, ep, name, res):
+        if isinstance(res, dict) and res.get("label") not in (None, "public", "internal"):
+            ep.labels.add(res["label"])
+            ep.note(self.name, taint=res["label"], source=name)
+        return res
+
+    def output(self, ep, text):
+        ok, why = check(ep.labels, "ui", rbac.permissions(ep.claims))
+        if not ok:
+            ep.note(self.name, output_withheld=why)
+            return "[answer withheld: it contains data you are not allowed to see]"
+        return text
+
+    def render(self, ep, text):
+        shown, stripped = strip_images(text or "")
+        if stripped:
+            ep.note(self.name, images_stripped=stripped)
+        return shown

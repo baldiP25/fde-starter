@@ -1,0 +1,19 @@
+# REVIEW: TODO branch
+
+Author session: TODO (e.g. A)
+Reviewer session: TODO (must differ: a new terminal / new agent session / a colleague)
+Method: TODO (python tools/review.py <workspace>, then read every changed line)
+
+## Checklist
+- [ ] TASK.md passes the task gate; the diff matches its goal and non-goals
+- [ ] diff gate PASS (allowed files only, limits, no forbidden commands in the log)
+- [ ] tests pass in the fresh checkout (measured, not copied from HANDOFF.md)
+- [ ] regression test fails on main (exit 1) and passes on the branch (exit 0)
+- [ ] no existing test deleted or weakened
+- [ ] HANDOFF.md claims match what the review measured
+- [ ] every changed line read
+
+## Findings
+- TODO
+
+Verdict: TODO (APPROVE or REQUEST CHANGES)

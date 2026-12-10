@@ -1,0 +1,83 @@
+"""Unit tests: the contracts and the small pure functions. No app, no database, no network."""
+
+from datetime import date
+
+import pytest
+from pydantic import ValidationError
+
+from app.catalog import doc_id, parse_fact
+from app.models.ask import AskRequest
+from app.models.documents import DocumentCreate, DocumentUpdate
+from app.retrieval import search, tokens
+
+GOOD_DOC = {
+    "title": "HR Handbook 2026", "department": "hr", "visibility": "all-employees",
+    "owner_email": "hr-team@acme.example", "source_url": "https://intranet.acme.example/hr/handbook-2026.pdf",
+    "effective_from": "2026-01-01", "sha256": "a" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "error_type"),
+    [
+        ({"question": ""}, "string_too_short"),
+        ({"question": "     "}, "value_error"),  # five spaces: long enough, but blank
+        ({"question": "x" * 2001}, "string_too_long"),
+        ({"q": "parental leave"}, "missing"),
+        ({"question": "parental leave", "q": "x"}, "extra_forbidden"),
+        ({"question": "parental leave", "top_k": 0}, "greater_than_equal"),
+        ({"question": "parental leave", "top_k": 21}, "less_than_equal"),
+        ({"question": "parental leave", "department": "marketing"}, "enum"),
+    ],
+)
+def test_ask_request_rejects(body, error_type):
+    with pytest.raises(ValidationError) as err:
+        AskRequest.model_validate(body)
+    assert error_type in {e["type"] for e in err.value.errors()}
+
+
+def test_ask_request_strips_and_defaults():
+    req = AskRequest.model_validate({"question": "  parental leave?  "})
+    assert req.question == "parental leave?"
+    assert req.top_k == 5 and req.department is None
+
+
+def test_document_create_accepts_a_good_document():
+    doc = DocumentCreate.model_validate(GOOD_DOC)
+    assert doc.effective_from == date(2026, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("change", "error_type"),
+    [
+        ({"owner_email": "not-an-email"}, "value_error"),
+        ({"source_url": "intranet/handbook"}, "url_parsing"),
+        ({"visibility": "everyone"}, "literal_error"),
+        ({"sha256": "abc"}, "string_pattern_mismatch"),
+        ({"expires": "2025-12-31"}, "value_error"),  # expires before effective_from: model_validator
+        ({"acl": ["all"]}, "extra_forbidden"),
+    ],
+)
+def test_document_create_rejects(change, error_type):
+    with pytest.raises(ValidationError) as err:
+        DocumentCreate.model_validate(GOOD_DOC | change)
+    assert error_type in {e["type"] for e in err.value.errors()}
+
+
+def test_document_update_only_dumps_what_was_sent():
+    assert DocumentUpdate(summary="new").model_dump(exclude_unset=True) == {"summary": "new"}
+
+
+def test_catalog_ids_and_pages():
+    assert doc_id("hr/handbook-2026.md") == "hr-handbook-2026"
+    assert parse_fact("p.14: parental leave (Germany 16)").page == 14
+    assert parse_fact("E-4012: card network timeout").page == 1  # no marker: page 1
+
+
+def test_retrieval_finds_page_14_for_lena():
+    facts = [("hr-handbook-2026", "HR Handbook 2026", 14, "parental leave paid weeks by country (Germany 16)"),
+             ("hr-handbook-2026", "HR Handbook 2026", 5, "annual leave 28 days"),
+             ("eng-runbook-payments", "Payments runbook", 1, "E-4012: card network timeout after 8s")]
+    hits = search(facts, "How many weeks of parental leave do I get in Germany?")
+    assert [(h.doc_id, h.page) for h in hits] == [("hr-handbook-2026", 14)]
+    assert "e-4012" in tokens("What does E-4012 mean?")

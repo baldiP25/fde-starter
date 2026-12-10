@@ -1,0 +1,67 @@
+# acme-agent-patterns: the Acme Incident Desk as workflows, agents, graphs and multi-agent systems.
+# Windows without make: see README ("Windows PowerShell") for the python -m equivalents.
+PYTHON ?= python3.12
+PY := $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
+ARCH ?= workflow
+TASK ?= inc-01
+
+.PHONY: help setup check test test-live mock-jira tool-eval tickets graph desk quarterly run chaos probe rag-ask bench report adr clean
+
+help:
+	@echo "make setup | check | test | test-live | mock-jira | tickets | tool-eval | graph | desk | quarterly | run | chaos | probe | rag-ask | bench | report | adr"
+
+setup:                     ## virtualenv + pinned dependencies
+	$(PYTHON) -m venv .venv
+	.venv/bin/pip install -r requirements.txt
+
+check:                     ## key present (masked), acme-rag reachable, the model returns tool_calls
+	$(PY) scripts/check_env.py
+
+test:                      ## offline tests: no key, no network
+	$(PY) -m pytest -q -m "not live"
+
+test-live:                 ## the live tests (router on 30 messages): needs NVIDIA_API_KEY
+	$(PY) -m pytest -q -s -m live
+
+mock-jira:                 ## the local mock Jira (FastAPI + SQLite tickets.db) on http://127.0.0.1:8100
+	$(PY) -m acme_agents.mock_jira
+
+tickets:                   ## list tickets.db (no sqlite3 CLI needed): make tickets SERVICE=payments-service
+	@$(PY) -m acme_agents.tools.count_tickets $(SERVICE)
+
+tool-eval:                 ## forty requests: right first tool and arguments? (needs NVIDIA_API_KEY)
+	$(PY) -m bench.tool_eval.run_tool_eval
+
+graph:                     ## draw the graphs: docs/*.mmd (Mermaid) + their edges (no network): make graph [GRAPH=multi]
+	$(PY) scripts/draw_graphs.py $(GRAPH)
+
+desk:                      ## the LangGraph desk on one message: make desk WHO=priya MSG="E-4012 on payments-service ..."
+	$(PY) -m acme_agents.graphs.desk --user $(or $(WHO),priya) "$(MSG)"
+
+quarterly:                 ## Marco's quarterly summary as map-reduce: make quarterly SCOPE=q3-payments
+	$(PY) -m acme_agents.graphs.quarterly $(or $(SCOPE),q3-payments)
+
+run:                       ## one task, one architecture, live trace: make run ARCH=agent TASK=inc-01 [WHO=alice]
+	$(PY) -m acme_agents.run --arch $(ARCH) --task $(TASK) $(if $(WHO),--user $(WHO),)
+
+chaos:                     ## the mock Jira loses the response to the first create; the retry reuses the key
+	$(PY) -m acme_agents.run --arch workflow --task $(TASK) --chaos
+
+probe:                     ## permission probe: Alice asks for Q3 margin, through all three architectures
+	$(PY) -m bench.run_bench --tasks fin-02 --no-report
+
+rag-ask:                   ## acme-rag directly, as a user: make rag-ask WHO=alice Q="What was Q3 operating margin?"
+	@$(PY) scripts/rag_ask.py $(or $(WHO),alice) "$(Q)"
+
+bench:                     ## 24 tasks x 3 architectures -> scorecard + reports/bench.json (needs the key, acme-rag, mock Jira)
+	$(PY) -m bench.run_bench
+
+report:                    ## reports/bench.json -> reports/compare.md + reports/compare.html
+	$(PY) -m bench.report
+
+adr:                       ## write the measured bench into docs/adr/0001-agent-architecture.md
+	$(PY) -m bench.adr
+
+clean:                     ## drop the ticket DB and the per-run bench traces (keeps reports/)
+	rm -f tickets.db
+	rm -rf bench/results

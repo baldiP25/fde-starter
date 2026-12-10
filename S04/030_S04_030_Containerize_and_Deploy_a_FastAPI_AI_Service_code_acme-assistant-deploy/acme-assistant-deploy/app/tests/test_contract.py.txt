@@ -1,0 +1,21 @@
+"""Contract test: the /v1 part of the live OpenAPI document must equal the committed snapshot.
+
+A failure means a /v1 client could break. Revert the change, or ship it as /v2.
+(Changed /v1 on purpose, with every consumer agreeing? Then: python scripts/export_openapi.py)
+"""
+
+import difflib
+import json
+
+import pytest
+
+from app.contract import SNAPSHOT, dumps, v1_spec
+from app.main import app
+
+
+def test_v1_contract_unchanged():
+    committed = dumps(json.loads(SNAPSHOT.read_text())).splitlines()
+    now = dumps(v1_spec(app)).splitlines()
+    diff = list(difflib.unified_diff(committed, now, "openapi.v1.json (committed)", "/v1 now", lineterm="", n=1))
+    if diff:
+        pytest.fail("the /v1 contract changed:\n" + "\n".join(diff), pytrace=False)

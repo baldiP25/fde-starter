@@ -1,0 +1,136 @@
+"""A FAKE model provider with injectable faults (GIVEN - complete). No network, no real model.
+
+Each version of the assistant ("v1", "v2") is served by its own endpoint (think: a model deployment behind
+the gateway). The provider has a concurrency limit per endpoint and one for the whole account. Every number
+here is SIMULATED clock time in seconds.
+
+Behaviour of one attempt:
+  * a request the model cannot serve at all  -> "rejected" after 0.1 s (a 400: e.g. too long; permanent - every
+                                               attempt of that request gets it), not billed
+  * account or endpoint full                -> "overloaded" after 0.05 s (a 429 with Retry-After), not billed
+  * injected error (fault window)           -> "server_error" after 0.3 s, not billed
+  * normal                                  -> latency ~ lognormal(median, sigma) (+ injected extra latency)
+  * injected hang (fault window)            -> the server works for server_max_s
+  * latency > the client's attempt timeout  -> "timeout": the CLIENT gives up at the timeout, but the server
+                                               keeps the slot busy until it finishes, and bills the work
+                                               (ILLUSTRATIVE billing assumption - check your provider's terms)
+  * otherwise                               -> "ok", billed in full; `correct` is decided by the request's
+                                               difficulty and the version's quality (same difficulty for v1
+                                               and v2, so shadow comparisons are paired)
+
+Determinism: every attempt draws from random.Random(f"{seed}:{req_id}:{attempt_no}:{endpoint}"), so results
+do not depend on event order.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Fault:
+    endpoint: str
+    start_s: float
+    end_s: float
+    timeout_rate: float = 0.0       # share of attempts that hang until server_max_s
+    error_rate: float = 0.0         # share of attempts that fail fast with a 5xx
+    extra_latency_s: float = 0.0    # added to every attempt in the window
+
+
+@dataclass(frozen=True)
+class AttemptResult:
+    kind: str                       # "ok" | "timeout" | "overloaded" | "server_error" | "rejected"
+    client_s: float                 # when the client sees the outcome (simulated seconds after the start)
+    server_s: float                 # how long the provider slot stays busy
+    billed_in: int                  # tokens billed for this attempt (0 when not billed)
+    billed_out: int
+    correct: bool | None = None     # only for "ok"
+    retry_after_s: float | None = None
+    invoice_eur: float = 0.0        # what the provider bills for this attempt
+
+
+@dataclass
+class Version:
+    name: str
+    model: str
+    prompt: str
+    median_s: float
+    sigma: float
+    quality: float
+    server_error: float = 0.0
+    reject_rate: float = 0.0        # share of requests (by difficulty) the version always rejects
+
+
+@dataclass
+class FakeProvider:
+    versions: dict[str, Version]
+    endpoint_concurrency: dict[str, int]
+    account_concurrency: int
+    prices: dict[str, dict[str, float]]          # model -> {"in": EUR per 1M tokens, "out": ...}
+    faults: list[Fault] = field(default_factory=list)
+    seed: int = 0
+    server_max_s: float = 30.0
+    overload_retry_after_s: float = 1.0
+    in_flight: dict[str, int] = field(default_factory=dict)
+    started: dict[str, int] = field(default_factory=dict)
+    kinds: dict[str, int] = field(default_factory=dict)
+    invoice_eur: float = 0.0                      # what the provider bills (the ledger must reconcile to it)
+
+    def __post_init__(self) -> None:
+        for v in self.versions:
+            self.in_flight.setdefault(v, 0)
+            self.started.setdefault(v, 0)
+
+    @property
+    def account_in_flight(self) -> int:
+        return sum(self.in_flight.values())
+
+    def price(self, version: str, tokens_in: int, tokens_out: int) -> float:
+        p = self.prices[self.versions[version].model]
+        return (tokens_in * p["in"] + tokens_out * p["out"]) / 1_000_000
+
+    def fault_at(self, endpoint: str, t: float) -> Fault | None:
+        for f in self.faults:
+            if f.endpoint in (endpoint, "*") and f.start_s <= t < f.end_s:
+                return f
+        return None
+
+    def start(self, req_id: int, endpoint: str, attempt_no: int, t: float, tokens_in: int, tokens_out: int,
+              difficulty: float, timeout_s: float) -> AttemptResult:
+        """Start one attempt at simulated time t. Unless the result is "overloaded" (never admitted), the
+        caller must call release(endpoint) server_s seconds later."""
+        v = self.versions[endpoint]
+        rng = random.Random(f"{self.seed}:{req_id}:{attempt_no}:{endpoint}")
+        self.started[endpoint] += 1
+        if difficulty >= 1.0 - v.reject_rate:
+            return self._count(AttemptResult("rejected", 0.1, 0.0, 0, 0))
+        if (self.account_in_flight >= self.account_concurrency
+                or self.in_flight[endpoint] >= self.endpoint_concurrency[endpoint]):
+            return self._count(AttemptResult("overloaded", 0.05, 0.0, 0, 0, None, self.overload_retry_after_s))
+        f = self.fault_at(endpoint, t)
+        u_err, u_hang, g = rng.random(), rng.random(), rng.gauss(0.0, 1.0)
+        self.in_flight[endpoint] += 1
+        if u_err < v.server_error or (f is not None and u_err < v.server_error + f.error_rate):
+            return self._count(AttemptResult("server_error", 0.3, 0.3, 0, 0))
+        latency = v.median_s * math.exp(v.sigma * g) + (f.extra_latency_s if f else 0.0)
+        if f is not None and u_hang < f.timeout_rate:
+            latency = self.server_max_s
+        server_s = min(latency, self.server_max_s)
+        bill = self.price(endpoint, tokens_in, tokens_out)
+        if latency > timeout_s:
+            return self._count(AttemptResult("timeout", timeout_s, server_s, tokens_in, tokens_out, None, None, bill))
+        return self._count(AttemptResult("ok", latency, server_s, tokens_in, tokens_out, difficulty < v.quality,
+                                         None, bill))
+
+    def bill(self, result: AttemptResult) -> None:
+        """Add an attempt to the provider's invoice when its outcome is delivered."""
+        self.invoice_eur += result.invoice_eur
+
+    def release(self, endpoint: str) -> None:
+        self.in_flight[endpoint] -= 1
+
+    def _count(self, r: AttemptResult) -> AttemptResult:
+        self.kinds[r.kind] = self.kinds.get(r.kind, 0) + 1
+        return r

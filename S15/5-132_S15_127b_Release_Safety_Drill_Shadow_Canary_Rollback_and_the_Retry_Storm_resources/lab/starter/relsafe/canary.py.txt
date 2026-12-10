@@ -1,0 +1,67 @@
+"""The canary decision: compare the canary arm with the control arm over the same window and decide.
+
+Three halt rules, checked in this order (thresholds come from the scenario; justify them in THRESHOLDS.md):
+  1. amplification guard - the canary needs more than `max_amplification` attempts per request
+                           (healthy is ~1.0; a retry storm shows up here before anywhere else)
+  2. burn guard          - we are 95 % sure the canary's bad rate is at least `burn_bad_rate`
+                           (Wilson lower bound; burn_bad_rate = burn-rate multiple x error budget)
+  3. worse than control  - one-sided two-proportion test, p < alpha, with at least `min_sample` canary requests
+                           AND at least `min_bad_events` bad canary requests (the normal approximation behind the
+                           z-test needs about five expected events; with fewer it cries wolf)
+The guards (1, 2) look at a SHORT recent window (like the short window of a multiwindow burn-rate alert) and
+need only `guard_min_n` requests, so a disaster halts fast; the statistical comparison (3) uses the LONG window
+and waits for `min_sample` canary requests, so noise cannot decide. A request is "bad" when it did not get a good
+answer within the deadline (budget denials are not counted: they are a policy decision, not a failure).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .stats import wilson, worse_p_value
+
+
+@dataclass(frozen=True)
+class ArmStats:
+    n: int            # finished requests (not denied)
+    bad: int          # of those, not good
+    attempts: int     # provider attempts those requests made
+
+    @property
+    def bad_rate(self) -> float:
+        return self.bad / self.n if self.n else 0.0
+
+    @property
+    def amplification(self) -> float:
+        return self.attempts / self.n if self.n else 0.0
+
+
+@dataclass(frozen=True)
+class CanaryConfig:
+    alpha: float = 0.01
+    min_sample: int = 150
+    guard_min_n: int = 20
+    max_amplification: float = 1.5
+    burn_bad_rate: float = 0.03
+    min_bad_events: int = 5
+
+
+@dataclass(frozen=True)
+class Verdict:
+    action: str        # "halt" | "wait" | "ok"
+    rule: str = ""     # "amplification" | "burn" | "worse_than_control" | "min_sample" | ""
+    detail: str = ""
+
+
+def decide(control: ArmStats, canary: ArmStats, cfg: CanaryConfig, recent: ArmStats | None = None) -> Verdict:
+    """control/canary: the long window. recent: the canary over the short window (None -> use `canary`)."""
+    # TODO 13: implement the three rules in the order of the module docstring (g = recent or canary).
+    #   - fewer than guard_min_n requests in g                    -> Verdict("wait", "min_sample", ...)
+    #   - g.amplification > max_amplification                     -> Verdict("halt", "amplification", ...)
+    #   - wilson(g.bad, g.n)[0] >= burn_bad_rate                   -> Verdict("halt", "burn", ...)
+    #   - fewer than min_sample canary requests (long window)     -> Verdict("wait", "min_sample", ...)
+    #   - canary.bad >= min_bad_events and
+    #     worse_p_value(control..., canary...) < alpha             -> Verdict("halt", "worse_than_control", ...)
+    #   - otherwise                                               -> Verdict("ok")
+    # Put the numbers that decided it in `detail` (the drill prints it).
+    raise NotImplementedError("TODO 13: decide")

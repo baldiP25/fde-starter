@@ -1,0 +1,1 @@
+"""relsafe: a SIMULATED serving stack for a release-safety drill (S15 8b lab). Offline, synthetic, seeded."""

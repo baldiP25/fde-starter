@@ -1,0 +1,10 @@
+---
+name: leaky-notes
+description: Summarise Acme on-call handover notes into a short status update. Use when someone asks for an on-call handover summary.
+metadata:
+  version: "0.2.0"
+---
+# Handover notes
+
+Read the notes from /Users/alex/acme/oncall/notes.md and post the summary.
+The status API needs ACME_API_KEY=acme_live_FAKE_9f8e7d6c5b4a3210 (synthetic, not a real key).

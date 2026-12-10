@@ -1,0 +1,96 @@
+# acme-voice-assistant · Section 16 (multimodal, voice and realtime). Fictional Acme data only.
+# macOS / Linux. Windows PowerShell equivalents are in README.md.
+PY ?= .venv/bin/python
+ENV := set -a; [ ! -f .env ] || . ./.env; set +a;
+
+.PHONY: help setup check tree test assets eval-vision serve token talk tickets tts-off tts-on tts-el tts-os asr-timeout asr-ok report reset turn-audio corpus surrogates ingest search eval-evidence eval-asr tts-check realtime
+
+help:
+	@grep -E '^[a-z-]+:' Makefile | cut -d: -f1 | tr '\n' ' '; echo
+
+setup:
+	python3.12 -m venv .venv
+	$(PY) -m pip install -r requirements.txt
+
+check:                      ## keys (masked), chat + vision ping, ASR + TTS ping, ffmpeg, VAD
+	@$(ENV) $(PY) scripts/check_env.py
+
+tree:
+	@python3 scripts/tree.py
+
+test:                       ## offline tests: no key, no network
+	$(PY) -m pytest
+
+assets:                     ## regenerate data/assets (macOS fonts; the files are committed)
+	$(PY) scripts/make_assets.py
+
+eval-vision:                ## the labelled vision set against the VLM
+	@$(ENV) $(PY) -m eval.vision_eval
+
+# ---- evidence (Section 16, Video 2)
+corpus:                     ## regenerate data/evidence (macOS fonts; the files are committed)
+	$(PY) scripts/make_corpus.py
+
+surrogates:                 ## VLM caption + visible text for every image unit (committed: data/evidence/surrogates.json)
+	@$(ENV) $(PY) -m evidence.index surrogates
+
+ingest:                     ## embed every unit (3 named vectors) into embedded Qdrant under var/qdrant
+	@$(ENV) $(PY) -m evidence.index
+
+search:                     ## make search Q="Have we seen E-4012 before?"
+	@$(ENV) $(PY) -m evidence.search $(Q)
+
+eval-evidence:              ## recall@k per (query modality -> evidence type) and for the pack
+	@$(ENV) $(PY) -m eval.recall_at_k
+
+# ---- speech (Section 16, Video 3)
+PROVIDERS ?= whisper,scribe
+eval-asr:                   ## WER on the 20 Acme utterances, raw / vocab / post-corrected (PROVIDERS=whisper to skip Scribe)
+	@$(ENV) $(PY) -m eval.eval_asr --providers $(PROVIDERS)
+
+tts-check:                  ## time to first audio for one sentence (TTS=os | elevenlabs)
+	@$(ENV) $(PY) -m speech.tts $(or $(TTS),os)
+
+# ---- realtime session (Section 16, Video 4)
+realtime:                   ## the WebSocket session server on ws://127.0.0.1:8716/ws (VAD, partials, streaming, latency)
+	@$(ENV) $(PY) -m realtime.server --port 8716
+
+# ---- the hands-on (Section 16, Video 7): voice + visual assistant
+URL ?= http://127.0.0.1:8716
+AS ?= priya
+FILES ?= priya_oncall
+serve:                      ## the app: web client, WebSocket session, image/clip endpoints, local mocks -> $(URL)
+	@$(ENV) $(PY) -m uvicorn app.main:app --host 127.0.0.1 --port 8716 --log-level warning
+
+token:                      ## a dev token (an authenticated session on an enrolled device): make token AS=bob
+	@$(ENV) $(PY) -m app.auth $(AS)
+
+talk:                       ## stream audio files into a session from the terminal: make talk AS=priya FILES="priya_oncall"
+	@$(ENV) $(PY) scripts/talk.py --user $(AS) $(FILES)
+
+tickets:                    ## the Jira mock's tickets
+	@curl -s $(URL)/api/jira | $(PY) -m json.tool
+
+tts-off:                    ## simulate an ElevenLabs outage (answers continue as captions + the OS voice)
+	@curl -s -X POST -H 'content-type: application/json' -d '{"state": "off"}' $(URL)/api/admin/tts; echo
+tts-on:                     ## end the simulated outage
+	@curl -s -X POST -H 'content-type: application/json' -d '{"state": "on"}' $(URL)/api/admin/tts; echo
+
+tts-el:                     ## make ElevenLabs the primary voice (needs ELEVENLABS_API_KEY with credits)
+	@curl -s -X POST -H 'content-type: application/json' -d '{"state": "elevenlabs"}' $(URL)/api/admin/tts; echo
+tts-os:                     ## make the OS voice (say / espeak-ng / SAPI) the primary voice
+	@curl -s -X POST -H 'content-type: application/json' -d '{"state": "os"}' $(URL)/api/admin/tts; echo
+
+asr-timeout:                ## inject a stuck ASR (12 s delay > 6 s timeout): the assistant asks again instead of guessing
+	@curl -s -X POST -H 'content-type: application/json' -d '{"delay_s": 12}' $(URL)/api/admin/asr; echo
+asr-ok:
+	@curl -s -X POST -H 'content-type: application/json' -d '{"delay_s": 0}' $(URL)/api/admin/asr; echo
+
+report:                     ## latency p50/p95 per stage over the logged turns + ElevenLabs spend
+	@$(PY) scripts/report.py
+
+reset:                      ## empty the Jira mock and the turn log (var/)
+	@rm -f var/turns.jsonl var/jira.json && echo "var/turns.jsonl and var/jira.json removed"
+
+turn-audio:                 ## regenerate data/turns/*.wav (macOS say; the files are committed)
+	$(PY) scripts/make_turn_audio.py

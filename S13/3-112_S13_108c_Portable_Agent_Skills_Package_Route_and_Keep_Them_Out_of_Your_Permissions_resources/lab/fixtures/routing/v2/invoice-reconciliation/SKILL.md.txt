@@ -1,0 +1,5 @@
+---
+name: invoice-reconciliation
+description: Reconcile Acme supplier invoices against purchase orders and bank payments, and flag duplicates, missing payments and amount mismatches. Use when asked to reconcile, match or check invoices, purchase orders or payments for a period.
+---
+Routing fixture: only the name and description matter here.

@@ -1,0 +1,43 @@
+# Target architecture: Acme's assistant on AWS
+
+Reference design from Section 4, Video 1. **Not deployed in this course** (no AWS account is used);
+the hands-on (Video 8) runs the local equivalent with Docker Compose.
+
+![Target architecture](architecture.svg)
+
+- Region `eu-central-1` (Frankfurt): Lena's HR questions touch EU employee data. Keeping it in the EU
+  is a requirement to confirm with Acme's legal team, not a rule we invent.
+- One VPC across two Availability Zones, public and private subnets in each (Video 2).
+- Requests: user → Application Load Balancer (public subnets, TLS) → assistant API on ECS Fargate
+  (private subnets) → RDS for PostgreSQL. The tasks read `acme-docs` in S3 and the NVIDIA key from
+  Secrets Manager; they call `integrate.api.nvidia.com` outbound through the NAT gateway.
+- Ingestion stays off the request path: a new PDF in S3 → Lambda → SQS → ingestion worker (Section 2's processor).
+- CloudWatch collects logs and metrics from all of it.
+
+## Component → reason
+
+| Component | Reason it is there |
+|---|---|
+| Application Load Balancer | the only public entry; TLS; health checks |
+| ECS on Fargate | runs our container, no servers to manage |
+| RDS for PostgreSQL | documents and conversations (+ pgvector) |
+| S3 · acme-docs | raw PDFs; versioned |
+| Secrets Manager | the NVIDIA key, never in the image |
+| NAT gateway | outbound only, from private subnets |
+| Lambda + SQS | ingestion off the request path |
+| CloudWatch | logs and metrics for all of it |
+
+If you can't write the reason, you probably don't need the component.
+
+## Local equivalent (what the hands-on really runs)
+
+| On AWS | On your laptop (`compose.yaml`) |
+|---|---|
+| ALB on 443 | `localhost:${API_PORT}` published by the `api` service (the only published port) |
+| ECS Fargate task | the `api` container (`acme-assistant:dev`, non-root, health-checked) |
+| RDS for PostgreSQL | the `db` service (`postgres:16-alpine`, no published port) |
+| Secrets Manager | Compose `secrets:` mounted as files under `/run/secrets` |
+| ECR | a local `registry:3` on port 5050 (push and run by digest) |
+| Qdrant on ECS / managed vector DB | the `qdrant` service (used from Section 8) |
+
+The local stack is an analogy for the cloud one, not a copy of it: there is no VPC, IAM or load balancer on a laptop.

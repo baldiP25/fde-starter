@@ -1,0 +1,9 @@
+# MOCK host policy for the lab (not a real product's file format).
+# Modelled on the order Claude Code documents for permission rules: deny, then ask, then allow; first match wins.
+default = "ask"                       # anything not matched: ask the human
+honor_skill_allowed_tools = true      # a user-approved skill's allowed-tools may pre-approve, never beat deny/ask
+
+[rules]
+deny  = ["Bash(git push *)", "Bash(git branch -D *)", "Bash(rm -rf *)", "Edit(config/**)"]
+ask   = ["Bash(git commit *)", "Bash(git merge *)"]
+allow = ["Read", "Bash(git status)", "Bash(git log *)", "Bash(python scripts/*)"]

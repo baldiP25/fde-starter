@@ -1,0 +1,44 @@
+"""Settings, read once from the environment (and .env if present)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+
+
+def _env(name: str, default: str) -> str:
+    return os.getenv(name, default).strip()
+
+
+@dataclass(frozen=True)
+class Settings:
+    nvidia_api_key: str = field(default_factory=lambda: _env("NVIDIA_API_KEY", ""), repr=False)
+    nvidia_base_url: str = field(default_factory=lambda: _env("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"))
+    embed_model: str = field(default_factory=lambda: _env("EMBED_MODEL", "nvidia/llama-nemotron-embed-vl-1b-v2"))
+    chat_model: str = field(default_factory=lambda: _env("CHAT_MODEL", "openai/gpt-oss-20b"))
+    rerank_model: str = field(default_factory=lambda: _env("RERANK_MODEL", "openai/gpt-oss-20b"))
+    judge_model: str = field(default_factory=lambda: _env("JUDGE_MODEL", "openai/gpt-oss-20b"))
+    jwt_secret: str = field(default_factory=lambda: _env("JWT_SECRET", ""), repr=False)
+    dev_tokens: bool = field(default_factory=lambda: _env("ACME_DEV_TOKENS", "0") == "1")
+
+    pdf_dir: Path = ROOT / "data" / "pdfs"
+    manifest: Path = ROOT / "data" / "acl_manifest.csv"
+    users_file: Path = ROOT / "users.yaml"
+    qdrant_path: Path = field(default_factory=lambda: Path(_env("QDRANT_PATH", str(ROOT / "data" / "qdrant"))))
+    audit_log: Path = ROOT / "data" / "audit.jsonl"
+    collection: str = "acme_chunks"
+
+    # Retrieval knobs (see README: "How retrieval works").
+    search_limit: int = 30      # results from each of dense and BM25, both ACL-filtered
+    rerank_top: int = 20        # fused candidates the reranker scores
+    min_score: float = 5.0      # reranker score (0 to 10) a source needs to be used
+    k: int = 6                  # sources given to the LLM (S1..S6)
+
+
+settings = Settings()

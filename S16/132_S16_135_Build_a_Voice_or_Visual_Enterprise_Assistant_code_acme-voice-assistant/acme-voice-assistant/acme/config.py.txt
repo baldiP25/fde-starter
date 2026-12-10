@@ -1,0 +1,39 @@
+"""Settings from the environment (.env is loaded if present). Keys are never printed."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+try:  # python-dotenv makes .env work on Windows too (the Makefile also loads it with `set -a`)
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env", override=False)
+except ImportError:  # pragma: no cover
+    pass
+
+
+def env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+NVIDIA_BASE_URL = env("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+CHAT_MODEL = env("ACME_CHAT_MODEL", "openai/gpt-oss-20b")
+VISION_MODEL = env("ACME_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct")
+EMBED_MODEL = env("ACME_EMBED_MODEL", "nvidia/llama-nemotron-embed-vl-1b-v2")
+
+DATA = ROOT / "data"
+VAR = Path(env("ACME_VAR", str(ROOT / "var")))
+
+
+def nvidia_key() -> str:
+    return env("NVIDIA_API_KEY")
+
+
+def masked(value: str) -> str:
+    """Show that a key is set without showing any of its characters."""
+    if not value:
+        return "(not set)"
+    prefix = value.split("-", 1)[0] + "-" if value.startswith("nvapi-") else ""
+    return f"{prefix}****  ({len(value)} characters)"

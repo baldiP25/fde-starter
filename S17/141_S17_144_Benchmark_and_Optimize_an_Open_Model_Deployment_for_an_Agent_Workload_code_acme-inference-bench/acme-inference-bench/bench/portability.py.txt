@@ -1,0 +1,217 @@
+"""Acme's smoke test, the same client code against every backend in targets.yaml (Section 17, Video 7).
+
+  python -m bench.portability                      # every non-reference target that is reachable
+  python -m bench.portability --targets local --reps 3
+
+Per target, three times each:
+  chat    Lena's leave question, streamed (TTFT, first answer token, end to end)
+  tools   one tool offered; pass = a call to lookup_leave_policy with country Germany
+  json    Priya's E-4012 alert with response_format json_schema; pass = parses and matches the schema.
+          If a backend ignores response_format, the reply goes through the Section 7 validate-and-repair
+          path (one repair turn quoting the validation error) instead of failing silently: "json 0/3 -> repair 3/3".
+One line per target:   <target>  tools n/3  json n/3 [-> repair n/3]  chat TTFT p50 ...
+Hosted results are a shared hosted endpoint and include the network. Targets whose key is unset are
+skipped (reported), never failed. Results -> results/portability.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import yaml
+
+from bench.client import auth_headers
+
+ROOT = Path(__file__).resolve().parents[1]
+SYSTEM = "You are Acme Corp's internal assistant. Answer briefly."
+SYSTEM_TOOLS = "You are Acme Corp's internal assistant. Always use tools to look up policies; never guess."
+LENA = "I work in Berlin. How many weeks of parental leave do I get? One sentence."
+LENA_AGENT = "I work in Berlin. How many weeks of parental leave do I get?"
+TOOL = {"type": "function", "function": {
+    "name": "lookup_leave_policy",
+    "description": "Look up the parental-leave policy in the HR Handbook 2026 for one country.",
+    "parameters": {"type": "object", "properties": {"country": {"type": "string", "description": "Country name, e.g. Germany"}},
+                   "required": ["country"]}}}
+PRIYA = ("Classify this alert for the on-call router. Alert: payments API returning error E-4012 "
+         "for 12% of card payments in the EU since 09:40 UTC.")
+SCHEMA = {"type": "object",
+          "properties": {"severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                         "team": {"type": "string", "enum": ["payments", "hr", "it", "finance"]},
+                         "summary": {"type": "string"}},
+          "required": ["severity", "team", "summary"], "additionalProperties": False}
+
+
+def load_targets() -> dict:
+    return yaml.safe_load((ROOT / "targets.yaml").read_text())["targets"]
+
+
+def validate(content: str) -> tuple[dict | None, str | None]:
+    """Section 7: parse, then check against SCHEMA. Returns (object, None) or (None, error message)."""
+    s = content.strip()
+    if s.startswith("```"):
+        s = s.strip("`").removeprefix("json").strip()
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError as e:
+        return None, f"not valid JSON ({e.msg})"
+    if not isinstance(obj, dict):
+        return None, "not a JSON object"
+    if set(obj) != set(SCHEMA["required"]):
+        return None, f"keys must be exactly {sorted(SCHEMA['required'])}, got {sorted(obj)}"
+    p = SCHEMA["properties"]
+    for k in ("severity", "team"):
+        if obj[k] not in p[k]["enum"]:
+            return None, f"{k} must be one of {p[k]['enum']}"
+    if not isinstance(obj["summary"], str):
+        return None, "summary must be a string"
+    return obj, None
+
+
+def repair_messages(messages: list[dict], bad: str, error: str) -> list[dict]:
+    return messages + [{"role": "assistant", "content": bad},
+                       {"role": "user", "content": f"Your reply is invalid: {error}. Reply with JSON only, matching this "
+                                                   f"schema exactly: {json.dumps(SCHEMA)}"}]
+
+
+class Target:
+    def __init__(self, name: str, t: dict):
+        self.name, self.t = name, t
+        self.base, self.model = t["base_url"], t["model"]
+        self.extra = t.get("extra_body") or {}
+        self.http = httpx.Client(timeout=120)
+
+    def post(self, body: dict) -> dict:
+        body = {"model": self.model, "temperature": 0, "max_tokens": 400, **self.extra, **body}
+        r = self.http.post(f"{self.base}/chat/completions", json=body, headers=auth_headers(self.base))
+        r.raise_for_status()
+        return r.json()
+
+    def chat(self) -> dict:
+        t0 = time.perf_counter()
+        first = first_answer = None
+        text = []
+        body = {"model": self.model, "temperature": 0, "max_tokens": 400, "stream": True, **self.extra,
+                "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": LENA}]}
+        with self.http.stream("POST", f"{self.base}/chat/completions", json=body, headers=auth_headers(self.base)) as r:
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                    continue
+                for ch in json.loads(line[5:]).get("choices") or []:
+                    d = ch.get("delta") or {}
+                    rs, a = d.get("reasoning_content") or d.get("reasoning") or "", d.get("content") or ""
+                    now = time.perf_counter() - t0
+                    if (rs or a) and first is None:
+                        first = now
+                    if a and first_answer is None:
+                        first_answer = now
+                    text.append(a)
+        return {"ttft_s": first, "first_answer_s": first_answer, "e2e_s": time.perf_counter() - t0,
+                "answer": "".join(text).strip()[:200]}
+
+    def tools(self) -> dict:
+        r = self.post({"messages": [{"role": "system", "content": SYSTEM_TOOLS}, {"role": "user", "content": LENA_AGENT}],
+                       "tools": [TOOL], "tool_choice": "auto"})
+        m = r["choices"][0]["message"]
+        calls = [(tc["function"]["name"], tc["function"].get("arguments") or "{}") for tc in m.get("tool_calls") or []]
+        ok = False
+        for name, args in calls:
+            try:
+                ok = ok or (name == "lookup_leave_policy" and "german" in json.loads(args).get("country", "").lower())
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        return {"pass": ok, "calls": calls, "content": (m.get("content") or "")[:200]}
+
+    def json_check(self) -> dict:
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": PRIYA}]
+        r = self.post({"messages": msgs, "response_format": {"type": "json_schema", "json_schema": {
+            "name": "triage", "schema": SCHEMA, "strict": True}}})
+        content = r["choices"][0]["message"].get("content") or ""
+        obj, err = validate(content)
+        out = {"pass": obj is not None, "content": content[:200], "error": err}
+        if obj is None:                                   # validate-and-repair, one turn
+            r2 = self.post({"messages": repair_messages(msgs, content, err)})
+            c2 = r2["choices"][0]["message"].get("content") or ""
+            obj2, err2 = validate(c2)
+            out["repair"] = {"pass": obj2 is not None, "content": c2[:200], "error": err2}
+        return out
+
+
+def run_target(name: str, t: dict, reps: int) -> dict:
+    tg = Target(name, t)
+    res: dict = {"target": name, "base_url": t["base_url"], "model": t["model"], "kind": t.get("kind", ""),
+                 "when": time.strftime("%Y-%m-%d %H:%M:%S")}
+    tg.chat()                                             # warm-up, discarded
+    res["chat"] = [tg.chat() for _ in range(reps)]
+    res["tools"], res["json"] = [], []
+    for _ in range(reps):
+        for key, fn in (("tools", tg.tools), ("json", tg.json_check)):
+            try:
+                res[key].append(fn())
+            except Exception as e:  # noqa: BLE001 - reported, never hidden
+                res[key].append({"pass": False, "error": f"{type(e).__name__}: {str(e)[:200]}"})
+    return res
+
+
+def line(res: dict) -> str:
+    n = len(res["tools"])
+    tools = sum(x["pass"] for x in res["tools"])
+    js = sum(x["pass"] for x in res["json"])
+    rep = [x["repair"]["pass"] for x in res["json"] if "repair" in x]
+    s = f"{res['target']:<16} tools {tools}/{n}  json {js}/{n}"
+    if rep:
+        s += f" -> repair {sum(rep) + js}/{n}"
+    ttft = [c["ttft_s"] for c in res["chat"] if c["ttft_s"] is not None]
+    if ttft:
+        s += f"   chat TTFT p50 {1000 * statistics.median(ttft):.0f} ms"
+    if "nvidia.com" in res["base_url"]:
+        s += "  (shared hosted endpoint, includes network)"
+    return s
+
+
+def passed(res: dict) -> bool:
+    n = len(res["tools"])
+    tools = sum(x["pass"] for x in res["tools"])
+    js = sum(x["pass"] or (x.get("repair") or {}).get("pass", False) for x in res["json"])
+    return tools == n and js == n
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--targets", default="", help="comma-separated names from targets.yaml (default: all)")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out", default="results/portability.json")
+    a = ap.parse_args()
+    targets = load_targets()
+    names = a.targets.split(",") if a.targets else list(targets)
+    results, ok = [], True
+    for name in names:
+        t = targets[name]
+        if t.get("key_env") and not os.environ.get(t["key_env"]):
+            print(f"{name:<16} skipped: {t['key_env']} is not set")
+            continue
+        if not t.get("key_env"):
+            try:
+                httpx.get(t["base_url"].rsplit("/v1", 1)[0] + "/health", timeout=3)
+            except httpx.HTTPError:
+                print(f"{name:<16} skipped: no server at {t['base_url']} (make serve-local)")
+                continue
+        res = run_target(name, t, a.reps)
+        results.append(res)
+        ok = ok and passed(res)
+        print(line(res), flush=True)
+    p = ROOT / a.out
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(results, indent=1))
+    print(("PASS" if ok else "FAIL") + f": {len(results)} target(s), same client code, one base URL each")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,169 @@
+"""Graders for the two quality evals (pure functions; no model needed, so they are unit-tested).
+
+qa      Section 15's grounded Q&A: the v1 answer prompt (JSON + citations) and its five code graders:
+        json_schema, required_facts, numeric_tolerance (finance, +-0.1), citations_subset, required_citation.
+triage  Section 10's triage envelope (acme-triage-ft): valid JSON envelope, category, priority, team, policy id.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+
+ANSWER_V1 = """You are Acme's internal assistant.
+Answer the employee's question using ONLY the sources below. Cite the id of every source you use.
+If the sources do not contain the answer, say you don't know. Answer in the language of the question.
+Reply with JSON only: {"answer": "<your answer>", "citations": ["<source id>", ...]}"""
+
+
+def qa_messages(case):
+    src = "\n\n".join(f"[{d['id']}]\n{d['text']}" for d in case["context"])
+    msgs = [{"role": "system", "content": ANSWER_V1 + "\n\nSOURCES\n" + src}]
+    msgs += case["conversation"]
+    msgs.append({"role": "user", "content": case["question"]})
+    return msgs
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
+
+
+def parse_json(text):
+    """The first JSON object in a reply (code fences tolerated), or None. (Same as acme-triage-ft.)"""
+    s = _FENCE.sub("", text.strip())
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(s[start:i + 1])
+                except json.JSONDecodeError:
+                    return None
+                return obj if isinstance(obj, dict) else None
+    return None
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKC", s or "")
+    for a in ("‑", "‐", "–"):
+        s = s.replace(a, "-")
+    s = s.replace(" ", " ").replace(" ", " ")
+    return re.sub(r"\s+", " ", s).lower()
+
+
+def g_json_schema(obj):
+    """ANSWER_SCHEMA of Section 15: exactly {answer: non-empty str, citations: [str]}."""
+    return (isinstance(obj, dict) and set(obj) == {"answer", "citations"}
+            and isinstance(obj["answer"], str) and len(obj["answer"]) >= 1
+            and isinstance(obj["citations"], list) and all(isinstance(c, str) for c in obj["citations"]))
+
+
+def g_required_facts(answer, facts):
+    a = norm(answer)
+    return all(any(norm(alt) in a for alt in group) for group in facts)
+
+
+NUM = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def g_numeric(answer, facts, tol=0.1):
+    targets = [float(alt) for group in facts for alt in group if re.fullmatch(r"\d+(?:\.\d+)?", alt)]
+    if not targets:
+        return None
+    found = [float(x.replace(",", ".")) for x in NUM.findall(norm(answer))]
+    return all(any(abs(f - t) <= tol for f in found) for t in targets)
+
+
+def grade_qa(case, raw):
+    obj = parse_json(raw)
+    text = (obj or {}).get("answer") if isinstance((obj or {}).get("answer"), str) else raw
+    cited = (obj or {}).get("citations")
+    if not isinstance(cited, list):
+        cited = re.findall(r"\[([A-Za-z0-9#\-]+)\]", raw)
+    retrieved = [d["id"] for d in case["context"]]
+    return {
+        "json_schema": g_json_schema(obj),
+        "required_facts": g_required_facts(text, case["facts"]),
+        "numeric_tolerance": g_numeric(text, case["facts"]) if case["family"] == "finance" else None,
+        "citations_subset": set(map(str, cited)) <= set(retrieved),
+        "required_citation": set(case["citations"]) <= set(map(str, cited)),
+    }
+
+
+# ----------------------------------------------------------------------------- Section 10 triage
+SHORT = "You are Acme's help-desk triage assistant. Answer with the triage JSON envelope."
+CATEGORIES = ("network", "access", "endpoint", "payments", "security", "hr", "travel", "privacy")
+PRIORITIES = ("P1", "P2", "P3", "P4")
+TEAMS = ("IT-Network", "IT-Access", "IT-Endpoint", "Payments-OnCall", "Finance-Billing",
+         "Security-Ops", "HR-Ops", "Payroll", "Travel-Desk", "Privacy-Office")
+POLICY_IDS = {"END-HW-04", "END-SW-05", "HR-HB-05", "HR-HB-08", "HR-HB-14", "HR-PAY-07", "IAM-ACC-02",
+              "IAM-PW-01", "NET-OFFICE-01", "NET-VPN-03", "PAY-BILL-02", "PAY-RB-4012", "PRIV-15", "PRIV-17",
+              "PRIV-BR-33", "SEC-DEV-01", "SEC-PH-02", "TRV-01"}   # acme-triage-ft/policies/*.md
+KEYS = ("category", "priority", "team", "reply", "policy_refs")
+
+
+def triage_errors(obj):
+    """acme-triage-ft's triage.schema.validate (envelope rules), reimplemented without its imports."""
+    if obj is None:
+        return ["not a JSON object"]
+    errs = [f"missing {k}" for k in KEYS if k not in obj]
+    if obj.get("category") not in CATEGORIES:
+        errs.append("bad category")
+    if obj.get("priority") not in PRIORITIES:
+        errs.append("bad priority")
+    if obj.get("team") not in TEAMS:
+        errs.append("bad team")
+    reply = obj.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        errs.append("empty reply")
+    elif len(reply.split()) > 60:
+        errs.append("reply longer than 60 words")
+    refs = obj.get("policy_refs")
+    if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+        errs.append("policy_refs is not a list of strings")
+    elif any(r not in POLICY_IDS for r in refs):
+        errs.append("unknown policy id")
+    return errs
+
+
+def grade_triage(item, raw):
+    obj = parse_json(raw)
+    errs = triage_errors(obj)
+    o = obj or {}
+    refs = o.get("policy_refs") if isinstance(o.get("policy_refs"), list) else []
+    return {"valid": not errs, "errors": errs[:2],
+            "category": o.get("category") == item["category"],
+            "priority": o.get("priority") == item["priority"],
+            "team": o.get("team") == item["team"],
+            "policy": item["policy_refs"][0] in refs and "unknown policy id" not in errs,
+            "pred": {k: o.get(k) for k in ("category", "priority", "team", "policy_refs")}}
+
+
+
+
+def triage_messages(item):
+    return [{"role": "system", "content": SHORT}, {"role": "user", "content": f"Ticket: {item['ticket']}"}]
+
+
+QA_CHECKS = ("json_schema", "required_facts", "numeric_tolerance", "citations_subset", "required_citation")
+
+
+def qa_all_five(g: dict) -> bool:
+    """All five checks pass (numeric_tolerance is None = not applicable outside finance)."""
+    return all(g[k] is not False for k in QA_CHECKS)

@@ -1,0 +1,55 @@
+"""SIMULATED fault injection for the demo (clearly labelled as simulated in the video).
+
+Deterministic (hash of message index + attempt), so a rerun injects the same faults:
+- before a call: with probability p_429 the first transport try raises a simulated
+  429 Too Many Requests with "Retry-After: 1" (the real request is then made on the retry)
+- after a call: with probability p_corrupt the REAL model reply is corrupted in one of
+  three ways: wrapped in chatty text + a code fence, truncated mid-object, or given a
+  severity the schema doesn't allow.
+"""
+import hashlib
+import json
+import threading
+
+import httpx2
+import openai
+
+URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def u(*parts) -> float:
+    h = hashlib.sha256("|".join(map(str, parts)).encode()).digest()
+    return int.from_bytes(h[:8], "big") / 2**64
+
+
+class Faults:
+    def __init__(self, p_429=0.2, p_corrupt=0.3, seed="s07-v5"):
+        self.p_429, self.p_corrupt, self.seed = p_429, p_corrupt, seed
+        self.injected = {"429": 0, "chatty": 0, "truncated": 0, "bad_enum": 0}
+        self._lock = threading.Lock()
+
+    def _count(self, kind):
+        with self._lock:
+            self.injected[kind] += 1
+
+    def before_call(self, key, transport_try):
+        if transport_try == 1 and u(self.seed, "429", *key) < self.p_429:
+            self._count("429")
+            resp = httpx2.Response(429, headers={"retry-after": "1"}, request=httpx2.Request("POST", URL))
+            raise openai.RateLimitError("429 Too Many Requests (simulated)", response=resp, body=None)
+
+    def corrupt(self, key, raw):
+        if u(self.seed, "corrupt", *key) >= self.p_corrupt:
+            return raw, None
+        kind = ["chatty", "truncated", "bad_enum"][int(u(self.seed, "kind", *key) * 3)]
+        self._count(kind)
+        if kind == "chatty":
+            return f"Sure! Here's the JSON:\n```json\n{raw}\n```", kind
+        if kind == "truncated":
+            return raw[: max(1, len(raw) // 2)], kind
+        try:
+            obj = json.loads(raw)
+            obj["severity"] = "critical"
+            return json.dumps(obj), kind
+        except json.JSONDecodeError:
+            return raw, kind

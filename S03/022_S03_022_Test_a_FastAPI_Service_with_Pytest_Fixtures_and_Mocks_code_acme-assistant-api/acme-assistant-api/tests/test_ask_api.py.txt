@@ -1,0 +1,88 @@
+"""API tests for /v1/ask and /v2/ask with a FAKE LLM. We assert structure and behaviour
+(citations, status codes, what the model was shown), never the exact wording of an answer."""
+
+from sqlalchemy import select
+
+from app.db import Question
+from app.deps import get_llm
+from app.llm import LLMOverloaded, LLMTimeout
+from tests.conftest import LENA_QUESTION
+
+
+def test_lena_gets_a_cited_answer(client, as_user, fake_llm):
+    r = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert r.status_code == 200
+    assert {"doc_id": "hr-handbook-2026", "title": "HR Handbook 2026", "page": 14} in r.json()["citations"]
+    assert len(fake_llm.calls) == 1  # one LLM call per question
+
+
+def test_the_llm_sees_page_14(client, as_user, fake_llm):
+    client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    system, user = fake_llm.calls[0]
+    assert "[hr-handbook-2026 p.14]" in system["content"] and "Germany 16" in system["content"]
+    assert user == {"role": "user", "content": LENA_QUESTION}
+
+
+def test_the_question_is_recorded(client, db, as_user):
+    client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    rows = db.scalars(select(Question)).all()
+    assert [(q.document_id, q.asked_by) for q in rows] == [("hr-handbook-2026", "lena")]
+
+
+def test_finance_facts_never_reach_the_llm_for_alice(client, as_user, fake_llm):
+    r = client.post("/v1/ask", json={"question": "What was the Q3 operating margin?"}, headers=as_user("alice"))
+    assert r.status_code == 200 and r.json()["citations"] == []
+    assert "18.4" not in fake_llm.calls[0][0]["content"]  # no leak into the prompt
+
+
+def test_bob_gets_the_q3_report(client, as_user, fake_llm):
+    r = client.post("/v1/ask", json={"question": "What was the Q3 operating margin?"}, headers=as_user("bob"))
+    assert [c["doc_id"] for c in r.json()["citations"]] == ["finance-q3-report"]
+    assert "18.4" in fake_llm.calls[0][0]["content"]
+
+
+def test_llm_timeout_is_a_504_problem_with_our_request_id(client, as_user, fake_llm):
+    fake_llm.error = LLMTimeout("read timed out")
+    r = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena", **{"X-Request-ID": "req-504"}))
+    assert r.status_code == 504 and r.headers["content-type"] == "application/problem+json"
+    assert r.json()["request_id"] == "req-504" == r.headers["x-request-id"]
+
+
+def test_llm_busy_is_a_503_with_retry_after(client, as_user, fake_llm):
+    fake_llm.error = LLMOverloaded(retry_after=20)
+    r = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert r.status_code == 503 and r.headers["retry-after"] == "20"
+
+
+def test_a_crash_is_a_500_without_internals(client, as_user, fake_llm):
+    fake_llm.error = RuntimeError("sqlite3.OperationalError: password=hunter2")
+    r = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert r.status_code == 500 and "hunter2" not in r.text and "Traceback" not in r.text
+
+
+def test_without_a_key_ask_is_503(app, client, as_user):
+    del app.dependency_overrides[get_llm]  # back to the real dependency: no key in test settings
+    r = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert r.status_code == 503 and "NVIDIA_API_KEY" in r.json()["detail"]
+
+
+def test_alice_cannot_call_the_finance_endpoint(client, as_user):
+    assert client.get("/v1/finance/reports", headers=as_user("bob")).status_code == 200
+    r = client.get("/v1/finance/reports", headers=as_user("alice"))
+    assert r.status_code == 403 and r.json()["detail"] == "requires group 'finance'"
+
+
+def test_v2_returns_pages_and_usage_v1_is_deprecated(client, as_user):
+    v1 = client.post("/v1/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    v2 = client.post("/v2/ask", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert v2.json()["citations"][0] == {"doc_id": "hr-handbook-2026", "title": "HR Handbook 2026", "pages": [14]}
+    assert v2.json()["usage"] == {"tokens": 42}  # what the fake reported
+    assert v1.headers["deprecation"] == "@1791158400" and "sunset" in v1.headers
+    assert "deprecation" not in v2.headers
+
+
+def test_stream_sends_server_sent_events(client, as_user):
+    r = client.post("/v1/ask/stream", json={"question": LENA_QUESTION}, headers=as_user("lena"))
+    assert r.headers["content-type"].startswith("text/event-stream")
+    events = [line for line in r.text.splitlines() if line.startswith("data: ")]
+    assert events[0] == 'data: "In "' and events[-1] == "data: [DONE]"

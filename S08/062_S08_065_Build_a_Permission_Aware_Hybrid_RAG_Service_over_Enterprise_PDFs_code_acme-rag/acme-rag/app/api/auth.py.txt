@@ -1,0 +1,76 @@
+"""Who is asking: verify the token, then resolve groups from the directory on the server.
+
+The token only says who you are (`sub`). What you can read comes from the directory
+(users.yaml here, your identity provider in production), with nested groups expanded.
+Groups in a request body, or suggested by an LLM, are never used.
+"""
+
+from __future__ import annotations
+
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import jwt
+import yaml
+
+from app.config import settings
+from app.models import User
+
+ISSUER, AUDIENCE, ALG = "acme-rag-dev", "acme-rag", "HS256"
+
+
+class AuthError(Exception):
+    pass
+
+
+class Directory:
+    def __init__(self, data: dict) -> None:
+        self.users: dict[str, dict] = data.get("users", {})
+        self.groups: dict[str, dict] = data.get("groups", {}) or {}
+
+    @classmethod
+    def load(cls, path: Path) -> "Directory":
+        return cls(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+    def parents(self, group: str) -> list[str]:
+        return [g for g, spec in self.groups.items() if group in ((spec or {}).get("includes") or [])]
+
+    def resolve(self, username: str) -> User:
+        if username not in self.users:
+            raise AuthError("unknown user")
+        seen: set[str] = set()
+        stack = list(self.users[username].get("groups", []))
+        while stack:                                   # walk up: finance -> all-employees
+            g = stack.pop()
+            if g not in seen:
+                seen.add(g)
+                stack += self.parents(g)
+        return User(name=username, groups=tuple(sorted(seen)))
+
+
+@lru_cache(maxsize=1)
+def directory() -> Directory:
+    return Directory.load(settings.users_file)
+
+
+def _secret() -> str:
+    if len(settings.jwt_secret) < 32:
+        raise AuthError("JWT_SECRET is missing or shorter than 32 characters (see .env.example)")
+    return settings.jwt_secret
+
+
+def issue_token(username: str, ttl_s: int = 8 * 3600) -> str:
+    """Dev-only token issuer. In production your identity provider signs tokens."""
+    directory().resolve(username)                      # refuse unknown users
+    now = int(time.time())
+    return jwt.encode({"sub": username, "iss": ISSUER, "aud": AUDIENCE, "iat": now, "exp": now + ttl_s}, _secret(), algorithm=ALG)
+
+
+def verify_token(token: str) -> User:
+    try:
+        claims = jwt.decode(token, _secret(), algorithms=[ALG], audience=AUDIENCE, issuer=ISSUER,
+                            options={"require": ["sub", "exp", "iss", "aud"]})
+    except jwt.PyJWTError as e:
+        raise AuthError("invalid token") from e
+    return directory().resolve(str(claims["sub"]))

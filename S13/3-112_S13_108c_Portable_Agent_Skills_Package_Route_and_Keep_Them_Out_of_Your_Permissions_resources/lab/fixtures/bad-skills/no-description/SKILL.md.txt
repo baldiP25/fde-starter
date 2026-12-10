@@ -1,0 +1,6 @@
+---
+name: no-description
+metadata:
+  version: "0.1.0"
+---
+A skill without a description can never be routed to.

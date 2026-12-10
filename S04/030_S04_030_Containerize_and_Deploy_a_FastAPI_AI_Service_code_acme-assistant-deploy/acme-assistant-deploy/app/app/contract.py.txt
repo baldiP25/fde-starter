@@ -1,0 +1,50 @@
+"""The /v1 contract as an OpenAPI document: only /v1 paths and the schemas they reference.
+
+python scripts/export_openapi.py     writes openapi.v1.json (commit it; tests compare against it)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+
+SNAPSHOT = Path(__file__).resolve().parents[1] / "openapi.v1.json"
+
+
+def _refs(node: Any, found: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref", "")
+        if ref.startswith("#/components/schemas/"):
+            found.add(ref.rsplit("/", 1)[1])
+        for v in node.values():
+            _refs(v, found)
+    elif isinstance(node, list):
+        for v in node:
+            _refs(v, found)
+
+
+def v1_spec(app: FastAPI) -> dict[str, Any]:
+    spec = app.openapi()
+    paths = {p: v for p, v in spec["paths"].items() if p.startswith("/v1/")}
+    schemas = spec.get("components", {}).get("schemas", {})
+    names: set[str] = set()
+    _refs(paths, names)
+    while True:  # follow refs inside schemas too
+        more: set[str] = set()
+        _refs([schemas[n] for n in names], more)
+        if more <= names:
+            break
+        names |= more
+    return {
+        "openapi": spec["openapi"],
+        "info": {"title": "acme-assistant-api /v1", "version": "1"},
+        "paths": paths,
+        "components": {"schemas": {n: schemas[n] for n in sorted(names)}},
+    }
+
+
+def dumps(spec: dict[str, Any]) -> str:
+    return json.dumps(spec, indent=2, sort_keys=True) + "\n"

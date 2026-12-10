@@ -1,0 +1,34 @@
+"""Slack request signing (docs.slack.dev: "Verifying requests from Slack").
+
+basestring = "v0:" + X-Slack-Request-Timestamp + ":" + raw body
+signature  = "v0=" + hex(HMAC-SHA256(signing_secret, basestring))
+Compare in constant time; reject timestamps more than five minutes from local time.
+"""
+import hashlib
+import hmac
+import time
+
+WINDOW_S = 5 * 60
+
+
+def sign(secret: bytes, timestamp: str, body: bytes) -> str:
+    base = b"v0:" + timestamp.encode() + b":" + body
+    return "v0=" + hmac.new(secret, base, hashlib.sha256).hexdigest()
+
+
+def verify(secret: bytes, timestamp: str | None, signature: str | None, body: bytes,
+           now: float | None = None) -> tuple[bool, str]:
+    """Return (ok, reason). `body` must be the raw bytes, before any JSON/form parsing."""
+    if not timestamp or not signature:
+        return False, "missing signature headers"
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False, "bad timestamp"
+    now = time.time() if now is None else now
+    if abs(now - ts) > WINDOW_S:
+        return False, f"stale timestamp ({int(now - ts)} s old)"
+    expected = sign(secret, timestamp, body)
+    if not hmac.compare_digest(expected, signature):
+        return False, "signature mismatch"
+    return True, "ok"

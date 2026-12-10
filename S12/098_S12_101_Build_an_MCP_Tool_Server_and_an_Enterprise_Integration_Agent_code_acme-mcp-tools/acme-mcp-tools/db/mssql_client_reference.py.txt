@@ -1,0 +1,38 @@
+"""REFERENCE — not run in this course.
+
+SQL Server path of the Finance agent's read-only client, with pyodbc and Microsoft ODBC Driver 18
+for SQL Server (encryption is on by default since Driver 18). Placeholders are `?`.
+Hostnames are fictional.
+"""
+import os
+
+import pyodbc
+
+CONN_STR = (
+    "Driver={ODBC Driver 18 for SQL Server};"
+    "Server=tcp:refunds-db.acme.example,1433;Database=Refunds;"
+    "Uid=finance_ro;Pwd=" + os.environ["MSSQL_FINANCE_RO_PASSWORD"] + ";"
+    "Encrypt=yes;TrustServerCertificate=no;"      # TrustServerCertificate=yes only for a local dev box
+    "Connection Timeout=5;"
+)
+
+REFUNDS = """
+    SELECT TOP (?) region, COUNT(*) AS refunds, SUM(amount_eur) AS eur
+      FROM fin_views.v_refunds
+     WHERE error_code = ? AND day = ?
+     GROUP BY region
+     ORDER BY region"""
+
+
+def refunds(error_code: str, day: str, *, department: str, max_rows: int = 100):
+    cnxn = pyodbc.connect(CONN_STR, readonly=True)
+    try:
+        cnxn.timeout = 2                           # query timeout in seconds
+        cur = cnxn.cursor()
+        # Row-level security reads this; it comes from the verified user, never from the model.
+        cur.execute("EXEC sp_set_session_context @key = N'department', @value = ?, @read_only = 1", department)
+        cur.execute(REFUNDS, max_rows + 1, error_code, day)
+        rows = cur.fetchall()
+    finally:
+        cnxn.close()
+    return {"rows": rows[:max_rows], "truncated": len(rows) > max_rows}

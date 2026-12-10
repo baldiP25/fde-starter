@@ -1,0 +1,84 @@
+"""Acme's incident bot: the Slack Request URL side (our code, not a mock).
+
+POST /slack/events        verify signature -> url_verification | dedupe event_id -> queue -> 200 at once
+POST /slack/interactions  verify signature -> block_actions -> who clicked? -> decision
+A worker thread does the slow part after the ack: Jira ticket (idempotent), Slack thread reply
+(Block Kit), Teams card to Marco.
+"""
+import json
+import queue
+import threading
+import time
+import urllib.parse
+from datetime import date
+
+from server.integrations.httpkit import JSONHandler
+from server.integrations.messages import IncidentUpdate
+from server.integrations.signing import verify
+
+
+class BotHandler(JSONHandler):
+    def _verified(self, body: bytes) -> bool:
+        ok, why = verify(self.server.signing_secret, self.headers.get("X-Slack-Request-Timestamp"),
+                         self.headers.get("X-Slack-Signature"), body)
+        if not ok:
+            self.server.log(f"bot    401 rejected: {why}")
+            self.send_json(401, {"error": why})
+        return ok
+
+    def do_POST(self):
+        t0 = time.perf_counter()
+        body = self.raw_body()                      # raw bytes: verify BEFORE parsing
+        if not self._verified(body):
+            return
+        srv = self.server
+        if self.path == "/slack/events":
+            env = json.loads(body)
+            if env.get("type") == "url_verification":
+                return self.send_json(200, {"challenge": env["challenge"]})
+            eid = env.get("event_id")
+            with srv.lock:
+                dup = eid in srv.seen
+                srv.seen.add(eid)
+            if dup:
+                srv.log(f"bot    200 duplicate {eid} (retry {self.headers.get('X-Slack-Retry-Num')}) ignored")
+                return self.send_json(200, {"ok": True, "duplicate": True})
+            srv.jobs.put((eid, env["event"], time.perf_counter()))
+            srv.log(f"bot    200 ack {eid} in {(time.perf_counter() - t0) * 1000:.1f} ms; work queued")
+            return self.send_json(200, {"ok": True})
+        if self.path == "/slack/interactions":
+            payload = json.loads(urllib.parse.parse_qs(body.decode())["payload"][0])
+            act, user = payload["actions"][0], payload["user"]["id"]
+            code = act["value"]
+            allowed = user in srv.approvers.get(code, ())
+            decision = {"user": user, "action": act["action_id"], "code": code, "allowed": allowed}
+            srv.decisions.append(decision)
+            srv.log(f"bot    200 {act['action_id']} by {user}: {'APPROVED' if allowed else 'refused (not an approver)'}")
+            return self.send_json(200, {})
+        self.send_json(404, {"error": "not found"})
+
+
+def worker(srv):
+    while True:
+        eid, ev, queued = srv.jobs.get()
+        if eid is None:
+            return
+        # The user's text is untrusted input: it goes into typed fields, escaped, never into code paths.
+        u = IncidentUpdate(code="E-4012", service="payments-service", status="investigating", oncall="Priya",
+                           reported_by=ev["user"], report_text=ev["text"].split(">", 1)[-1].strip())
+        ticket = srv.jira.create_or_update_ticket(u, srv.day)
+        u = IncidentUpdate(**{**u.__dict__, "ticket_key": ticket["key"]})
+        srv.approvers[u.code] = set(u.approvers)
+        posted = srv.slack.post(ev["channel"], u, thread_ts=ev["ts"])
+        card = srv.teams.send_card("a:marco-chat", u)
+        srv.results.append({"event_id": eid, "ticket": ticket, "slack": posted, "teams": card,
+                            "done_ms": round((time.perf_counter() - queued) * 1000, 1)})
+        srv.log(f"worker {eid} done {srv.results[-1]['done_ms']} ms after the ack")
+        srv.jobs.task_done()
+
+
+def make_state(signing_secret: bytes, slack, jira, teams, log):
+    st = {"signing_secret": signing_secret, "slack": slack, "jira": jira, "teams": teams, "log": log,
+          "lock": threading.Lock(), "seen": set(), "jobs": queue.Queue(), "results": [], "decisions": [],
+          "approvers": {}, "day": date.today().isoformat()}
+    return st

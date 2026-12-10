@@ -1,0 +1,42 @@
+# Serving notes: KV-cache memory for a gpt-oss-20b-class deployment at Acme
+
+Section 6, Video 9. **An estimate from the formula and model-card values, not a benchmark.**
+Section 17 revisits it with real serving measurements.
+
+## The formula (checked on our own model)
+
+KV-cache bytes = 2 (K and V) × layers × KV heads × head dim × tokens × bytes per value × users
+
+`make profile-kv` measures the mini GPT's cache after a 256-token prefill and gets exactly the
+formula's bytes for MHA (8 KV heads), GQA (2) and MQA (1): 2,097,152 / 524,288 / 262,144 B in float32.
+
+## gpt-oss-20b inputs (model card arXiv:2508.10925 and the public `config.json`)
+
+- 24 layers; they alternate full attention and a banded window of 128 tokens, so 12 layers grow with
+  the context and 12 stay capped at 128 tokens
+- 64 query heads, 8 KV heads (grouped-query attention), head dim 64
+- checkpoint about 12.8 GiB (MoE weights in MXFP4), context up to 131,072 tokens
+
+## Estimates (`python scripts/kv_calc.py --model gpt-oss-20b ...`, bf16 unless noted)
+
+| Scenario | Tokens per sequence | Concurrent sequences | KV cache |
+|---|---:|---:|---:|
+| one RAG question (prompt + answer) | 4,096 | 1 | 0.10 GiB |
+| Acme peak, RAG questions | 4,096 | 64 | 6.19 GiB |
+| long incident threads (Priya) | 32,768 | 64 | 48.19 GiB |
+| same, FP8 KV cache | 32,768 | 64 | 24.09 GiB |
+| full context | 131,072 | 16 | 48.05 GiB |
+| for comparison: Llama 3 8B (32 full layers, 8 KV heads × 128) | 32,768 | 64 | 256.00 GiB |
+
+The concurrency (64) and the token budgets are planning assumptions for Acme, not measurements.
+
+## What this means for Acme
+
+1. Weights are fixed (about 12.8 GiB); the KV cache grows with tokens × users. At RAG-sized prompts
+   the cache is small; long threads at high concurrency make it the biggest item on the GPU.
+2. Keep prompts short: retrieve 2–5 passages instead of stuffing the handbook (Video 8). Halving the
+   tokens halves the cache.
+3. GQA and windowed layers are why gpt-oss-20b needs about a fifth of Llama 3 8B's cache per token
+   here; FP8 KV halves it again, if the serving stack supports it and the eval doesn't drop.
+4. Add headroom for activations, fragmentation and the serving framework; paged allocation
+   (PagedAttention, vLLM) reduces waste. Measure on the real stack before committing to hardware.

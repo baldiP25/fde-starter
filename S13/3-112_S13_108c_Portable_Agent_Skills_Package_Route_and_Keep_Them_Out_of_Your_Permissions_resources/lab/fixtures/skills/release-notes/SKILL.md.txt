@@ -1,0 +1,16 @@
+---
+name: release-notes
+description: Draft release notes or a changelog entry for an Acme service release from merged pull requests and commit messages. Use when someone asks for release notes, a changelog or a "what changed" summary for a version.
+license: CC-BY-4.0
+metadata:
+  author: acme-platform (synthetic)
+  version: "1.0.0"
+---
+
+# Release notes (Acme, synthetic)
+
+## Steps
+1. Ask for the version and the range of merged pull requests if they are not given.
+2. Group changes into Added, Changed, Fixed, Security. Drop internal-only refactors.
+3. Fill [the template](assets/template.md). One line per change, user-facing wording.
+4. Return the draft for a human to edit. Do not publish or tag anything.

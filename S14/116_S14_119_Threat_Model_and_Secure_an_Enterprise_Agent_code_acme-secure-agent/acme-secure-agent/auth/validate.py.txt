@@ -1,0 +1,59 @@
+"""Validate an Acme access token at the API (the resource server). Port of Section 14 Video 1's validate.py.
+
+Every check is explicit: signature (key from the issuer's JWKS, chosen by `kid`, cached for 300 s) with
+an allow-listed algorithm, issuer, audience, expiry / not-before with a 30 s clock skew, required
+claims, token type (RFC 9068 `at+jwt`) and scope. Anything else is rejected.
+
+    claims = validate(token)                                                  # the assistant API
+    claims = validate(token, audience="acme-finance", required_scope=None)    # a downstream service
+"""
+from __future__ import annotations
+
+import os
+
+import jwt
+from jwt import PyJWKClient
+
+ISSUER = os.environ.get("OIDC_ISSUER", "http://127.0.0.1:18480/acme")
+AUDIENCE = os.environ.get("API_AUDIENCE", "acme-assistant")   # this API, and only this API
+ALLOWED_ALGS = ["RS256"]                                       # never "none", never HS* with a public key
+REQUIRED = ["exp", "iat", "iss", "aud", "sub"]
+
+
+class _LazyJWKS:
+    """PyJWKClient against the issuer's JWKS, created on first use; keys cached for 300 s."""
+
+    def __init__(self) -> None:
+        self._client: PyJWKClient | None = None
+
+    def get_signing_key_from_jwt(self, token: str):
+        if self._client is None:
+            self._client = PyJWKClient(f"{ISSUER}/jwks.json", cache_keys=True, lifespan=300)
+        return self._client.get_signing_key_from_jwt(token)
+
+
+jwks = _LazyJWKS()
+
+
+class Rejected(Exception):
+    """The token is not acceptable. The message is the reason (safe to log, never the token)."""
+
+
+def validate(token: str, required_scope: str | None = "acme.ask", audience: str = AUDIENCE) -> dict:
+    try:
+        key = jwks.get_signing_key_from_jwt(token).key
+        claims = jwt.decode(
+            token, key,
+            algorithms=ALLOWED_ALGS,
+            audience=audience,
+            issuer=ISSUER,
+            leeway=30,
+            options={"require": REQUIRED},
+        )
+    except jwt.PyJWTError as e:
+        raise Rejected(type(e).__name__) from e
+    if jwt.get_unverified_header(token).get("typ", "").lower() not in ("at+jwt", "application/at+jwt"):
+        raise Rejected("not an access token (typ)")
+    if required_scope and required_scope not in claims.get("scope", "").split():
+        raise Rejected("insufficient_scope")
+    return claims

@@ -1,0 +1,46 @@
+"""The few data types everything else passes around."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Chunk:
+    chunk_id: str                 # "q3-report#p3#c1": document, page, position on the page
+    doc_id: str                   # "q3-report"
+    title: str                    # "Q3 2026 Finance Report"
+    page: int                     # 1-based PDF page
+    section_path: list[str]       # ["Profitability", "Operating margin"]
+    text: str                     # what gets embedded and indexed (breadcrumb + body)
+    content_hash: str             # sha256 of text: changes only when the text changes
+    allowed_groups: list[str]     # inherited from the document; [] = visible to nobody
+    bbox: list[float] = field(default_factory=list)   # [x0, y0, x1, y1] on the page, for highlights
+    score: float = 0.0            # set by retrieval (fused rank or reranker score)
+
+    def payload(self) -> dict:
+        return {
+            "chunk_id": self.chunk_id, "doc_id": self.doc_id, "title": self.title, "page": self.page,
+            "section_path": self.section_path, "text": self.text, "content_hash": self.content_hash,
+            "allowed_groups": self.allowed_groups, "bbox": self.bbox,
+        }
+
+    @classmethod
+    def from_payload(cls, p: dict, score: float = 0.0) -> "Chunk":
+        return cls(p["chunk_id"], p["doc_id"], p["title"], p["page"], list(p["section_path"]), p["text"],
+                   p["content_hash"], list(p["allowed_groups"]), list(p.get("bbox") or []), score)
+
+
+@dataclass(frozen=True)
+class User:
+    name: str
+    groups: tuple[str, ...]       # resolved on the server, nested groups expanded
+
+
+@dataclass(frozen=True)
+class Citation:
+    id: str                       # "S1"
+    title: str
+    page: int
+    url: str
+    chunk_id: str = ""

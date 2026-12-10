@@ -1,0 +1,90 @@
+"""make train: LoRA SFT with MLX-LM, using train/lora_config.yaml.
+
+Runs `python -m mlx_lm lora -c <config>`, shows its log as it trains, saves the log to
+reports/train_log.txt and draws reports/loss_curve.png (train and validation loss).
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+from triage.config import ADAPTERS, CACHE, REPORTS, ROOT, SFT, settings
+
+# mlx-lm's log rows (after removing colour codes): "    10    1.234 ▼    1,850    12.3k" and "    25    val 0.912    3.10s"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+TRAIN = re.compile(r"^\s*(\d+)\s+([\d.]+) [▼▲]", re.M)
+VAL = re.compile(r"^\s*(\d+)\s+val ([\d.]+)", re.M)
+
+
+def main() -> int:
+    if not (SFT / "train.jsonl").exists():
+        sys.exit("no data/sft/train.jsonl - run `make data` first")
+    cfg = yaml.safe_load((ROOT / "train" / "lora_config.yaml").read_text())
+    cfg["model"] = settings().base_model
+    cfg["adapter_path"] = str(ADAPTERS.relative_to(ROOT))
+    CACHE.mkdir(exist_ok=True)
+    run_cfg = CACHE / "lora_config.run.yaml"
+    run_cfg.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    n_train = sum(1 for _ in (SFT / "train.jsonl").open())
+    n_valid = sum(1 for _ in (SFT / "valid.jsonl").open())
+    lp = cfg["lora_parameters"]
+    print(f"base model {cfg['model']}   train {n_train}  valid {n_valid}   LoRA r={lp['rank']} "
+          f"scale={lp['scale']} all-linear   lr {cfg['learning_rate']} cosine   {cfg['iters']} iters x "
+          f"batch {cfg['batch_size']}", flush=True)
+    REPORTS.mkdir(exist_ok=True)
+    log = []
+    t0 = time.time()
+    proc = subprocess.Popen([sys.executable, "-m", "mlx_lm", "lora", "-c", str(run_cfg)], cwd=ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                            env={**os.environ, "TOKENIZERS_PARALLELISM": "false", "PYTHONUNBUFFERED": "1"})
+    assert proc.stdout
+    for line in proc.stdout:
+        log.append(line)
+        if line.strip() and not line.startswith(("Fetching", "Loading pretrained")):
+            print(line, end="", flush=True)
+    code = proc.wait()
+    (REPORTS / "train_log.txt").write_text("".join(log))
+    if code:
+        return code
+    plain = ANSI.sub("", "".join(log))
+    train = [(int(i), float(v)) for i, v in TRAIN.findall(plain)]
+    val = [(int(i), float(v)) for i, v in VAL.findall(plain)]
+    plot(train, val)
+    size = sum(f.stat().st_size for f in ADAPTERS.glob("adapters.safetensors")) / 1e6
+    best = min(val, key=lambda x: x[1]) if val else (0, float("nan"))
+    print(f"\ndone in {(time.time() - t0) / 60:.1f} min   val loss {val[0][1]:.3f} -> {val[-1][1]:.3f} "
+          f"(best {best[1]:.3f} at iter {best[0]})")
+    print(f"adapter: {ADAPTERS.relative_to(ROOT)}/adapters.safetensors ({size:.0f} MB)   "
+          f"curve: reports/loss_curve.png")
+    return 0
+
+
+def plot(train: list[tuple[int, float]], val: list[tuple[int, float]]) -> None:
+    os.environ.setdefault("MPLCONFIGDIR", str(CACHE / "mpl"))
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
+    if train:
+        ax.plot(*zip(*train), label="train loss", color="#2DD4BF", lw=2)
+    if val:
+        ax.plot(*zip(*val), "o-", label="validation loss", color="#F59E0B", lw=2)
+    ax.set_xlabel("iteration")
+    ax.set_ylabel("cross-entropy (assistant tokens)")
+    ax.set_title("LoRA SFT, Acme triage")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(REPORTS / "loss_curve.png")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

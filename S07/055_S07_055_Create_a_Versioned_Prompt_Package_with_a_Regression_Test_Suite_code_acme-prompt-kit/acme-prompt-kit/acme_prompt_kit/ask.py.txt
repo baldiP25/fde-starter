@@ -1,0 +1,29 @@
+"""Serve one golden case the way the assistant API does: through routes.yaml and the router.
+
+    python -m acme_prompt_kit.ask lena
+Prints the router's JSON log line (prompt version, route, model, path, latency, tokens) and the answer.
+"""
+from __future__ import annotations
+
+import argparse
+
+from . import router
+from .render import case_documents, load_golden
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case")
+    a = ap.parse_args()
+    g = load_golden("answer_with_citations")
+    c = next((c for c in g["cases"] if c["id"] == a.case), None)
+    if c is None:
+        raise SystemExit(f"unknown case {a.case!r}")
+    print(f"Q ({c['id']}): {c['question']}")
+    rec = router.answer("answer_with_citations",
+                        {"question": c["question"], "documents": case_documents(g, c), "today": g["today"]})
+    print(rec["raw"])
+
+
+if __name__ == "__main__":
+    main()

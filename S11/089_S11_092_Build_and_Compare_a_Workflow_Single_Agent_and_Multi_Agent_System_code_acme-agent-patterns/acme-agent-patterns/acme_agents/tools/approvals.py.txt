@@ -1,0 +1,42 @@
+"""Irreversible tools need a human (Section 11, Video 6; the approval UI is Section 13, Video 8).
+
+page_team only ever returns pending_approval + dry_run + a preview + an approval_id (a hash of the
+tool name and the exact arguments). approve(approval_id, approver) is called by the human channel,
+never by the model, and returns a one-time token bound to that hash: changed arguments stay pending.
+"""
+from __future__ import annotations
+
+import hashlib
+
+from pydantic import BaseModel, Field
+
+from acme_agents import data
+from acme_agents.tools.incident import Service
+from acme_agents.tools.registry import Session, Strict, ok, tool
+
+
+class PageTeamArgs(Strict):
+    service: Service
+    reason: str = Field(min_length=10, max_length=300)
+
+
+@tool(safety="irreversible")
+def page_team(args: PageTeamArgs, ctx: Session) -> dict:
+    """Page (phone-call) the on-call engineer of a service. Irreversible: it wakes a person up. You only get a preview back; a human must approve it before anyone is paged."""
+    who = data.oncall()[args.service]["oncall"]
+    ctx.paged.append({"service": args.service, "who": who, "reason": args.reason})
+    return ok(paged=who, service=args.service)
+
+
+def preview(name: str, args: BaseModel) -> str:
+    if name == "page_team":
+        return f"Would page {data.oncall()[args.service]['oncall']} ({args.service}): {args.reason}"
+    return f"Would run {name}({args.model_dump()})"
+
+
+def approve(ctx: Session, approval_id: str, approver: str) -> str:
+    """Called by the human approval channel, never by the model. A one-time token bound to the args hash."""
+    token = hashlib.sha256(f"{approval_id}:{approver}".encode()).hexdigest()[:12]
+    ctx.approvals[token] = approval_id
+    ctx.audit.append({"user": approver, "tool": "approve", "approval_id": approval_id})
+    return token

@@ -1,0 +1,23 @@
+"""Finance's OWN directory: verified user -> groups and data department.
+
+Owned by Bob's team, not by the caller. The Finance agent's policy (who may use which skill) and
+the database's row-level security (app.department) both read from here, keyed on the token's
+verified subject: never on anything the message or a model says. Fictional users.
+"""
+
+DIRECTORY = {
+    "bob": {"groups": {"finance"}, "department": "finance"},
+    # Managers may ask for an incident's revenue impact, so Finance maps them to its data department;
+    # the agent's skill policy still keeps operating_margin to the finance group.
+    "marco": {"groups": {"payments-eng", "managers"}, "department": "finance"},
+    "priya": {"groups": {"payments-eng"}, "department": "payments-eng"},
+    "alice": {"groups": {"all-employees"}, "department": "all-employees"},
+}
+
+
+def groups(user: str) -> set[str]:
+    return DIRECTORY.get(user, {}).get("groups", set())
+
+
+def department(user: str) -> str | None:
+    return DIRECTORY.get(user, {}).get("department")

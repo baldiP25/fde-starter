@@ -1,0 +1,70 @@
+"""Code verifier for extract_incident 1.x severity records (runbook RB-7, Section 7 Video 3).
+
+check(record, message, reported) -> list of failed checks ([] = verified).
+It never looks at the expected answer: it only checks that the record is consistent with the
+message (numbers and names must appear in it) and with RB-7 (arithmetic and table lookups).
+recompute(record, reported) lets code apply the table to the model's extracted facts.
+"""
+from __future__ import annotations
+
+REGION = {"Berlin": "EU", "Frankfurt": "EU", "Dublin": "EU", "Virginia": "US", "Ohio": "US",
+          "Singapore": "APAC", "Tokyo": "APAC"}
+IMPACT = {"none": 0, "degraded": 1, "blocked": 2, "data": 3}
+FIELDS = ("impact", "start", "duration_min", "sites", "score", "severity")
+
+
+def minutes(start: str, reported: str) -> int:
+    h1, m1 = map(int, start.split(":"))
+    h2, m2 = map(int, reported.split(":"))
+    return ((h2 * 60 + m2) - (h1 * 60 + m1)) % (24 * 60)
+
+
+def rule_severity(impact: str, duration_min: int, sites: list[str]) -> str:
+    if impact == "none":
+        return "SEV-4"
+    d = 0 if duration_min < 15 else (1 if duration_min < 60 else 2)
+    r = 1 if len({REGION[s] for s in sites}) >= 2 else 0
+    score = IMPACT[impact] + d + r
+    return "SEV-1" if score >= 5 else "SEV-2" if score >= 3 else "SEV-3" if score == 2 else "SEV-4"
+
+
+def check(rec, message: str, reported: str) -> list[str]:
+    if not isinstance(rec, dict):
+        return ["not JSON"]
+    missing = [f for f in FIELDS if f not in rec]
+    if missing:
+        return ["missing " + ",".join(missing)]
+    if rec["impact"] not in IMPACT:
+        return [f"unknown impact {rec['impact']!r}"]
+    fails = []
+    sites = rec["sites"] if isinstance(rec["sites"], list) else []
+    # numbers and names must appear in the context
+    if str(rec["start"]) not in message:
+        fails.append("start time not in message")
+    for s in sites:
+        if s not in REGION or s not in message:
+            fails.append(f"site {s!r} not in message/runbook")
+    if fails:
+        return fails
+    # arithmetic and table lookups, recomputed by code
+    try:
+        dur = minutes(str(rec["start"]), reported)
+    except ValueError:
+        return ["bad start time"]
+    if rec["duration_min"] != dur:
+        fails.append(f"duration {rec['duration_min']} != {dur}")
+    if rec["impact"] != "none":
+        d = 0 if dur < 15 else (1 if dur < 60 else 2)
+        r = 1 if len({REGION[s] for s in sites}) >= 2 else 0
+        if rec["score"] != IMPACT[rec["impact"]] + d + r:
+            fails.append("score does not add up")
+    if rec["severity"] != rule_severity(rec["impact"], dur, sites):
+        fails.append("severity does not follow RB-7")
+    return fails
+
+
+def recompute(rec, reported: str) -> str | None:
+    try:
+        return rule_severity(rec["impact"], minutes(str(rec["start"]), reported), rec["sites"])
+    except Exception:  # noqa: BLE001 - any malformed record: nothing to recompute
+        return None

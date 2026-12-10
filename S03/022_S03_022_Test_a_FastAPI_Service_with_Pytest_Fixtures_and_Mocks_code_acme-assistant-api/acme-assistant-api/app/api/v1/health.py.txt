@@ -1,0 +1,25 @@
+from fastapi import APIRouter, Request, Response
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.db import Document
+
+router = APIRouter(tags=["health"])
+
+
+@router.get("/healthz", summary="Liveness: the process is up")
+def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@router.get("/readyz", summary="Readiness: able to serve traffic")
+def readyz(request: Request, response: Response) -> dict[str, str]:
+    try:
+        with request.app.state.sessionmaker() as db:
+            n = db.scalar(select(func.count()).select_from(Document))
+    except SQLAlchemyError:
+        n = None
+    if not n:
+        response.status_code = 503
+        return {"status": "not ready", "reason": "database missing or empty: run make db"}
+    return {"status": "ready"}

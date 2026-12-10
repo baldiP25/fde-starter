@@ -1,0 +1,67 @@
+"""GIVEN: a tiny softmax-regression router (one linear layer + softmax + cross-entropy + L2), NumPy only.
+
+It uses YOUR stable functions from stable.py, and gives you two backward passes:
+  loss_and_grad              the correct one
+  loss_and_grad_planted_bug  a realistic bug: the L2 term's gradient forgets its factor 2
+Your gradient checker (gradcheck.py) must tell them apart. Parameters travel as one flat float64 vector.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .stable import cross_entropy_from_logits, stable_softmax
+
+
+def unpack(theta, d: int, k: int):
+    return theta[: d * k].reshape(d, k), theta[d * k:]
+
+
+def init_params(d: int, k: int, seed: int, scale: float = 0.01, dtype=np.float64):
+    rng = np.random.default_rng(seed)
+    return np.concatenate([rng.normal(0.0, scale, d * k), np.zeros(k)]).astype(dtype)
+
+
+def loss(theta, X, y, k: int, lam: float):
+    W, b = unpack(theta, X.shape[1], k)
+    return cross_entropy_from_logits(X @ W + b, y) + lam * np.sum(W * W)
+
+
+def loss_and_grad(theta, X, y, k: int, lam: float):
+    W, b = unpack(theta, X.shape[1], k)
+    n = X.shape[0]
+    p = stable_softmax(X @ W + b, axis=1)
+    p[np.arange(n), y] -= 1.0                 # softmax + cross-entropy: dL/dlogits = (p - onehot) / N
+    dlogits = p / n
+    dW = X.T @ dlogits + 2.0 * lam * W
+    db = dlogits.sum(axis=0)
+    return loss(theta, X, y, k, lam), np.concatenate([dW.ravel(), db])
+
+
+def loss_and_grad_planted_bug(theta, X, y, k: int, lam: float):
+    W, b = unpack(theta, X.shape[1], k)
+    n = X.shape[0]
+    p = stable_softmax(X @ W + b, axis=1)
+    p[np.arange(n), y] -= 1.0
+    dlogits = p / n
+    dW = X.T @ dlogits + lam * W              # BUG (planted): d/dW of lam*||W||^2 is 2*lam*W
+    db = dlogits.sum(axis=0)
+    return loss(theta, X, y, k, lam), np.concatenate([dW.ravel(), db])
+
+
+def train(X, y, k: int, seed: int, epochs: int = 20, lr: float = 0.5, lam: float = 1e-3, batch: int = 64):
+    """Mini-batch SGD. The seed sets the initial weights AND the shuffling order."""
+    rng = np.random.default_rng(seed)
+    theta = init_params(X.shape[1], k, seed)
+    for _ in range(epochs):
+        order = rng.permutation(len(y))
+        for s in range(0, len(y), batch):
+            idx = order[s:s + batch]
+            _, g = loss_and_grad(theta, X[idx], y[idx], k, lam)
+            theta -= lr * g
+    return theta
+
+
+def predict(theta, X, k: int):
+    W, b = unpack(theta, X.shape[1], k)
+    return np.argmax(X @ W + b, axis=1)

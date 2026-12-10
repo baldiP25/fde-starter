@@ -1,0 +1,412 @@
+"""The SIMULATED serving stack and the release drill (GIVEN - complete; it calls your modules).
+
+    router:  flag -> version · shadow copy · budget admission per attempt · retry policy per endpoint
+             · cost ledger for every attempt
+    plan:    shadow phase -> shadow gate -> canary ramp with a decision every check_every_s
+             -> on halt: flag rollback -> recovery verification until every check passes
+
+Everything runs on a discrete-event SIMULATED clock (seconds since the start of the drill). No sleeping, no
+threads, no network: a 40-minute drill runs in about a second of wall-clock time, and the same seed always
+gives the same result.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .budget import BudgetGuard
+from .canary import ArmStats, CanaryConfig, decide
+from .flags import Flag, FlagStore
+from .ledger import CostLedger, SHADOW_ACCOUNT
+from .provider import FakeProvider, Fault, Version
+from .recovery import RecoveryConfig, RecoveryInputs, verify
+from .retry import make_policy
+from .shadow import Pair, compare
+from .traffic import Request, generate
+
+BUCKET_S = 30.0
+
+
+def load_json(path: str | Path) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def fmt_t(t: float) -> str:
+    """Simulated time as mm:ss."""
+    t = max(0.0, t)
+    return f"{int(t // 60):02d}:{int(t % 60):02d}"
+
+
+@dataclass
+class DrillResult:
+    scenario: str
+    seed: int
+    retry: str
+    events: list[dict] = field(default_factory=list)
+    shadow: dict | None = None
+    shadow_gate: dict | None = None
+    halted_at: float | None = None
+    halt_rule: str = ""
+    halt_detail: str = ""
+    rollback_at: float | None = None
+    recovered_at: float | None = None
+    recovery_checks: list[dict] = field(default_factory=list)
+    final_percent: float = 0.0
+    ledger: dict = field(default_factory=dict)
+    invoice_eur: float = 0.0
+    ledger_reconciled: bool = False
+    denied: dict = field(default_factory=dict)
+    throttled: dict = field(default_factory=dict)
+    provider_kinds: dict = field(default_factory=dict)
+    exposure: dict = field(default_factory=dict)
+    buckets: list[dict] = field(default_factory=list)
+    requests: int = 0
+    over_cap: list[str] = field(default_factory=list)
+
+    def to_json(self) -> dict:
+        return {k: v for k, v in self.__dict__.items()}
+
+
+class Drill:
+    def __init__(self, scenario: dict, tenants: dict, prices: dict, retry: str = "budgeted", seed: int | None = None,
+                 faults: bool = True, candidate_overrides: dict | None = None):
+        self.sc = scenario
+        self.seed = scenario["seed"] if seed is None else seed
+        self.retry_name = retry
+        vers = {}
+        for name, v in scenario["versions"].items():
+            v = dict(v, **(candidate_overrides or {})) if name == scenario["flag"]["candidate"] else v
+            vers[name] = Version(name, v["model"], v["prompt"], v["median_s"], v["sigma"], v["quality"],
+                                 v.get("server_error", 0.0), v.get("reject_rate", 0.0))
+        pc = scenario["provider"]
+        self.provider = FakeProvider(
+            vers, dict(pc["endpoint_concurrency"]), pc["account_concurrency"], prices["models"],
+            [Fault(**f) for f in scenario.get("faults", [])] if faults else [], self.seed,
+            pc.get("server_max_s", 30.0), pc.get("overload_retry_after_s", 1.0))
+        self.ledger = CostLedger(prices["models"], {k: v.model for k, v in vers.items()})
+        self.budget = BudgetGuard({t["id"]: t["hourly_cap_eur"] for t in tenants["tenants"] if "hourly_cap_eur" in t},
+                                  self.ledger, tenants.get("soft_ratio", 0.8), tenants.get("budget_window_s", 3600))
+        f = scenario["flag"]
+        self.flags = FlagStore()
+        self.flag = self.flags.add(Flag(f["name"], f["control"], f["candidate"]))
+        self.policies = {v: make_policy(retry, seed=self.seed * 31 + i) for i, v in enumerate(sorted(vers))}
+        self.requests = generate(tenants["tenants"], scenario["duration_s"], self.seed,
+                                 tenants.get("users_per_tenant", 200))
+        self.deadline_s = scenario["deadline_s"]
+        self.timeout_s = scenario["attempt_timeout_s"]
+        d = scenario["decision"]
+        self.ccfg = CanaryConfig(d["alpha"], d["min_sample"], d["guard_min_n"], d["max_amplification"],
+                                 d["burn_bad_rate"], d.get("min_bad_events", 0))
+        r = scenario["recovery"]
+        self.rcfg = RecoveryConfig(scenario["slo"]["good_rate"], r["min_n"], r["max_amplification"])
+        self.res = DrillResult(scenario.get("name", ""), self.seed, retry)
+        self.heap: list = []
+        self.seq = 0
+        # finished requests, in t_end order (the event loop is monotone in time)
+        self.f_t: list[float] = []
+        self.f_rows: list[tuple[float, str, bool, int, float]] = []   # (t_end, version, bad, attempts, t_arrival)
+        self.pending_pairs: dict[int, dict] = {}
+        self.pairs: list[Pair] = []
+        self.canary_on = False
+        self.step_i = 0
+        self.step_start = 0.0
+        self.candidate_after_rb = 0
+        self.buckets: dict[int, dict] = {}
+
+    # ---------------------------------------------------------------- event plumbing
+    def push(self, t: float, kind: str, payload=None) -> None:
+        self.seq += 1
+        heapq.heappush(self.heap, (t, self.seq, kind, payload))
+
+    def event(self, t: float, what: str, detail: str = "") -> None:
+        self.res.events.append({"t": round(t, 3), "what": what, "detail": detail})
+
+    def bucket(self, t: float) -> dict:
+        i = int(t // BUCKET_S)
+        b = self.buckets.get(i)
+        if b is None:
+            b = self.buckets[i] = {"t": i * BUCKET_S, "attempts": {}, "kinds": {}, "finished": {}, "bad": {},
+                                   "in_flight_max": {}, "percent": 0.0}
+        return b
+
+    @staticmethod
+    def inc(d: dict, k: str, n: int = 1) -> None:
+        d[k] = d.get(k, 0) + n
+
+    # ---------------------------------------------------------------- run
+    def run(self) -> DrillResult:
+        p = self.sc["plan"]
+        for r in self.requests:
+            self.push(r.t, "arrive", r)
+        sh = p.get("shadow")
+        if sh:
+            self.push(sh["start_s"], "shadow_on", sh)
+            self.push(sh["end_s"], "shadow_off", sh)
+        self.push(p["canary"]["start_s"], "canary_start", None)
+        for f in self.provider.faults:
+            parts = [f"{f.timeout_rate:.0%} of attempts hang" if f.timeout_rate else "",
+                     f"{f.error_rate:.0%} fail fast (5xx)" if f.error_rate else "",
+                     f"+{f.extra_latency_s:g} s latency" if f.extra_latency_s else ""]
+            self.push(f.start_s, "note", f"FAULT injected on {f.endpoint} endpoint: "
+                                         + ", ".join(x for x in parts if x) + f" (until {fmt_t(f.end_s)})")
+            self.push(f.end_s, "note", f"fault on {f.endpoint} ends")
+        while self.heap:
+            t, _, kind, payload = heapq.heappop(self.heap)
+            getattr(self, "on_" + kind)(t, payload)
+        return self.finish()
+
+    # ---------------------------------------------------------------- router
+    def on_arrive(self, t: float, req: Request) -> None:
+        version = self.flags.variant(self.flag.name, req.user)
+        req.version = version
+        if self.res.rollback_at is not None and version == self.flag.candidate:
+            self.candidate_after_rb += 1
+        if version == self.flag.control and self.flags.shadow_copy(self.flag.name, str(req.id)):
+            self.start_shadow(t, req)
+        self.push(t, "attempt", (req, 1))
+
+    def on_attempt(self, t: float, payload) -> None:
+        req, n = payload
+        est = self.provider.price(req.version, req.tokens_in, req.tokens_out)
+        adm = self.budget.admit(req.tenant, req.kind, est, t)
+        if adm.decision != "allow":
+            if n == 1:
+                self.finalize(t, req, "denied", f"{adm.decision}: {adm.reason}")
+            else:
+                self.finalize(t, req, "bad", f"retry {adm.decision}: {adm.reason}")
+            return
+        policy = self.policies[req.version]
+        if n == 1:
+            policy.on_request()
+        req.attempts += 1
+        res = self.provider.start(req.id, req.version, n, t, req.tokens_in, req.tokens_out, req.difficulty,
+                                  self.timeout_s)
+        b = self.bucket(t)
+        self.inc(b["attempts"], req.version)
+        self.inc(b["kinds"], f"{req.version}:{res.kind}")
+        b["in_flight_max"][req.version] = max(b["in_flight_max"].get(req.version, 0),
+                                              self.provider.in_flight[req.version])
+        if res.kind not in ("overloaded", "rejected"):
+            self.push(t + res.server_s, "release", req.version)
+        self.push(t + res.client_s, "done", (req, n, res, est))
+
+    def on_done(self, t: float, payload) -> None:
+        req, n, res, est = payload
+        self.provider.bill(res)
+        self.ledger.record_attempt(req.tenant, req.version, res.kind, res.billed_in, res.billed_out, t, retry=n > 1)
+        self.budget.settle(req.tenant, est)
+        if res.kind == "ok":
+            good = (t - req.t) <= self.deadline_s
+            req.correct = res.correct
+            self.finalize(t, req, "good" if good else "bad", "" if good else "late")
+            return
+        d = self.policies[req.version].on_failure(n, res.kind, t, req.t + self.deadline_s, res.retry_after_s)
+        if d.retry:
+            req.retries += 1
+            self.push(t + d.delay_s, "attempt", (req, n + 1))
+        else:
+            self.finalize(t, req, "bad", f"{res.kind}; {d.reason}")
+
+    def on_release(self, t: float, endpoint: str) -> None:
+        self.provider.release(endpoint)
+
+    def finalize(self, t: float, req: Request, status: str, reason: str) -> None:
+        req.status, req.reason, req.t_end = status, reason, t
+        if status != "denied":
+            self.ledger.record_outcome(req.tenant, status == "good")
+            self.f_t.append(t)
+            self.f_rows.append((t, req.version, status == "bad", req.attempts, req.t))
+            b = self.bucket(t)
+            self.inc(b["finished"], req.version)
+            if status == "bad":
+                self.inc(b["bad"], req.version)
+        pp = self.pending_pairs.get(req.id)
+        if pp is not None:
+            pp["control"] = req
+            self.maybe_pair(req.id)
+
+    # ---------------------------------------------------------------- shadow
+    def start_shadow(self, t: float, req: Request) -> None:
+        cand = self.flag.candidate
+        res = self.provider.start(req.id, cand, 1, t, req.tokens_in, req.tokens_out, req.difficulty, self.timeout_s)
+        self.inc(self.bucket(t)["attempts"], cand + ":shadow")
+        if res.kind not in ("overloaded", "rejected"):
+            self.push(t + res.server_s, "release", cand)
+        self.pending_pairs[req.id] = {"control": None, "shadow": None, "t": t}
+        self.push(t + res.client_s, "shadow_done", (req, res))
+
+    def on_shadow_done(self, t: float, payload) -> None:
+        req, res = payload
+        self.provider.bill(res)
+        cost = self.ledger.record_attempt(req.tenant, self.flag.candidate, res.kind, res.billed_in, res.billed_out, t,
+                                          shadow=True)
+        self.pending_pairs[req.id]["shadow"] = (res, t, cost)
+        self.maybe_pair(req.id)
+
+    def maybe_pair(self, rid: int) -> None:
+        pp = self.pending_pairs[rid]
+        if pp["control"] is None or pp["shadow"] is None:
+            return
+        req, (res, t_s, cost) = pp["control"], pp["shadow"]
+        self.pairs.append(Pair(rid, req.version, req.status == "good", req.correct, req.t_end - req.t, res.kind,
+                               res.correct, t_s - pp["t"], cost))
+        del self.pending_pairs[rid]
+
+    def on_shadow_on(self, t: float, sh: dict) -> None:
+        self.flags.set_shadow(self.flag.name, True, sh["share"], t)
+        self.event(t, "shadow on", f"{self.flag.candidate} gets a copy of {sh['share']:.0%} of requests; "
+                                   f"users always get {self.flag.control}")
+
+    def on_shadow_off(self, t: float, sh: dict) -> None:
+        self.flags.set_shadow(self.flag.name, False, 0.0, t)
+        rep = compare(self.pairs, self.flag.candidate)
+        self.res.shadow = rep.__dict__
+        g = self.sc["plan"].get("shadow_gate", {})
+        reasons = []
+        if rep.user_impact != 0:
+            reasons.append("users saw shadow answers")
+        if rep.shadow_ok_rate < g.get("min_ok_rate", 0.0):
+            reasons.append(f"shadow ok {rep.shadow_ok_rate:.1%} < {g.get('min_ok_rate', 0):.1%}")
+        if rep.shadow_correct_rate < rep.control_correct_rate - g.get("max_quality_drop", 1.0):
+            reasons.append("quality drop")
+        self.res.shadow_gate = {"pass": not reasons, "reasons": reasons}
+        self.event(t, "shadow report",
+                   f"{rep.pairs} pairs · user impact {rep.user_impact} · control good {rep.control_good_rate:.1%} · "
+                   f"shadow ok {rep.shadow_ok_rate:.1%} · correct {rep.control_correct_rate:.1%} vs "
+                   f"{rep.shadow_correct_rate:.1%} (agree {rep.agreement:.1%}) · p95 {rep.control_p95_s:.1f}s vs "
+                   f"{rep.shadow_p95_s:.1f}s · shadow cost EUR {rep.shadow_cost_eur:.2f} (platform)")
+        self.event(t, "shadow gate", "PASS" if not reasons else "BLOCK: " + "; ".join(reasons))
+
+    # ---------------------------------------------------------------- canary
+    def on_canary_start(self, t: float, _) -> None:
+        if self.res.shadow_gate is not None and not self.res.shadow_gate["pass"]:
+            self.event(t, "canary skipped", "the shadow gate blocked the release")
+            return
+        steps = self.sc["plan"]["canary"]["steps"]
+        self.canary_on, self.step_i, self.step_start = True, 0, t
+        self.flags.set_percent(self.flag.name, steps[0], t, "canary start")
+        self.event(t, "canary", f"{steps[0]:g}% of users on {self.flag.candidate}")
+        self.push(t + self.sc["plan"]["canary"]["check_every_s"], "check", None)
+
+    def window(self, t0: float, t1: float, arrived_after: float = -1.0) -> dict[str, list[int]]:
+        """version -> [n, bad, attempts] over requests finished in (t0, t1] that arrived after arrived_after."""
+        out: dict[str, list[int]] = {}
+        for i in range(bisect_right(self.f_t, t0), bisect_right(self.f_t, t1)):
+            _, v, bad, att, ta = self.f_rows[i]
+            if ta <= arrived_after:
+                continue
+            row = out.setdefault(v, [0, 0, 0])
+            row[0] += 1
+            row[1] += bad
+            row[2] += att
+        return out
+
+    def arm(self, w: dict, v: str) -> ArmStats:
+        n, bad, att = w.get(v, [0, 0, 0])
+        return ArmStats(n, bad, att)
+
+    def on_check(self, t: float, _) -> None:
+        c = self.sc["plan"]["canary"]
+        if self.res.rollback_at is not None:
+            self.recovery_check(t)
+        elif self.canary_on:
+            w = self.window(t - c["window_s"], t, arrived_after=c["start_s"])
+            short = self.window(t - c["guard_window_s"], t, arrived_after=c["start_s"])
+            ctl, can = self.arm(w, self.flag.control), self.arm(w, self.flag.candidate)
+            v = decide(ctl, can, self.ccfg, recent=self.arm(short, self.flag.candidate))
+            if v.action == "halt":
+                self.res.halted_at, self.res.halt_rule, self.res.halt_detail = t, v.rule, v.detail
+                self.event(t, "HALT", f"rule={v.rule}: {v.detail}")
+                self.flags.rollback(self.flag.name, t, f"canary halt: {v.rule}")
+                self.res.rollback_at = t
+                self.canary_on = False
+                self.event(t, "ROLLBACK", f"flag {self.flag.name} -> 0% ({self.flag.control} for everyone), shadow off")
+            elif v.action == "ok" and t - self.step_start >= c["min_step_s"]:
+                steps = c["steps"]
+                self.step_i += 1
+                self.step_start = t
+                self.flags.set_percent(self.flag.name, steps[self.step_i], t, "healthy step")
+                if steps[self.step_i] >= 100:
+                    self.canary_on = False
+                    self.event(t, "PROMOTED", f"100% on {self.flag.candidate} ({v.detail})")
+                else:
+                    self.event(t, "ramp", f"{steps[self.step_i]:g}% of users on {self.flag.candidate} ({v.detail})")
+        if t + c["check_every_s"] <= self.sc["duration_s"] and (self.canary_on or (
+                self.res.rollback_at is not None and self.res.recovered_at is None)):
+            self.push(t + c["check_every_s"], "check", None)
+
+    def recovery_check(self, t: float) -> None:
+        r = self.sc["recovery"]
+        if self.res.recovered_at is not None or t < self.res.rollback_at + r["drain_s"]:
+            return
+        rb = self.res.rollback_at
+        w_after = self.window(t - r["window_s"], t, arrived_after=rb)
+        w_all = self.window(t - r["window_s"], t)
+        n_all = sum(x[0] for x in w_all.values())
+        att_all = sum(x[2] for x in w_all.values())
+        inp = RecoveryInputs(self.candidate_after_rb, self.provider.in_flight[self.flag.candidate],
+                             self.arm(w_after, self.flag.control), (att_all / n_all) if n_all else 0.0,
+                             self.ledger.reconciles(self.provider.invoice_eur), self.budget.over_cap(t))
+        rep = verify(inp, self.rcfg)
+        self.res.recovery_checks.append({"t": t, "ok": rep.ok, "failing": rep.failing(),
+                                         "checks": [list(c) for c in rep.checks]})
+        if rep.ok:
+            self.res.recovered_at = t
+            self.event(t, "RECOVERED", f"all {len(rep.checks)} checks pass, {fmt_t(t - rb)} after rollback: "
+                       + "; ".join(d for _, _, d in rep.checks))
+        else:
+            bad = [f"{n}: {d}" for n, ok, d in rep.checks if not ok]
+            self.event(t, "not recovered", "; ".join(bad))
+
+    def on_note(self, t: float, text: str) -> None:
+        self.event(t, "note", text)
+
+    # ---------------------------------------------------------------- results
+    def finish(self) -> DrillResult:
+        res = self.res
+        res.final_percent = self.flag.percent
+        res.ledger = self.ledger.report()
+        res.invoice_eur = self.provider.invoice_eur
+        res.ledger_reconciled = self.ledger.reconciles(self.provider.invoice_eur)
+        res.denied, res.throttled = dict(self.budget.denied), dict(self.budget.throttled)
+        res.provider_kinds = dict(self.provider.kinds)
+        res.requests = len(self.requests)
+        res.over_cap = self.budget.over_cap(self.sc["duration_s"] - 1e-9)
+        # exposure: requests that arrived between the first fault and the rollback (or +5 min without a rollback)
+        if self.provider.faults:
+            f0 = min(f.start_s for f in self.provider.faults)
+            f1 = res.rollback_at if res.rollback_at is not None else f0 + 300
+            ex: dict[str, list[int]] = {}
+            for r in self.requests:
+                if f0 <= r.t < f1 and r.status != "denied":
+                    row = ex.setdefault(r.version, [0, 0, 0])
+                    row[0] += 1
+                    row[1] += r.status == "bad"
+                    row[2] += r.attempts
+            zombies = sum(1 for r in self.requests
+                          if r.version == self.flag.candidate and res.rollback_at is not None
+                          and r.t < res.rollback_at < r.t_end)
+            res.exposure = {"from": f0, "to": f1, "arms": ex, "candidate_requests_open_at_rollback": zombies}
+        hist = sorted(self.flag.history)
+        for i in sorted(self.buckets):
+            b = self.buckets[i]
+            pct = 0.0
+            for (t, _, p, _) in hist:
+                if t <= b["t"] + BUCKET_S:
+                    pct = p
+            b["percent"] = pct
+            res.buckets.append(b)
+        return res
+
+
+def run_drill(lab: Path, scenario: str = "fixtures/scenario.json", retry: str = "budgeted",
+              seed: int | None = None, **kw) -> DrillResult:
+    lab = Path(lab)
+    sc = load_json(lab / scenario)
+    tenants = load_json(lab / sc.get("tenants", "fixtures/tenants.json"))
+    prices = load_json(lab / sc.get("prices", "fixtures/prices.json"))
+    return Drill(sc, tenants, prices, retry, seed, **kw).run()

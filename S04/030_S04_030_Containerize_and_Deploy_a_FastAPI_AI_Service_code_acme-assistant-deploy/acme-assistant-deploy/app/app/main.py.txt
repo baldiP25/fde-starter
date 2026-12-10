@@ -1,0 +1,82 @@
+"""The application factory: settings -> one shared LLM client (lifespan) -> middleware -> routers."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from strawberry.fastapi import GraphQLRouter
+
+from app import errors
+from app.api.v1 import ask, documents, finance, health
+from app.api.v2 import ask as ask_v2
+from app.config import Settings
+from app.db import make_engine, make_sessionmaker
+from app.deps import get_settings
+from app.graphql.schema import get_context, schema
+from app.llm import MissingLLMClient, NvidiaLLMClient
+from app.middleware import RequestContextMiddleware
+
+logging.basicConfig(level=logging.WARNING, format="%(message)s")
+logging.getLogger("acme").setLevel(logging.INFO)  # our JSON access log; libraries stay at WARNING
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = make_engine(settings.database_url)  # tables come from migrations: make db
+        app.state.sessionmaker = make_sessionmaker(engine)
+        # ONE client for the whole app: connection pooling, one place for timeouts and retries.
+        app.state.llm = MissingLLMClient()
+        if settings.nvidia_api_key:
+            app.state.llm = NvidiaLLMClient(
+                api_key=settings.nvidia_api_key.get_secret_value(),
+                base_url=settings.nvidia_base_url,
+                model=settings.llm_model,
+                timeout=settings.llm_timeout,
+                max_retries=settings.llm_max_retries,
+            )
+        yield
+        if isinstance(app.state.llm, NvidiaLLMClient):
+            await app.state.llm.aclose()
+        engine.dispose()
+
+    app = FastAPI(
+        title="Acme Assistant API",
+        version="2.0.0",
+        summary="Acme's internal AI assistant, as a service.",
+        lifespan=lifespan,
+    )
+    errors.install(app)
+    app.include_router(health.router)
+    app.include_router(documents.router, prefix="/v1")
+    app.include_router(ask.router, prefix="/v1")
+    app.include_router(finance.router, prefix="/v1")
+    app.include_router(ask_v2.router, prefix="/v2")
+    # GraphQL next to REST: POST /graphql (GraphiQL in the browser at GET /graphql, dev only).
+    graphql = GraphQLRouter(
+        schema, context_getter=get_context, graphql_ide="graphiql" if settings.app_env == "dev" else None
+    )
+    app.include_router(graphql, prefix="/graphql")
+
+    # CORS is a browser rule, not authentication: curl ignores it. Exact origins only;
+    # "*" together with credentials would let any site call us with the user's cookies.
+    origins = [o for o in settings.cors_origins if o != "*"]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-Acme-User", "X-Request-ID", "If-Match", "Idempotency-Key"],
+        expose_headers=["X-Request-ID", "ETag", "Location"],
+    )
+    app.add_middleware(RequestContextMiddleware)  # added last = outermost: sees every request first
+    return app
+
+
+app = create_app()

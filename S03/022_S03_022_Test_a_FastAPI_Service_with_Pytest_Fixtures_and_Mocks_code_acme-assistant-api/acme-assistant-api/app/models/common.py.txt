@@ -1,0 +1,15 @@
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import Field
+
+
+class Department(StrEnum):
+    hr = "hr"
+    finance = "finance"
+    engineering = "engineering"
+    legal = "legal"
+    comms = "comms"
+
+
+PageNumber = Annotated[int, Field(gt=0)]

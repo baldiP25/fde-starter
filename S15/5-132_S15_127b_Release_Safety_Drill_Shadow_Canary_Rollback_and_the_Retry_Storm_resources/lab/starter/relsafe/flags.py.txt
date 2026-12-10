@@ -1,0 +1,67 @@
+"""Feature flag for the release: which version serves a user, shadow on/off, and rollback.
+
+The flag is the release's off switch. Rolling back is a flag change (percent -> 0, shadow off), not a
+redeploy, so it takes effect on the very next request.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Flag:
+    name: str
+    control: str                       # e.g. "v1"
+    candidate: str                     # e.g. "v2"
+    percent: float = 0.0               # share of users on the candidate, 0..100
+    shadow: bool = False               # send a copy of (some) traffic to the candidate; users never see it
+    shadow_share: float = 0.0          # 0..1 share of requests copied while shadow is on
+    rolled_back: bool = False
+    history: list[tuple[float, str, float, str]] = field(default_factory=list)  # (t, event, percent, reason)
+
+
+def bucket(flag_name: str, key: str) -> float:
+    """A stable position in [0, 100) for this key under this flag."""
+    # TODO 1: hash f"{flag_name}:{key}" with SHA-256, take the first 8 hex digits as an integer and scale it
+    # to [0, 100). Same input -> same bucket, on every machine and every run (never use hash() or random).
+    raise NotImplementedError("TODO 1: bucket")
+
+
+class FlagStore:
+    def __init__(self) -> None:
+        self.flags: dict[str, Flag] = {}
+
+    def add(self, flag: Flag) -> Flag:
+        self.flags[flag.name] = flag
+        flag.history.append((0.0, "created", flag.percent, ""))
+        return flag
+
+    def variant(self, name: str, key: str) -> str:
+        """The version that serves `key` (a user id)."""
+        # TODO 2: a rolled-back flag always serves the control. Otherwise the candidate serves keys whose
+        # bucket is below `percent`. Raising the percent must keep every earlier canary user on the candidate
+        # (sticky, monotone ramp).
+        raise NotImplementedError("TODO 2: variant")
+
+    def shadow_copy(self, name: str, request_key: str) -> bool:
+        """Should this request also be copied to the candidate (shadow)? Deterministic per request."""
+        f = self.flags[name]
+        return (f.shadow and not f.rolled_back
+                and bucket(name + ":shadow", request_key) < f.shadow_share * 100.0)
+
+    def set_shadow(self, name: str, on: bool, share: float, t: float) -> None:
+        f = self.flags[name]
+        f.shadow, f.shadow_share = on, share
+        f.history.append((t, "shadow_on" if on else "shadow_off", f.percent, f"share={share:g}"))
+
+    def set_percent(self, name: str, percent: float, t: float, reason: str = "") -> None:
+        # TODO 3: refuse to ramp a rolled-back flag (raise RuntimeError: a new release needs a new decision),
+        # refuse percents outside 0..100 (ValueError), then set it and append (t, "ramp", percent, reason).
+        raise NotImplementedError("TODO 3: set_percent")
+
+    def rollback(self, name: str, t: float, reason: str) -> None:
+        # TODO 4: the off switch. Percent -> 0, shadow off, rolled_back = True, and append
+        # (t, "rollback", 0.0, reason). Calling it twice must be harmless (no second history entry).
+        raise NotImplementedError("TODO 4: rollback")

@@ -1,0 +1,49 @@
+"""The Turn shape the hand-written loop works with, and an `llm` built on augmented_call.
+
+The loop never sees SDK objects, so tests can pass a fake `llm` with the same shape:
+llm(messages, tools) -> Turn(content, tool_calls=[Call(id, name, arguments_json)], tokens, message)
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from acme_agents.llm import Meter, augmented_call
+
+
+@dataclass
+class Call:
+    id: str
+    name: str
+    arguments: str           # a JSON string, as on the wire
+
+
+@dataclass
+class Turn:
+    content: str
+    tool_calls: list = field(default_factory=list)
+    tokens: int = 0
+    prompt_tokens: int = 0
+    seconds: float = 0.0
+    message: dict = field(default_factory=dict)
+
+
+def make_turn(content, calls, tokens=0, prompt_tokens=0, seconds=0.0) -> Turn:
+    msg = {"role": "assistant", "content": content or ""}
+    if calls:
+        msg["tool_calls"] = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                             for c in calls]
+    return Turn(content or "", calls, tokens, prompt_tokens, seconds, msg)
+
+
+def nvidia_llm(meter: Meter | None = None, max_tokens: int = 1024, trace: list | None = None):
+    """augmented_call (Video 1) wrapped to the Turn shape."""
+    from acme_agents.workflows.common import client
+
+    def llm(messages, tools):
+        turn = augmented_call(client(), messages, tools=tools or None, meter=meter, max_tokens=max_tokens, trace=trace)
+        calls = [Call(c.id, c.name, json.dumps(c.arguments)) for c in turn.tool_calls]
+        u = turn.usage
+        return make_turn(turn.content, calls, u.get("total_tokens", 0), u.get("prompt_tokens", 0), turn.seconds)
+
+    return llm

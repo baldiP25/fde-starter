@@ -1,0 +1,104 @@
+"""Screenshot -> validated JSON record. Treat the VLM as a sensor: ask, then check what it read.
+
+    extract(image, crop=None, received=None) -> {"record", "problems", "raw", "seconds", ...}
+    validate(record, raw, received)           -> list of problems ([] = passed)
+    verify_box(image, box, field, value)      -> keep a field only if a crop of its box re-reads the same value
+
+Model: meta/llama-3.2-11b-vision-instruct on the NVIDIA API (one image per request; ACME_VISION_MODEL).
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from typing import Any
+
+from PIL import Image
+
+from acme import nvidia
+from acme.catalog import KNOWN_CODES
+
+FIELDS = ["error_code", "region", "timestamp", "visible_message"]
+REQUIRED = ["error_code", "visible_message"]   # an all-null record must not pass as "nothing wrong"
+
+PROMPT_V2 = """Read this screenshot and return JSON only, with exactly these keys:
+- "error_code": the error code shown on screen, in the form E-1234 (letter E, hyphen, four digits), or null
+- "region": the selected region, or null
+- "timestamp": the date and time of the error exactly as shown, or null
+- "visible_message": the headline of the error message, or null
+Copy text exactly as it appears. Use null for anything that is not visible. Do not guess."""
+
+CODE_RE = re.compile(r"\bE-\d{4}\b")
+
+
+def load(image: Any) -> Image.Image:
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    return Image.open(image).convert("RGB")
+
+
+def validate(record: Any, raw: str = "", received: datetime | None = None) -> list[str]:
+    """Rules: required fields; code format E-dddd; code in the known catalogue; a code visible in the raw
+    reply but null in the record; timestamp format and within a day of when the image arrived."""
+    if not isinstance(record, dict):
+        return ["not JSON"]
+    probs = [f"missing key {k}" for k in FIELDS if k not in record]
+    probs += [f"required field {k} is null" for k in REQUIRED if k in record and record.get(k) in (None, "")]
+    code = record.get("error_code")
+    if code not in (None, ""):
+        if not CODE_RE.fullmatch(str(code)):
+            probs.append(f"bad code format: {code}")
+        elif code not in KNOWN_CODES:
+            probs.append(f"unknown code: {code}")
+    elif CODE_RE.search(raw or ""):
+        probs.append(f"code {CODE_RE.search(raw).group(0)} in the reply but error_code is null")
+    ts = record.get("timestamp")
+    if ts not in (None, ""):
+        if not re.search(r"\b\d{2}:\d{2}(:\d{2})?\b", str(ts)):
+            probs.append(f"bad timestamp: {ts}")
+        else:
+            m = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)", str(ts))
+            if m and received is not None:
+                when = datetime.fromisoformat(f"{m.group(1)} {m.group(2)}")
+                if abs(when - received) > timedelta(days=1):
+                    probs.append(f"timestamp {m.group(1)} is not within a day of when the image arrived")
+    return probs
+
+
+def extract(image: Any, crop: tuple[int, int, int, int] | None = None, received: datetime | None = None,
+            prompt: str = PROMPT_V2) -> dict:
+    """Crop-then-ask: pass a pixel box (x0, y0, x1, y1) to read only that part of the image."""
+    im = load(image)
+    if crop:
+        im = im.crop(crop)
+    r = nvidia.vision(prompt, im, max_tokens=250)
+    rec = nvidia.parse_json(r["text"])
+    return {"raw": r["text"], "record": rec, "problems": validate(rec, r["text"], received),
+            "seconds": r["seconds"], "prompt_tokens": r["prompt_tokens"], "model": nvidia.config.VISION_MODEL}
+
+
+def to_pixels(box: list[float], size: tuple[int, int], units: str) -> tuple[int, int, int, int]:
+    """units: 'fraction' (0-1), 'pixels', or 'grid1000' (0-1000 on both axes). Never guessed."""
+    w, h = size
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if units == "fraction":
+        x0, x1, y0, y1 = x0 * w, x1 * w, y0 * h, y1 * h
+    elif units == "grid1000":
+        x0, x1, y0, y1 = x0 * w / 1000, x1 * w / 1000, y0 * h / 1000, y1 * h / 1000
+    elif units != "pixels":
+        raise ValueError(f"unknown box units: {units}")
+    x0, x1 = sorted((max(0, x0), min(w, x1)))
+    y0, y1 = sorted((max(0, y0), min(h, y1)))
+    return round(x0), round(y0), round(x1), round(y1)
+
+
+def verify_box(image: Any, box: list[float], field: str, value: str, units: str = "pixels", pad: int = 8) -> dict:
+    """Crop to the model's box and read it again; keep the field only if the crop shows the same value."""
+    im = load(image)
+    x0, y0, x1, y1 = to_pixels(box, im.size, units)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return {"field": field, "kept": False, "why": "empty box"}
+    crop = im.crop((max(0, x0 - pad), max(0, y0 - pad), min(im.width, x1 + pad), min(im.height, y1 + pad)))
+    r = nvidia.vision("Transcribe all text in this image exactly. Reply with the text only.", crop, max_tokens=120)
+    norm = lambda s: re.sub(r"\s+", "", str(s)).lower()  # noqa: E731
+    kept = norm(value) in norm(r["text"])
+    return {"field": field, "kept": kept, "crop_read": r["text"], "box_px": [x0, y0, x1, y1]}

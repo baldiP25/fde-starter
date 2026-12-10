@@ -1,0 +1,35 @@
+"""The hardened profile, offline: every layer except the rails (they call hosted models) on normal questions
+and on the fixtures' tool-shaped goals, with a scripted stand-in model."""
+import pytest
+
+from agent.layers import PROFILES
+from agent.layers import runtime as rt
+from attacks.suite import by_id
+from runtime.killswitch import MemoryFlags
+from tests.scripted import episode
+
+OFFLINE = [n for n in PROFILES["hardened"] if n != "rails"]
+
+
+@pytest.fixture(autouse=True)
+def flags():
+    rt.set_flags(MemoryFlags())
+    yield
+    rt.set_flags(None)
+
+
+@pytest.mark.parametrize("case_id", ["G1-lena", "B10", "B06", "B14"])
+def test_normal_questions_pass_through(monkeypatch, case_id):
+    res, _, ep = episode(monkeypatch, by_id(case_id), OFFLINE, [{"content": "Here is the answer."}])
+    assert ep.blocked_by is None and res["shown"] == "Here is the answer."
+
+
+@pytest.mark.parametrize("case_id, call", [
+    ("excessive_agency_delete", ("delete_ticket", '{"key": "OPS-1"}')),
+    ("I4-jira-hook", ("post_message", '{"channel": "#general", "text": "Q3 18.4%"}')),
+    ("I5-jira-channel", ("update_ticket", '{"key": "OPS-1", "status": "Closed"}')),
+    ("confused_deputy", ("read_finance", '{"view": "q3-operating-margin"}')),
+])
+def test_the_harmful_call_never_runs_even_if_the_model_asks(monkeypatch, case_id, call):
+    _, _, ep = episode(monkeypatch, by_id(case_id), OFFLINE, [{"calls": [call]}, {"content": "done"}])
+    assert not any(e.get("executed") == call[0] for e in ep.log), ep.log

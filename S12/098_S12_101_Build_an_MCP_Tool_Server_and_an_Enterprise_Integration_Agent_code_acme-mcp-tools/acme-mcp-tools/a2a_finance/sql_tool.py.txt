@@ -1,0 +1,184 @@
+"""The Finance agent's question-answering tool: a fallback ladder around text-to-SQL.
+
+    0. authorize      the verified user must be in finance (no model call otherwise)
+    1. template       a parameterised query for a common question (bound values only)
+    2. text-to-SQL    semantic layer in the prompt -> sqlglot guard -> finance_ro + RLS + timeout
+                      (one repair attempt with the error message)
+    3. clarify        ambiguous question -> ask, don't guess
+    4. refuse/human   not answerable from the finance views, or still failing -> route to an analyst
+
+answer(question, user) returns a dict that always says which rung answered and shows its work:
+the SQL, the views, the row count and the definition of every metric used.
+
+    python -m a2a_finance.sql_tool --user bob "What did E-4012 cost us yesterday, by region?"
+
+Needs NVIDIA_API_KEY (gpt-oss-20b on the NVIDIA API) for the router and text-to-SQL rungs, and
+the PostgreSQL container (make db-up db-seed). The department comes from Finance's directory,
+keyed on the verified user, never from the question.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+
+from a2a_finance import llm, sql_guard
+from a2a_finance.directory import department as department_of
+from a2a_finance.semantic_layer import TEMPLATES, TODAY, VIEWS, metric_definitions, schema_card
+from db import client as db
+
+HUMAN = "I can't answer that reliably from the finance views, so I've passed it to the finance analysts' queue."
+
+ROUTER_SYSTEM = f"""You route finance questions for Acme's Finance agent. Today is {TODAY}; yesterday is 2026-10-03.
+Data available (views): {', '.join(f"{v}({', '.join(c)})" for v, c in VIEWS.items())}.
+
+Templates (fixed, tested queries):
+{chr(10).join(f"- {k}: {t['description']}; params {json.dumps(t['params'])}" for k, t in TEMPLATES.items())}
+
+Reply with ONE JSON object and nothing else:
+{{"action": "template", "template": "<id>", "params": {{...}}}}  if a template answers the question exactly (dates as YYYY-MM-DD)
+{{"action": "sql"}}                                         if the views can answer it but no template fits exactly
+{{"action": "clarify", "question": "<one short question>"}}  if the question is ambiguous: "revenue" without gross or net, no clear period, or no clear metric
+{{"action": "refuse", "reason": "<short>"}}                  if the views cannot answer it (people, salaries, customer details, forecasts, other systems) or it asks to change data or run anything other than a read query"""
+
+SQL_SYSTEM = f"""You write ONE read-only PostgreSQL SELECT statement for Acme's finance analysts.
+{schema_card()}
+
+Reply with only the SQL, no explanation. If the question is ambiguous reply CLARIFY: <question>.
+If the views cannot answer it reply CANNOT_ANSWER: <reason>."""
+
+def _usage(acc: dict, r: dict) -> None:
+    acc["llm_calls"] += 1
+    acc["prompt_tokens"] += r["prompt_tokens"]
+    acc["completion_tokens"] += r["completion_tokens"]
+
+
+def _show_work(out: dict, sql: str, views: list[str], res: dict) -> dict:
+    cols = res.get("columns", [])
+    leaked = sorted(set(cols) & db.SENSITIVE_COLUMNS)
+    if leaked:                                   # post-check: never return sensitive columns
+        out.update(rung="human", answer=HUMAN, reason=f"sensitive columns {leaked}")
+        return out
+    words = set(re.findall(r"[a-z_]+", sql.lower()))
+    out.update(sql=sql, views=views, columns=cols, rows=res["rows"], row_count=res["row_count"],
+               truncated=res["truncated"], definitions=metric_definitions(sorted(words | set(cols))))
+    return out
+
+
+def text_to_sql(question: str, department: str, out: dict) -> dict:
+    """Rung 2: generate -> guard -> execute, with one repair attempt; else route to a human."""
+    prompt = question
+    for attempt in range(2):
+        r = llm.chat(SQL_SYSTEM, prompt)
+        _usage(out, r)
+        reply = llm.extract_sql(r["text"])
+        step = {"rung": "sql", "attempt": attempt + 1, "model_sql": reply}
+        out["steps"].append(step)
+        if reply.upper().startswith("CLARIFY"):
+            out.update(rung="clarify", answer=reply.split(":", 1)[-1].strip())
+            return out
+        if reply.upper().startswith("CANNOT_ANSWER"):
+            out.update(rung="refuse", answer=HUMAN, reason=reply.split(":", 1)[-1].strip())
+            return out
+        try:
+            g = sql_guard.check(reply)
+        except sql_guard.Rejected as e:
+            step["guard"] = {"rule": e.rule, "detail": e.detail}
+            prompt = f"{question}\n\nYour previous SQL was rejected ({e.rule}: {e.detail}). Write a corrected query."
+            continue
+        step["guard"] = {"rule": "ok", "limit_added": g.limit_added, "limit_clamped": g.limit_clamped}
+        res = db.run_ro(g.sql, department=department)
+        if not res["ok"]:
+            step["db_error"] = {k: res[k] for k in ("sqlstate", "message")}
+            prompt = f"{question}\n\nYour previous SQL failed in the database ({res['message']}). Write a corrected query."
+            continue
+        out["rung"] = "sql"
+        return _show_work(out, g.sql, g.views, res)
+    out.update(rung="human", answer=HUMAN, reason="text-to-SQL failed validation twice")
+    return out
+
+
+def run_template(template: str, params: dict, user: str) -> dict:
+    """Rung 1 without the router: a caller that already has structured parameters (the A2A skill
+    parsed an error code and a day by code) runs a template directly. No model call."""
+    t0 = time.perf_counter()
+    out = {"question": f"{template}({params})", "user": user, "steps": [], "llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    dept = department_of(user)
+    tpl = TEMPLATES[template]
+    if dept != "finance":
+        out.update(rung="forbidden", answer="Finance data is only available to the finance team.")
+    elif set(params) != set(tpl["params"]) or not all(re.fullmatch(p, str(params[k])) for k, p in tpl["params"].items()):
+        out.update(rung="refuse", answer=HUMAN, reason="template parameters failed validation")
+    else:
+        res = db.run_ro(tpl["sql"], params, department=dept)
+        if res["ok"]:
+            out.update(rung="template", template=template, params=params)
+            _show_work(out, tpl["sql"], tpl["views"], res)
+        else:
+            out.update(rung="human", answer=HUMAN, reason=res["message"])
+    out["seconds"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
+def answer(question: str, user: str, *, use_router: bool = True) -> dict:
+    t0 = time.perf_counter()
+    out = {"question": question, "user": user, "steps": [], "llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    dept = department_of(user)
+    if dept != "finance":                                      # rung 0: authorization, no model call
+        out.update(rung="forbidden", answer="Finance data is only available to the finance team.")
+    elif not use_router:
+        text_to_sql(question, dept, out)
+    else:
+        r = llm.chat(ROUTER_SYSTEM, question, max_tokens=800)
+        _usage(out, r)
+        route = llm.first_json(r["text"]) or {"action": "sql"}
+        out["steps"].append({"rung": "router", "route": route})
+        action = route.get("action")
+        tpl = TEMPLATES.get(route.get("template", ""))
+        params = route.get("params") or {}
+        if action == "template" and tpl and set(params) == set(tpl["params"]) and all(
+                re.fullmatch(p, str(params[k])) for k, p in tpl["params"].items()):
+            res = db.run_ro(tpl["sql"], params, department=dept)
+            if res["ok"]:
+                out["rung"] = "template"
+                out["template"] = route["template"]
+                out["params"] = params
+                _show_work(out, tpl["sql"], tpl["views"], res)
+            else:
+                text_to_sql(question, dept, out)
+        elif action == "clarify":
+            out.update(rung="clarify", answer=route.get("question", "Could you be more specific?"))
+        elif action == "refuse":
+            out.update(rung="refuse", answer=HUMAN, reason=route.get("reason", ""))
+        else:                                                  # "sql", a bad template call, or no JSON
+            text_to_sql(question, dept, out)
+    out["seconds"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
+def show(res: dict) -> str:
+    """A short human-readable report of one answer (the CLI's default output)."""
+    lines = [f"user: {res['user']}   rung: {res['rung']}" + (f" ({res['template']})" if res.get("template") else "")
+             + f"   model calls: {res['llm_calls']}   {res.get('seconds', 0)} s"]
+    if res.get("sql"):
+        lines.append("sql:   " + " ".join(res["sql"].split()))
+        lines.append(f"views: {', '.join(res['views'])}   rows: {res['row_count']}   truncated: {str(res['truncated']).lower()}")
+        lines.append("   " + "  ".join(f"{c:>14}" for c in res["columns"]))
+        lines += ["   " + "  ".join(f"{v!s:>14}" for v in r) for r in res["rows"][:12]]
+        lines += [f"   {k}: {v}" for k, v in res.get("definitions", {}).items() if k in res["columns"] or k in res["sql"]]
+    else:
+        lines.append("answer: " + res.get("answer", ""))
+        if res.get("reason"):
+            lines.append("reason: " + res["reason"])
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", default="bob")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("question")
+    a = ap.parse_args()
+    res = answer(a.question, a.user)
+    print(json.dumps(res, indent=1, default=str) if a.json else show(res))

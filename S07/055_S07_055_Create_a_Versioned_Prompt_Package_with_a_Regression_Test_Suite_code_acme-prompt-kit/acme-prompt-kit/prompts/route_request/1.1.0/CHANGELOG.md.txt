@@ -1,0 +1,9 @@
+# route_request
+
+## 1.1.0 (2026-10-04, Section 7 Video 2)
+- Add 8 boundary examples (every label; on-call vs leave, incident vs expense/IT), sent as earlier
+  user/assistant turns. None of them is in golden/route_request.yaml.
+- Video 2: 98.4% on the 64-message golden set (63/63/63 over 3 runs).
+
+## 1.0.0 (2026-10-04, Section 7 Video 2)
+- Zero-shot router: label definitions plus the on-call boundary rule. 96.9% (63/61/62).

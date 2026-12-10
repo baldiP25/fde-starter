@@ -1,0 +1,58 @@
+"""One implementation behind every version of /ask: retrieve, prompt, call the LLM, record the question."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy.orm import Session
+
+from app.deps import User
+from app.llm import LLMClient, Messages
+from app.models.ask import AskRequest
+from app.repositories.documents import readable_facts, record_question
+from app.retrieval import Hit, search
+
+SYSTEM = ("You are Acme's internal assistant. Answer in one or two sentences, only from the context. "
+          "If the context does not contain the answer, say you don't know.")
+
+
+@dataclass
+class Source:
+    doc_id: str
+    title: str
+    pages: list[int]
+
+
+@dataclass
+class Answer:
+    text: str
+    sources: list[Source]
+    tokens: int
+
+
+def build_prompt(question: str, hits: list[Hit]) -> Messages:
+    context = "\n".join(f"[{h.doc_id} p.{h.page}] {h.text}" for h in hits) or "(nothing relevant found)"
+    return [{"role": "system", "content": f"{SYSTEM}\n\nContext:\n{context}"},
+            {"role": "user", "content": question}]
+
+
+def sources_of(hits: list[Hit]) -> list[Source]:
+    by_doc: dict[str, Source] = {}
+    for h in hits:  # rank order: the best document first
+        src = by_doc.setdefault(h.doc_id, Source(h.doc_id, h.title, []))
+        if h.page not in src.pages:
+            src.pages.append(h.page)
+    return list(by_doc.values())
+
+
+def retrieve(req: AskRequest, db: Session, user: User) -> list[Hit]:
+    # Keyword match over the key facts of documents this user may read; real retrieval arrives in Section 8.
+    return search(readable_facts(db, user.groups, req.department), req.question, k=req.top_k)
+
+
+async def answer_question(req: AskRequest, db: Session, user: User, llm: LLMClient) -> Answer:
+    hits = retrieve(req, db, user)
+    out = await llm.complete(build_prompt(req.question, hits))  # LLM errors -> 5xx in app/errors.py
+    sources = sources_of(hits)
+    record_question(db, [s.doc_id for s in sources], user.name, req.question)
+    return Answer(text=out.text, sources=sources, tokens=out.tokens)

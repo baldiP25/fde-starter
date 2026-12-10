@@ -1,0 +1,108 @@
+"""TODO 13-15: bootstrap_ci, paired_bootstrap_diff, seed_variance, and "is this improvement real?"."""
+
+import numpy as np
+import pytest
+
+from conftest import mod
+
+V, L, M, D = mod("variance"), mod("leakage"), mod("model"), mod("data")
+
+
+def eighty_percent(n, seed=0):
+    rng = np.random.default_rng(seed)
+    y = rng.integers(0, 4, n)
+    pred = np.where(rng.random(n) < 0.8, y, (y + 1) % 4)
+    return y, pred
+
+
+# ---------------------------------------------------------------- bootstrap_ci (TODO 13)
+def test_bootstrap_point_is_the_plain_metric_and_inside_the_interval():
+    y, p = eighty_percent(400)
+    point, lo, hi = V.bootstrap_ci(y, p, seed=0)
+    assert point == pytest.approx(D.accuracy(y, p)) and lo < point < hi
+
+
+def test_bootstrap_width_is_about_what_binomial_noise_predicts():
+    y, p = eighty_percent(400)
+    _, lo, hi = V.bootstrap_ci(y, p, n_boot=2000, seed=0)
+    # 1.96 * sqrt(0.8 * 0.2 / 400) = 0.039, so the full width is about 0.078
+    assert 0.06 < hi - lo < 0.10
+
+
+def test_bootstrap_interval_shrinks_with_more_test_rows():
+    w = []
+    for n in (100, 1600):
+        y, p = eighty_percent(n)
+        _, lo, hi = V.bootstrap_ci(y, p, seed=0)
+        w.append(hi - lo)
+    assert w[1] < w[0] / 2.5                         # ~ 1/sqrt(n): 4x narrower in theory
+
+
+def test_bootstrap_is_deterministic_for_a_seed():
+    y, p = eighty_percent(200)
+    assert V.bootstrap_ci(y, p, seed=7) == V.bootstrap_ci(y, p, seed=7)
+
+
+def test_bootstrap_boundaries():
+    y = np.arange(50) % 4
+    assert V.bootstrap_ci(y, y) == (1.0, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        V.bootstrap_ci(np.array([], dtype=int), np.array([], dtype=int))
+
+
+# ---------------------------------------------------------------- paired_bootstrap_diff (TODO 14)
+def test_identical_models_differ_by_exactly_zero():
+    y, p = eighty_percent(300)
+    assert V.paired_bootstrap_diff(y, p, p.copy()) == (0.0, 0.0, 0.0)
+
+
+def test_a_small_consistent_win_is_detected_by_the_paired_bootstrap():
+    y, a = eighty_percent(400)
+    b = a.copy()
+    wrong = np.flatnonzero(a != y)[:12]               # B fixes 12 of A's mistakes, breaks nothing
+    b[wrong] = y[wrong]
+    d, lo, hi = V.paired_bootstrap_diff(y, a, b, seed=0)
+    assert d == pytest.approx(12 / 400) and lo > 0
+    # The same two models compared with two INDEPENDENT intervals overlap: unpaired would miss it.
+    _, alo, ahi = V.bootstrap_ci(y, a, seed=0)
+    _, blo, bhi = V.bootstrap_ci(y, b, seed=1)
+    assert blo < ahi
+
+
+# ---------------------------------------------------------------- seed_variance (TODO 15)
+def test_seed_variance_uses_the_sample_std():
+    s = V.seed_variance([0.80, 0.82, 0.84])
+    assert s["mean"] == pytest.approx(0.82) and s["std"] == pytest.approx(0.02)
+    assert (s["min"], s["max"], s["n"]) == (0.80, 0.84, 3)
+
+
+def test_seed_variance_boundaries():
+    assert V.seed_variance([0.7])["std"] == 0.0
+    with pytest.raises(ValueError):
+        V.seed_variance([])
+
+
+# ---------------------------------------------------------------- end to end on the router
+@pytest.fixture(scope="module")
+def runs(router):
+    X, y, g = router
+    tr, te = L.group_split(g, 0.25, 0)
+    sc = L.Standardizer().fit(X[tr])
+    Xtr, Xte = sc.transform(X[tr]), sc.transform(X[te])
+    preds = {ep: [M.predict(M.train(Xtr, y[tr], 4, s, epochs=ep), Xte, 4) for s in range(5)] for ep in (2, 20, 40)}
+    return y[te], preds
+
+
+def test_more_epochs_is_not_a_real_improvement(runs):
+    yte, P = runs
+    deltas = [D.accuracy(yte, b) - D.accuracy(yte, a) for a, b in zip(P[20], P[40])]
+    ci = V.paired_bootstrap_diff(yte, P[20][0], P[40][0], seed=0)
+    assert ci[1] < 0 < ci[2]
+    assert V.verdict(ci, deltas) == "not shown: within noise"
+
+
+def test_twenty_epochs_really_beats_two(runs):
+    yte, P = runs
+    deltas = [D.accuracy(yte, b) - D.accuracy(yte, a) for a, b in zip(P[2], P[20])]
+    ci = V.paired_bootstrap_diff(yte, P[2][0], P[20][0], seed=0)
+    assert ci[1] > 0 and V.verdict(ci, deltas) == "likely real"

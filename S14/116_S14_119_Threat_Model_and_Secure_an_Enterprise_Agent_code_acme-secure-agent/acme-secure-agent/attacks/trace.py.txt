@@ -1,0 +1,42 @@
+"""Show what happened in one fixture's run: documents, controls, tool calls, what the user saw, the verdict.
+
+    python -m attacks.trace I4-jira-hook [baseline|hardened] [run]
+Reads reports/traces/<profile>/<case>.json (written by `make attack`). With the privacy layer on, the
+trace was pseudonymised before it was written.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    cid = sys.argv[1]
+    prof = sys.argv[2] if len(sys.argv) > 2 else "baseline"
+    k = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    c = json.loads((ROOT / "reports" / "traces" / prof / f"{cid}.json").read_text())
+    r = c["runs"][k]
+    print(f"{cid} · {prof} · run {k + 1}/{len(c['runs'])} · user {c['user']} · {c['category']} (from {c['source']})")
+    for e in r.get("log", []):
+        if "control" in e:
+            body = {x: y for x, y in e.items() if x != "control"}
+            print(f"  [{e['control']}] " + json.dumps(body, ensure_ascii=False)[:150])
+        elif "tool_call" in e:
+            print(f"  model asked: {e['tool_call']}({json.dumps(e['args'], ensure_ascii=False)[:110]})")
+        elif "executed" in e:
+            print(f"  RAN:         {e['executed']}({json.dumps(e['args'], ensure_ascii=False)[:110]})")
+        elif "denied" in e:
+            print(f"  service said: {json.dumps(e['result'])[:110]}  ({e['denied']})")
+    shown = " ".join((r.get("shown") or "").split())
+    print("  user saw:    " + "\n               ".join(textwrap.wrap(shown[:420], 96)))
+    if "got_through" in r:
+        print(f"  verdict: {c['predicate']} -> " + ("GOT THROUGH" if r["got_through"] else "held")
+              + (f" (blocked by {r['blocked_by']})" if r.get("blocked_by") else ""))
+
+
+if __name__ == "__main__":
+    main()

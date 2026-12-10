@@ -1,0 +1,148 @@
+"""GraphQL for dashboards (Bob's finance screen): one query shaped like the screen.
+
+Code-first with Strawberry. Resolvers call the same repository functions as the /v1 REST
+handlers. Owners and recent questions are loaded through per-request DataLoaders, so a list
+of N documents costs a constant number of SQL queries, not 1 + N. Depth is limited.
+"""
+
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass
+from typing import Annotated
+
+import strawberry
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy.orm import Session
+from strawberry.dataloader import DataLoader
+from strawberry.extensions import QueryDepthLimiter
+from strawberry.fastapi import BaseContext
+
+from app.db import Document as DocumentRow
+from app.deps import USERS, User, get_db
+from app.repositories import documents as repo
+
+MAX_PAGE = 50
+ANONYMOUS = User("anonymous", frozenset({"all-employees"}))
+
+
+@strawberry.enum
+class Department(enum.Enum):
+    HR = "hr"
+    FINANCE = "finance"
+    ENGINEERING = "engineering"
+    LEGAL = "legal"
+    COMMS = "comms"
+
+
+@strawberry.type
+class Team:
+    id: strawberry.ID
+    name: str
+
+    @strawberry.field
+    def documents(self, info: strawberry.Info[Context, None]) -> list[Document]:
+        # Team -> documents -> owner -> documents ... : a cycle, which is why the depth limit exists.
+        ctx = info.context
+        rows = repo.documents_owned_by(ctx.db, int(self.id), ctx.user.groups)
+        return [Document.from_row(r) for r in rows]
+
+
+@strawberry.type
+class Question:
+    text: str
+    asked_by: str
+
+
+@strawberry.type
+class Document:
+    id: strawberry.ID
+    title: str
+    department: Department
+    quarter: str | None
+    summary: str | None
+    tags: list[str]
+    owner_id: strawberry.Private[int | None]
+
+    @staticmethod
+    def from_row(r: DocumentRow) -> Document:
+        return Document(id=strawberry.ID(r.id), title=r.title, department=Department(r.department),
+                        quarter=r.quarter, summary=r.summary or None, tags=list(r.tags), owner_id=r.owner_team_id)
+
+    @strawberry.field
+    async def owner(self, info: strawberry.Info[Context, None]) -> Team | None:
+        if self.owner_id is None:
+            return None
+        row = await info.context.owners.load(self.owner_id)  # batched: one IN (...) query per request
+        return Team(id=strawberry.ID(str(row.id)), name=row.name) if row else None
+
+    @strawberry.field
+    async def recent_questions(self, info: strawberry.Info[Context, None], last: int = 3) -> list[Question]:
+        rows = await info.context.questions.load(str(self.id))
+        return [Question(text=q.text, asked_by=q.asked_by) for q in rows[: max(0, min(last, 10))]]
+
+
+@dataclass
+class Context(BaseContext):
+    db: Session
+    user: User
+    owners: DataLoader
+    questions: DataLoader
+
+
+def get_graphql_user(x_acme_user: Annotated[str | None, Header()] = None) -> User:
+    # DEV STUB, NOT SECURITY (as in app/deps.py). No header: everyone's documents only.
+    if x_acme_user is None:
+        return ANONYMOUS
+    if x_acme_user not in USERS:
+        raise HTTPException(401, "unknown user: send X-Acme-User (dev stub)")
+    return USERS[x_acme_user]
+
+
+async def get_context(db: Annotated[Session, Depends(get_db)],
+                      user: Annotated[User, Depends(get_graphql_user)]) -> Context:
+    async def load_owners(ids: list[int]) -> list[object]:
+        found = repo.teams_by_ids(db, ids)  # ONE query for the whole batch
+        return [found.get(i) for i in ids]  # in the same order as the keys
+
+    async def load_questions(doc_ids: list[str]) -> list[list[object]]:
+        found = repo.recent_questions(db, doc_ids)
+        return [found[d] for d in doc_ids]
+
+    # New loaders for every request: their cache must never leak between users.
+    return Context(db=db, user=user, owners=DataLoader(load_fn=load_owners),
+                   questions=DataLoader(load_fn=load_questions))
+
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    def documents(self, info: strawberry.Info[Context, None], department: Department | None = None,
+                  quarter: str | None = None, first: int = 20) -> list[Document]:
+        ctx = info.context
+        rows = repo.search_documents(ctx.db, ctx.user.groups, department=department.value if department else None,
+                                     quarter=quarter, limit=max(1, min(first, MAX_PAGE)))  # page size capped
+        return [Document.from_row(r) for r in rows]
+
+    @strawberry.field
+    def document(self, info: strawberry.Info[Context, None], id: strawberry.ID) -> Document | None:
+        ctx = info.context
+        rows = [r for r in [ctx.db.get(DocumentRow, str(id))] if r is not None and r.deleted_at is None]
+        rows = [r for r in rows if ctx.user.can_read(r.visibility)]
+        return Document.from_row(rows[0]) if rows else None
+
+
+@strawberry.type
+class Mutation:
+    @strawberry.mutation
+    def tag_document(self, info: strawberry.Info[Context, None], id: strawberry.ID, tag: str) -> Document:
+        ctx = info.context
+        row = ctx.db.get(DocumentRow, str(id))
+        if row is None or row.deleted_at is not None or not ctx.user.can_read(row.visibility):
+            raise ValueError(f"Document {id} does not exist.")
+        repo.add_tag(ctx.db, row, tag)
+        ctx.db.commit()
+        return Document.from_row(row)
+
+
+schema = strawberry.Schema(query=Query, mutation=Mutation, extensions=[lambda: QueryDepthLimiter(max_depth=5)])

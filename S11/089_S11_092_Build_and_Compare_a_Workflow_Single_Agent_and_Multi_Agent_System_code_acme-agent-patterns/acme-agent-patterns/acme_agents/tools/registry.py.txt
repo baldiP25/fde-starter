@@ -1,0 +1,167 @@
+"""The tool registry (Section 11, Video 6): typed contracts, safety classes, one strict executor.
+
+  * typed contracts: one Pydantic model per tool (extra="forbid") -> the JSON Schema the model sees
+    (model_json_schema(), never hand-written), and the same model validates what the model sends
+  * safety classes: @tool(safety="read" | "write" | "irreversible"); reads are idempotent by nature,
+    writes must opt in
+  * errors the model can act on: ToolError(code, message, hint, retryable, field), never a traceback
+  * results capped at 1,500 characters, with a pointer to the rest
+  * an audit entry per call: user, tool, safety class, arguments, outcome
+  * the user always comes from the Session, never from a tool argument
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+log = logging.getLogger("acme.tools")
+Safety = Literal["read", "write", "irreversible"]
+MAX_RESULT_CHARS = 1500
+
+
+class ToolError(Exception):
+    """An error the model can act on: a code, a message, a hint, and whether to retry."""
+
+    def __init__(self, code: str, message: str, hint: str = "", retryable: bool = False, field: str | None = None):
+        super().__init__(message)
+        self.payload = {"ok": False, "error": {"code": code, "message": message, "hint": hint,
+                                               "retryable": retryable, **({"field": field} if field else {})}}
+
+
+def ok(**data: Any) -> dict:
+    return {"ok": True, **data}
+
+
+def validation_error(e: ValidationError) -> dict:
+    first = e.errors()[0]
+    loc = ".".join(str(p) for p in first["loc"]) or "arguments"
+    hint = ""
+    if first["type"] == "literal_error":
+        hint = f"allowed values: {first['ctx']['expected']}"
+    elif first["type"] == "string_pattern_mismatch":
+        hint = f"must match {first['ctx']['pattern']}"
+    elif first["type"] == "extra_forbidden":
+        hint = f"'{loc}' is not a parameter of this tool"
+    elif first["type"] == "missing":
+        hint = f"'{loc}' is required"
+    return {"ok": False, "error": {"code": "invalid_argument", "field": loc, "message": first["msg"],
+                                   "hint": hint, "retryable": True}}
+
+
+def truncate(result: dict) -> dict:
+    """Keep tool results short; point to the rest instead of dumping it into context."""
+    s = json.dumps(result, ensure_ascii=False)
+    if len(s) <= MAX_RESULT_CHARS:
+        return result
+    return {"ok": result.get("ok", True), "truncated": True, "preview": s[:MAX_RESULT_CHARS],
+            "hint": "narrow the query or ask for the next page"}
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    args: type[BaseModel]
+    fn: Callable[..., dict]
+    safety: Safety
+    idempotent: bool
+
+    def schema(self) -> dict:
+        """OpenAI-compatible tool definition; parameters straight from the Pydantic model."""
+        params = self.args.model_json_schema()
+        params.pop("title", None)
+        for p in params.get("properties", {}).values():
+            p.pop("title", None)
+        return {"type": "function", "function": {"name": self.name, "description": self.description, "parameters": params}}
+
+
+REGISTRY: dict[str, Tool] = {}
+
+
+def tool(safety: Safety, idempotent: bool | None = None, args: type[BaseModel] | None = None):
+    """Register a tool with its safety class. Reads are idempotent by nature; writes must opt in."""
+    def deco(fn: Callable[..., dict]) -> Callable[..., dict]:
+        model = args or fn.__annotations__["args"]
+        if isinstance(model, str):
+            model = fn.__globals__[model]
+        REGISTRY[fn.__name__] = Tool(fn.__name__, " ".join((fn.__doc__ or "").split()), model, fn, safety,
+                                     idempotent if idempotent is not None else safety == "read")
+        return fn
+    return deco
+
+
+@dataclass
+class Session:
+    """Who is calling and what they can touch. Built by OUR code per run; the model never sees it."""
+    user: str
+    jira: Any = None                                   # tickets.LocalJira or tickets.HttpJira
+    approvals: dict = field(default_factory=dict)      # token -> args hash, issued only by the approval channel
+    paged: list = field(default_factory=list)
+    audit: list = field(default_factory=list)
+    overrides: dict = field(default_factory=dict)      # bench variants: status page, empty runbook, one timeout
+    run_id: str = "run"                                 # idempotency keys are derived from it
+
+
+def args_hash(name: str, args: BaseModel) -> str:
+    return hashlib.sha256(f"{name}:{args.model_dump_json()}".encode()).hexdigest()[:16]
+
+
+def clean_name(name: str) -> str:
+    """gpt-oss on this endpoint sometimes glues a chat-template token onto a tool name
+    ("create_ticket<|channel|>commentary"). Strip exactly that suffix."""
+    return (name or "").split("<|channel|>")[0].strip()
+
+
+def schemas(names: list[str] | None = None) -> list[dict]:
+    return [t.schema() for n, t in REGISTRY.items() if names is None or n in names]
+
+
+def execute(ctx: Session, name: str, raw_args: str | dict, *, idempotency_key: str | None = None,
+            approval_token: str | None = None) -> dict:
+    """Run one tool call proposed by the model. The model never chooses the user, the key or the approval."""
+    raw_name, name = name, clean_name(name)
+    if raw_name != name:
+        log.info("tool name cleaned: %r -> %r", raw_name, name)
+    t = REGISTRY.get(name)
+    if t is None:
+        return {"ok": False, "error": {"code": "unknown_tool", "message": f"no tool named {name}",
+                                       "hint": f"available: {', '.join(REGISTRY)}", "retryable": True}}
+    try:
+        args = (t.args.model_validate(raw_args) if isinstance(raw_args, dict)
+                else t.args.model_validate_json(raw_args or "{}"))            # strict, server side
+    except ValidationError as e:
+        res = validation_error(e)
+        ctx.audit.append({"user": ctx.user, "tool": name, "safety": t.safety, "args": raw_args, "outcome": "invalid_argument"})
+        return res
+    entry = {"user": ctx.user, "tool": name, "safety": t.safety, "args": args.model_dump(),
+             **({"raw_name": raw_name} if raw_name != name else {})}
+    try:
+        if t.safety == "irreversible":
+            h = args_hash(name, args)
+            if approval_token is None or ctx.approvals.get(approval_token) != h:
+                from acme_agents.tools.approvals import preview
+                entry["outcome"] = "pending_approval"
+                ctx.audit.append(entry)
+                return {"ok": True, "status": "pending_approval", "dry_run": True, "approval_id": h,
+                        "preview": preview(name, args),
+                        "hint": "a human must approve this exact action; tell the user it is waiting for approval"}
+            ctx.approvals.pop(approval_token, None)        # one-time token
+        result = t.fn(args, ctx, idempotency_key) if t.safety == "write" else t.fn(args, ctx)
+    except ToolError as e:
+        result = e.payload
+    except Exception as e:  # noqa: BLE001 -- a crash is an observation, never a traceback
+        log.exception("tool %s crashed", name)
+        result = {"ok": False, "error": {"code": "internal", "message": f"{name} failed ({type(e).__name__})",
+                                         "hint": "try again later or continue without it", "retryable": True}}
+    entry["outcome"] = "ok" if result.get("ok") else result["error"]["code"]
+    ctx.audit.append(entry)
+    return truncate(result)

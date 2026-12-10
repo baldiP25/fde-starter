@@ -1,0 +1,273 @@
+"""Generate the Acme text corpus the mini GPT trains on: deterministic, fictional, about 1.2 MB.
+
+    python scripts/make_corpus.py          # -> data/corpus.txt, data/train.txt, data/val.txt
+
+Everything is FICTIONAL course data. Acme Corp, its people, policies and figures are invented
+here. The fixed documents reuse Section 2's generator (acme-doc-processor/scripts/make_corpus.py:
+the HR Handbook 2026, runbooks, all-hands posts); the rest is many more paragraphs written from
+templates with a seeded random generator, so every run produces the same bytes.
+
+Documents are separated by a blank line. Every tenth document goes to the validation split.
+"""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+SEED = 2026
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+TARGET_BYTES = 1_200_000
+
+# ---------------------------------------------------------------- facts (fictional Acme policy)
+LEAVE = [("Germany", 16), ("France", 16), ("India", 26), ("the United Kingdom", 20),
+         ("the United States", 12), ("Japan", 14), ("Brazil", 17), ("Singapore", 16)]
+CITIES = {"Germany": "Berlin", "France": "Paris", "India": "Bengaluru", "the United Kingdom": "London",
+          "the United States": "Austin", "Japan": "Tokyo", "Brazil": "Sao Paulo", "Singapore": "Singapore"}
+ERRORS = [("E-4012", "card-network timeout", "payments", "retry with the same idempotency key"),
+          ("E-4013", "duplicate idempotency key", "payments", "return the stored result"),
+          ("E-5001", "internal error", "payments", "check the service logs and page on-call"),
+          ("E-2201", "search index stale", "search", "restart the index refresh job"),
+          ("E-3105", "token expired", "identity", "ask the user to sign in again"),
+          ("E-7002", "VPN tunnel dropped", "vpn", "reconnect and check the client version")]
+ONCALL = {"payments": "Priya", "search": "Wei", "identity": "Sam", "vpn": "Marco"}
+PEOPLE = ["Lena", "Priya", "Marco", "Alice", "Bob", "Jonas", "Wei", "Sam", "Aisha", "Arjun", "Mira", "Tom"]
+TEAMS = ["Payments", "Platform", "Security", "Finance", "HR", "IT", "Search", "Identity"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December"]
+TOPICS = ["incident response", "laptop setup", "travel booking", "expense claims", "office access",
+          "code review", "release checklists", "data retention", "meeting rooms", "on-call rotation",
+          "security training", "remote work", "learning budget", "badge access", "VPN access"]
+
+# ---------------------------------------------------------------- Section 2's fixed documents
+HANDBOOK_PAGES = {
+    1: "Acme Corp HR Handbook 2026. This handbook applies to all Acme employees worldwide. Local law always wins where it is more generous.",
+    3: "Working hours. The standard week is 40 hours. Core hours are 10:00-15:00 local time. Overtime must be approved by your manager in the HR portal.",
+    5: "Leave overview. Annual leave: 28 days plus public holidays. Unused days (max 5) carry over to March 31 of the next year.",
+    9: "Sick leave. Tell your manager on the first day. From day 4 a doctor's note is required. Sick leave does not reduce annual leave.",
+    12: "Family leave. Up to 5 paid days per year to care for a family member. Bereavement leave: 5 days.",
+    14: "Parental leave by country. All parents are eligible after their probation period. Leave is fully paid. "
+        + " ".join(f"{c[0].upper() + c[1:]}: {w} weeks." for c, w in LEAVE)
+        + " Apply in the HR portal at least 8 weeks before the expected start date.",
+    17: "Benefits. Pension contribution 5 %, health insurance per country, a learning budget of EUR 1,500 per year.",
+    19: "Leaving Acme. Notice periods follow your contract. Return your laptop and badge on your last day.",
+}
+FIXED = [
+    "Runbook: payments service. Owner: Payments team. E-4012: card-network timeout. The card network did not answer "
+    "within 8 seconds. Retry the request with the SAME idempotency key, never a new one: that risks a double charge. "
+    "If more than 2 % of payments fail with E-4012 for 5 minutes, page Payments on-call. Check the card network "
+    "status page before escalating.",
+    "Postmortem: 2026-08-14 payments degradation. Duration 37 minutes. Cause: a card-network timeout storm (E-4012) "
+    "and retries without idempotency keys. Fix: keys on every retry.",
+    "ADR 007: idempotency keys for payment retries. Status: accepted. Every payment request carries a "
+    "client-generated key; retries reuse it.",
+    "Travel policy. Book through the travel portal. Economy class for flights under 6 hours. Hotel cap: EUR 180 per "
+    "night in Berlin, USD 250 in New York.",
+    "Remote work. Up to 3 days a week from home. Working from another country: max 20 days per year, approved by HR.",
+    "All-hands, August 2026. Audience: all employees. New parental-leave policy: see HR Handbook page 14.",
+    "All-hands, September 2026. Audience: all employees. Payments reliability work after the August incident. "
+    "Hackathon in November.",
+    "Berlin office move. From October 12 the Berlin team works from Torstrasse 1. Badges are updated automatically.",
+    "IT security reminder. Never paste API keys or passwords into chat. Report phishing to security@acme.example.",
+    "Expense policy. Submit receipts within 30 days. Meals up to EUR 60 per day when travelling.",
+]
+
+
+def handbook() -> list[str]:
+    return [f"Acme HR Handbook 2026, page {p}. {body}" for p, body in sorted(HANDBOOK_PAGES.items())]
+
+
+# ---------------------------------------------------------------- template generators
+def leave_doc(r: random.Random) -> str:
+    country, weeks = r.choice(LEAVE)
+    city, who = CITIES[country], r.choice(PEOPLE)
+    return r.choice([
+        f"Parental leave in {country} is {weeks} weeks, fully paid, according to the HR Handbook 2026, page 14. "
+        f"Apply in the HR portal at least 8 weeks before the expected start date.",
+        f"Question from {who} in {city}: how many weeks of parental leave do I get? Answer: employees based in "
+        f"{country} receive {weeks} weeks of fully paid parental leave (HR Handbook 2026, page 14).",
+        f"HR note. For colleagues in {country}, paid parental leave is {weeks} weeks. All parents are eligible after "
+        f"their probation period. Local law always wins where it is more generous.",
+        f"{who} asked HR about family leave in {city}. Parental leave for employees in {country} is {weeks} weeks. "
+        f"Family leave is up to 5 paid days per year. Bereavement leave is 5 days.",
+        f"Reminder from HR: the parental leave table is on page 14 of the HR Handbook 2026. In {country} it is "
+        f"{weeks} weeks. Requests go through the HR portal.",
+    ])
+
+
+def error_doc(r: random.Random) -> str:
+    code, meaning, service, action = r.choice(ERRORS)
+    who, mins, rate = ONCALL[service], r.randint(4, 90), r.choice([1, 2, 3, 5])
+    day, month = r.randint(1, 28), r.choice(MONTHS)
+    return r.choice([
+        f"Runbook: {service} service. {code}: {meaning}. First {action}. If more than {rate} % of requests fail "
+        f"with {code} for 5 minutes, page {service} on-call. Today the {service} on-call engineer is {who}.",
+        f"Incident note, {day} {month} 2026. {code} spiking on the {service} service for {mins} minutes. "
+        f"{who} was on call. Action taken: {action}. Root cause: {meaning}. Follow-up ticket opened.",
+        f"Alert: {code} ({meaning}) on {service}. Runbook step one: {action}. Escalate to {who} if it repeats "
+        f"3 times in 10 minutes.",
+        f"Postmortem summary. Service: {service}. Error: {code}, {meaning}. Duration: {mins} minutes. "
+        f"What went well: the runbook was clear. What to improve: alerts fired late. Owner: {who}.",
+        f"Chat from the {service} channel: \"{code} again on checkout?\" {who}: \"Yes, {meaning}. I will {action}.\"",
+    ])
+
+
+def allhands_doc(r: random.Random) -> str:
+    month, who, team = r.choice(MONTHS), r.choice(PEOPLE), r.choice(TEAMS)
+    topic = r.choice(TOPICS)
+    return r.choice([
+        f"All-hands, {month} 2026. Audience: all employees. {who} from {team} presented the work on {topic}. "
+        f"The Berlin office moves in October. Questions go to the intranet FAQ.",
+        f"Acme newsletter, {month} 2026. Welcome to our new joiners in Berlin and Bengaluru! The {team} team "
+        f"shared tips on {topic}. The hackathon is in November: AI assistants for internal documents.",
+        f"All-hands recap, {month}. {team} reported progress on {topic}. Payments reliability improved after "
+        f"the August incident. The new assistant answers HR, IT and runbook questions with citations.",
+        f"Town hall notes, {month} 2026. {who} answered questions about {topic} and remote work: up to 3 days "
+        f"a week from home. Finance pages on the intranet are restricted to the Finance team.",
+    ])
+
+
+def it_doc(r: random.Random) -> str:
+    who, city = r.choice(PEOPLE), r.choice(list(CITIES.values()))
+    mins = r.randint(2, 45)
+    return r.choice([
+        f"IT ticket from {who} in {city}: VPN drops every morning. The VPN client was out of date. IT updated it "
+        f"and the tunnel stayed up. If the VPN drops again, reconnect and check the client version.",
+        f"IT help. Laptops lock after {mins} minutes without input. Never copy customer data to personal cloud "
+        f"storage. Security training is due within 7 days of joining.",
+        f"IT ticket: {who} cannot reach the HR portal from {city}. Cause: an expired token (E-3105). Fix: sign "
+        f"in again. The ticket was closed in {mins} minutes.",
+        f"Onboarding checklist for {who} in {city}: laptop and badge, HR portal account, security training within "
+        f"7 days, meet your buddy, read the HR Handbook 2026.",
+    ])
+
+
+def finance_doc(r: random.Random) -> str:
+    q, who = r.choice(["Q1", "Q2", "Q3"]), r.choice(PEOPLE)
+    return r.choice([
+        f"Finance FAQ. Purchases over EUR 10,000 need two quotes and a finance approver. {who} from Finance "
+        f"answers procurement questions on Tuesdays.",
+        f"Expense reminder: submit receipts within 30 days. Meals up to EUR 60 per day when travelling. "
+        f"{q} expense reports are due on the fifth working day after the quarter ends.",
+        f"The {q} report is restricted to the Finance team. Ask Finance for the numbers; the assistant does "
+        f"not answer margin questions for other teams.",
+    ])
+
+
+NOTES = [
+    "Badges are personal: do not lend yours, even to a colleague who forgot theirs.",
+    "Visitors sign in at reception and wear a visitor badge at all times.",
+    "Meeting rooms can be booked for at most two hours; recurring bookings need approval from facilities.",
+    "The canteen in Berlin serves a vegetarian dish every day and closes at half past two.",
+    "Printers on every floor support secure release: your job prints only when you tap your badge.",
+    "Lost a laptop? Report it to IT within one hour so the device can be locked remotely.",
+    "Passwords must be at least fourteen characters; use the company password manager.",
+    "Multi-factor authentication is required for email, the HR portal and the source repositories.",
+    "Customer data stays in approved systems. Screenshots of customer records must not be shared in chat.",
+    "Production access is granted for eight hours at a time and every session is logged.",
+    "Pull requests need one approving review; changes to payment code need two.",
+    "Feature flags default to off. Remove a flag within ninety days of a full rollout.",
+    "Every service publishes a dashboard with latency, error rate and saturation.",
+    "Error budgets are reviewed monthly; a burned budget freezes risky releases.",
+    "Database migrations must be backwards compatible with the previous release.",
+    "Secrets live in the vault, never in source code, tickets or environment files that get committed.",
+    "Dependency updates are merged weekly after the automated tests pass.",
+    "Logs are kept for thirty days; audit logs for seven years.",
+    "The data warehouse refreshes nightly at two o'clock Central European Time.",
+    "Quarterly business reviews include revenue, churn, support volume and cloud spend.",
+    "Invoices are paid within thirty days; urgent payments need approval from the finance director.",
+    "Corporate cards may not be used for personal purchases, even if you plan to repay them.",
+    "Mileage is reimbursed at the published rate when no train connection is reasonable.",
+    "Conference attendance comes out of the learning budget; talks by employees are funded separately.",
+    "Mentoring circles meet every second Thursday; anyone can join.",
+    "Performance conversations happen twice a year, in spring and in autumn.",
+    "Promotions are decided by a calibration committee with members from at least two departments.",
+    "Interview loops include a structured exercise, a values conversation and a reference check.",
+    "Contractors receive access only to the projects listed in their statement of work.",
+    "Ergonomic equipment such as monitors, chairs and keyboards can be ordered through the IT shop.",
+    "Bicycles may be parked in the courtyard; e-scooters must not be charged inside the building.",
+    "Fire drills take place twice a year. Leave by the nearest staircase, never by the elevator.",
+    "First aiders are listed on the intranet and on the noticeboard next to each kitchen.",
+    "Quiet zones are for focused work; take calls in the phone booths.",
+    "The help desk answers in English and German from eight until six on working days.",
+    "Wie viele Wochen Elternzeit habe ich in Deutschland? Die Antwort steht im HR Handbook 2026 auf Seite 14.",
+    "Gesetzliche Elternzeit ist ein eigener Anspruch; bezahlte Elternzeit bei Acme regelt das Handbuch.",
+    "Bitte reichen Sie Belege innerhalb von dreissig Tagen ein.",
+    "Le congé parental en France est de seize semaines, entièrement payé par Acme.",
+    "Kubernetes clusters are upgraded one minor version at a time, staging first.",
+    "Incident commanders rotate weekly; the commander owns communication, not the fix.",
+    "Status page updates go out every thirty minutes during a major incident.",
+    "Blameless postmortems focus on systems and signals, not on individuals.",
+    "Synthetic checks call the checkout flow every minute from three regions.",
+    "Capacity planning assumes twice the peak traffic of the previous Black Friday.",
+    "The search team measures relevance with a golden set of three hundred queries.",
+    "The assistant must cite a source for every answer and refuse when no source supports it.",
+    "Access control lists decide which documents each employee may retrieve.",
+    "Prompt templates are versioned and reviewed like code.",
+    "Evaluation runs nightly against the golden questions; regressions block the release.",
+    "Tokens cost money: long prompts are summarised or retrieved selectively.",
+    "Model upgrades are deployments: pin the version and roll back if the evaluation drops.",
+    "Office plants are watered on Mondays and Thursdays by the facilities team.",
+    "Parking permits are renewed every January through the facilities portal.",
+    "Sustainability goals include renewable electricity for every office by the end of next year.",
+    "Volunteering days: every employee may take two paid days per year for charity work.",
+    "Hybrid meetings start with the remote participants and use a shared document for notes.",
+    "Translation of customer letters into German, French and Japanese is handled by the language desk.",
+    "Archive boxes are collected on the last Friday of every month.",
+    "Hardware refresh: laptops are replaced after four years, phones after three.",
+]
+
+
+def notes_doc(r: random.Random) -> str:
+    team, who = r.choice(TEAMS), r.choice(PEOPLE)
+    picked = r.sample(NOTES, r.randint(3, 5))
+    return f"{team} notes, shared by {who}. " + " ".join(picked)
+
+
+def log_doc(r: random.Random) -> str:
+    """A few payments-gateway log lines, in the format of Section 2's payments-gateway.log."""
+    levels = ["INFO"] * 17 + ["WARN"] * 2 + ["ERROR"]
+    msgs = {"INFO": ["payment authorised", "payment captured", "refund issued", "health check ok"],
+            "WARN": ["slow card-network response", "retrying with idempotency key"],
+            "ERROR": ["E-4012 card-network timeout", "E-4013 duplicate idempotency key", "E-5001 internal error"]}
+    sec, lines = r.randint(0, 2_000_000), []
+    for _ in range(r.randint(3, 6)):
+        sec += r.randint(0, 3)
+        lvl = r.choice(levels)
+        lines.append(f"2026-09-{1 + sec // 86400 % 28:02d}T{sec // 3600 % 24:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}Z "
+                     f"{lvl:<5} payments-gateway {r.choice(msgs[lvl])} ms={r.randint(3, 9000)}")
+    return "\n".join(lines)
+
+
+GENERATORS = [(leave_doc, 3), (error_doc, 3), (allhands_doc, 2), (it_doc, 2), (finance_doc, 1), (notes_doc, 3),
+              (log_doc, 1)]
+
+
+def documents() -> list[str]:
+    r = random.Random(SEED)
+    docs = handbook() + FIXED
+    gens = [g for g, w in GENERATORS for _ in range(w)]
+    size = sum(len(d) + 2 for d in docs)
+    while size < TARGET_BYTES:
+        d = r.choice(gens)(r)
+        docs.append(d)
+        size += len(d.encode()) + 2
+    return docs
+
+
+def main() -> None:
+    docs = documents()
+    DATA.mkdir(exist_ok=True)
+    train = [d for i, d in enumerate(docs) if i % 10 != 9]
+    val = [d for i, d in enumerate(docs) if i % 10 == 9]
+    for name, part in [("corpus", docs), ("train", train), ("val", val)]:
+        (DATA / f"{name}.txt").write_text("\n\n".join(part) + "\n", encoding="utf-8", newline="\n")
+    text = (DATA / "corpus.txt").read_text(encoding="utf-8")
+    print(f"wrote data/corpus.txt: {len(docs):,} documents, {len(text.encode()):,} bytes, "
+          f"{text.count(chr(10)):,} lines")
+    print(f"split: data/train.txt {len(train):,} docs, data/val.txt {len(val):,} docs (every 10th document)")
+
+
+if __name__ == "__main__":
+    main()

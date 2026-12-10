@@ -1,0 +1,95 @@
+"""Where records go.
+
+JsonlSink appends one JSON object per line and flushes + fsyncs every line, so a crash
+loses at most the line being written, never the records before it. A torn last line
+(no newline: the process died mid-write) is trimmed the next time the file is opened.
+atomic_write_text() is for whole files (the run summary): temp file + os.replace.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from types import TracebackType
+from typing import IO, Any, Literal, Protocol, Self
+
+
+class Sink(Protocol):
+    def write(self, record: dict[str, Any]) -> None: ...
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Readers see the old file or the new one, never half of one (os.replace is atomic)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def trim_torn_line(path: Path) -> int:
+    """If the file doesn't end with a newline, cut it back to the last complete line."""
+    if not path.exists() or path.stat().st_size == 0:
+        return 0
+    with path.open("rb+") as fh:
+        data = fh.read()
+        if data.endswith(b"\n"):
+            return 0
+        keep = data.rfind(b"\n") + 1
+        fh.truncate(keep)
+        return len(data) - keep
+
+
+def read_done(path: Path, key: str = "sha256") -> set[str]:
+    """The `key` of every complete record already in a JSONL file (for resuming a run)."""
+    if not path.exists():
+        return set()
+    trim_torn_line(path)
+    done = set()
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                done.add(json.loads(line)[key])
+    return done
+
+
+class JsonlSink:
+    """JSON Lines, one record per line, checkpointed per record. Use it in a `with` block."""
+
+    def __init__(self, path: Path, mode: Literal["a", "w"] = "a") -> None:
+        self.path = path
+        self.mode = mode
+        self.count = 0
+        self._fh: IO[str] | None = None
+
+    def __enter__(self) -> Self:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.mode == "a":
+            trim_torn_line(self.path)
+        self._fh = self.path.open(self.mode, encoding="utf-8")
+        return self
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self._fh is None:
+            raise RuntimeError("JsonlSink is not open: use `with JsonlSink(path) as sink:`")
+        self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")   # one write per record
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
+        self.count += 1
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
+                 tb: TracebackType | None) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __len__(self) -> int:
+        return self.count

@@ -1,0 +1,61 @@
+"""Check the setup without ever printing a secret: masked key, live model ping, Docker, database, services."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import subprocess
+import time
+
+import httpx
+
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
+
+
+def masked(v: str) -> str:
+    return v[:6] + "****…****" if v.startswith("nvapi-") else "****"
+
+
+def line(ok: bool, what: str, detail: str = "") -> None:
+    print(f"  {'ok ' if ok else 'NO '} {what:22} {detail}")
+
+
+key = os.environ.get("NVIDIA_API_KEY", "")
+real = key.startswith("nvapi-") and "your-key" not in key
+line(real, "NVIDIA_API_KEY", masked(key) if key else "not set (cp .env.example .env, add your key)")
+if real:
+    from openai import OpenAI
+
+    t0 = time.time()
+    try:
+        r = OpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=key, timeout=60).chat.completions.create(
+            model="openai/gpt-oss-20b", messages=[{"role": "user", "content": "Reply with the single word: pong"}],
+            max_tokens=200, temperature=0, reasoning_effort="low")
+        line(True, "model ping", f"openai/gpt-oss-20b -> {(r.choices[0].message.content or '').strip()!r} in {time.time() - t0:.1f} s")
+    except Exception as e:  # noqa: BLE001
+        line(False, "model ping", type(e).__name__)
+docker = shutil.which("docker")
+if docker:
+    p = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True)
+    line(p.returncode == 0, "Docker", f"server {p.stdout.strip()}" if p.returncode == 0 else "not running (start Docker Desktop)")
+else:
+    line(False, "Docker", "not installed")
+try:
+    import psycopg
+
+    from db.client import DSN_RO
+
+    with psycopg.connect(DSN_RO, connect_timeout=2) as c:
+        line(True, "PostgreSQL", f"finance_ro connected · {c.info.server_version // 10000}.x · read-only default: "
+                                 f"{c.execute('SHOW default_transaction_read_only').fetchone()[0]}")
+except Exception as e:  # noqa: BLE001
+    line(False, "PostgreSQL", f"not reachable yet (make db-up db-seed) [{type(e).__name__}]")
+for name, url in [("MCP server", "http://127.0.0.1:8200/.well-known/oauth-protected-resource/mcp"),
+                  ("Finance agent", "http://127.0.0.1:8300/.well-known/agent-card.json"),
+                  ("local mocks", "http://127.0.0.1:8409/state")]:
+    try:
+        httpx.get(url, timeout=1)
+        line(True, name, url.split("/.well")[0].split("/state")[0])
+    except httpx.HTTPError:
+        line(False, name, "not running yet (make up)")

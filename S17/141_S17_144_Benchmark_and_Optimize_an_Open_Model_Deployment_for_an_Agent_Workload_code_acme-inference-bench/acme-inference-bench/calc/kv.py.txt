@@ -1,0 +1,73 @@
+"""KV-cache arithmetic from a model's config.json. A calculation, not a measurement.
+
+  python -m calc.kv --config calc/configs/Qwen2.5-1.5B-Instruct.config.json --prefix 2400 --calls 32 --budget-gib 4
+
+Per token  = 2 (K and V) x layers x KV heads x head_dim x bytes per element
+Per prefix = per token x prefix tokens  (one private copy per call if nothing is shared)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+GiB, MiB, KiB = 2**30, 2**20, 2**10
+
+
+def head_dim(cfg: dict) -> int:
+    return cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
+
+
+def per_token_bytes(cfg: dict, bytes_per_el: int = 2) -> int:
+    kv_heads = cfg.get("num_key_value_heads", cfg["num_attention_heads"])
+    return 2 * cfg["num_hidden_layers"] * kv_heads * head_dim(cfg) * bytes_per_el
+
+
+def report(cfg: dict, a) -> list[str]:
+    hd, kvh, L = head_dim(cfg), cfg.get("num_key_value_heads", cfg["num_attention_heads"]), cfg["num_hidden_layers"]
+    b = per_token_bytes(cfg, a.bytes)
+    out = [f"layers {L}  kv_heads {kvh}  head_dim {hd}  bytes {a.bytes}",
+           f"per token      2 x {L} x {kvh} x {hd} x {a.bytes} = {b:,} B ({b / KiB:.0f} KiB)"]
+    pre = b * a.prefix
+    out.append(f"one prefix     {a.prefix:,} tokens = {pre / MiB:.1f} MiB")
+    priv = b * a.calls * (a.prefix + a.tail)
+    shared = b * (a.prefix + a.calls * a.tail)
+    out.append(f"{a.calls} calls, private copies : {priv / GiB:.2f} GiB")
+    out.append(f"{a.calls} calls, shared prefix  : {shared / GiB:.2f} GiB")
+    budget = a.budget_gib * GiB
+    n_priv = int(budget // (b * (a.prefix + a.tail)))
+    n_shared = int((budget - pre) // (b * a.tail))
+    out.append(f"fit in {a.budget_gib:g} GiB      : {n_priv} calls private, {n_shared} calls shared")
+    if a.transfer_gbps:   # prefill -> decode hand-off (Video 6): bytes / link speed, nominal, no overlap
+        out.append(f"transfer       {a.prefix:,} tokens = {pre:,} B = {pre / 1e9:.3f} GB")
+        for g in a.transfer_gbps:
+            out.append(f"  at {g:g} GB/s : {pre / (g * 1e9) * 1e3:.1f} ms")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", nargs="+", required=True, help="one or more config.json files")
+    ap.add_argument("--prefix", type=int, default=2400, help="shared prefix (or prompt) tokens per call")
+    ap.add_argument("--tail", type=int, default=300, help="private tokens per call (question + answer)")
+    ap.add_argument("--calls", type=int, default=32, help="concurrent calls")
+    ap.add_argument("--budget-gib", type=float, default=4.0, help="memory left for the KV cache")
+    ap.add_argument("--bytes", type=int, default=2, help="bytes per element (2 = bf16/fp16, 1 = fp8)")
+    ap.add_argument("--transfer-gbps", type=lambda s: [float(x) for x in s.split(",")], default=None,
+                    help="link speeds in GB/s (bytes), e.g. 50,12.5,400: time to move one prompt's KV")
+    ap.add_argument("--brief", action="store_true", help="one line per config")
+    a = ap.parse_args()
+    for path in a.config:
+        cfg = json.loads(Path(path).read_text())
+        if a.brief:
+            b = per_token_bytes(cfg, a.bytes)
+            print(f"{Path(path).name.replace('.config.json', ''):<40} {b / KiB:6.0f} KiB/token   "
+                  f"{a.prefix:,}-token prefix {b * a.prefix / MiB:7.1f} MiB")
+            continue
+        if len(a.config) > 1:
+            print(f"== {Path(path).name}")
+        print("\n".join(report(cfg, a)))
+
+
+if __name__ == "__main__":
+    main()

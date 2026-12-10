@@ -1,0 +1,1 @@
+"""Vision as perception for the assistant: screenshot extraction with validation, video frame sampling."""

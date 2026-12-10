@@ -1,0 +1,17 @@
+"""`make rag-ask WHO=alice Q="..."`: call acme-rag's /ask directly as a user (dev token), print status and JSON."""
+import json
+import sys
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acme_agents import data, rag_client  # noqa: E402
+
+user, question = sys.argv[1], sys.argv[2]
+rag_user = data.users()[user]["rag_user"]
+tok = httpx.get(f"{rag_client.URL}/dev/token", params={"user": rag_user}, timeout=10).json()["token"]
+r = httpx.post(f"{rag_client.URL}/ask", json={"question": question}, timeout=90, headers={"Authorization": f"Bearer {tok}"})
+print(f"POST /ask as {user} (acme-rag account {rag_user}) -> HTTP {r.status_code}")
+body = r.json()
+print(json.dumps({"answer": body.get("answer"), "citations": body.get("citations")}, indent=1, ensure_ascii=False))

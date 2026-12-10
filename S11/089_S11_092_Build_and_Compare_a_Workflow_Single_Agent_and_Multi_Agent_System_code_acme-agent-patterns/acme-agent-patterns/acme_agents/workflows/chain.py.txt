@@ -1,0 +1,63 @@
+"""Prompt chaining with gates (Section 11, Video 2).
+
+note -> extract (LLM) -> gate 1 -> runbook lookup (plain code) -> gate 2 -> draft (LLM) -> gate 3
+Any failed gate returns a "human" outcome with the gate's name: never a guess.
+
+    python -m acme_agents.workflows.chain "Pager at 02:10. payments-service: E-4012 spiking ..."
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+
+from acme_agents import data
+from acme_agents.llm import Meter
+from acme_agents.workflows.common import DASHES, ask, parse_json
+
+CODE = re.compile(r"^E-\d{4}$")
+SEVERITIES = ("sev1", "sev2", "sev3")
+
+
+def extract_prompt() -> str:
+    return ('Extract fields from an incident note. Reply with JSON only: '
+            '{"service": one of ' + json.dumps(data.services()) + ' or null, '
+            '"error_code": "E-####" or null, "severity": "sev1"|"sev2"|"sev3"}. '
+            'Use null for service or error_code when the note does not say. Always judge severity: '
+            'sev1 = customers cannot pay or log in at all, sev2 = some customers affected, sev3 = little or no customer impact.')
+
+
+DRAFT = ("Write a status update for Marco, the engineering manager. At most 60 words. "
+         "State the impact, the error code, and the next step with its runbook id. Plain text.")
+
+
+def gate_fields(f) -> bool:
+    """Gate 1: the extraction is usable (known service, E-#### code, a severity)."""
+    return bool(f) and f.get("service") in data.services() and bool(CODE.match(f.get("error_code") or "")) \
+        and f.get("severity") in SEVERITIES
+
+
+def gate_draft(text: str, code: str, rb_id: str) -> bool:
+    """Gate 3: the draft says what it must, briefly (after normalising Unicode dashes)."""
+    text = text.translate(DASHES)
+    return len(text.split()) <= 60 and code in text and rb_id in text
+
+
+def chain(note: str, meter: Meter | None = None) -> dict:
+    f = parse_json(ask(extract_prompt(), note, meter))
+    if not gate_fields(f):
+        return {"outcome": "human", "stopped_at": "gate 1: fields", "fields": f}
+    section = data.runbooks().get(f["error_code"])            # step 2 is plain code, not a model call
+    if not section:
+        return {"outcome": "human", "stopped_at": "gate 2: no runbook section", "fields": f}
+    step = next((s for s in section["steps"] if "fail over" in s or "roll back" in s), section["steps"][0])
+    facts = json.dumps({**f, "runbook_id": section["id"], "next_step": step, "note": note})
+    text = ask(DRAFT, facts, meter)
+    ok = gate_draft(text, f["error_code"], section["id"])
+    return {"outcome": "draft" if ok else "human", "stopped_at": None if ok else "gate 3: draft", "fields": f, "draft": text}
+
+
+if __name__ == "__main__":
+    m = Meter()
+    print(json.dumps(chain(" ".join(sys.argv[1:]), m), indent=1))
+    print(f"calls {m.calls}, tokens {m.prompt_tokens}+{m.completion_tokens}")

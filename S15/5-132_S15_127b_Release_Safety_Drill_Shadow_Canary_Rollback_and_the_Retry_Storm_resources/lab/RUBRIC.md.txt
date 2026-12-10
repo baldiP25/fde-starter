@@ -1,0 +1,18 @@
+# Rubric (S15 8b lab)
+
+Automated: `LAB_TARGET=<your workspace> python -m pytest -q` (86 tests). Manual: items 5–7. Pass = all tests green
+and at least "meets" on 5, 6 and 7.
+
+| # | Criterion | Evidence | Meets | Exceeds |
+|---|---|---|---|---|
+| 1 | Flags + rollback | `test_01` (13) + e2e | deterministic SHA-256 buckets; sticky monotone ramp; rollback is idempotent and effective on the next request; a rolled-back flag cannot be ramped | adds a per-tenant kill switch with tests |
+| 2 | Bounded retries | `test_02` (16) + e2e | retryable kinds only; max attempts; full jitter inside the cap; Retry-After honoured; no retry past the deadline; retries ≤ max_tokens + ratio × requests | explains (in THRESHOLDS.md) why retries belong at ONE layer, with the SRE book's multiplication example |
+| 3 | Cost + caps | `test_03` (12) + e2e | every billed attempt charged, shadow on the platform account; reservations so spend never crosses a cap; ledger reconciles with the invoice | shows the overshoot of check-then-call with your own test |
+| 4 | Shadow, canary, recovery | `test_04`, `test_05` (24) + e2e | zero user impact; the three halt rules in order with the right windows; six recovery checks | adds a seventh recovery check you can defend (e.g. queue drained) |
+| 5 | Thresholds justified | `THRESHOLDS.md` | every number traced to the SLO, a measured baseline, a sample-size calculation or a measured false-alarm rate, with the command used | compares two rule designs over ≥ 100 seeds and argues the trade-off for the on-call team |
+| 6 | Honest statistics | `THRESHOLDS.md` §4–5 | reports false-alarm and detection rates WITH intervals; says what a small canary cannot detect | proposes and measures an exact or sequential test |
+| 7 | Labelling + safety | review | every time quoted is labelled simulated; prices labelled illustrative; nothing real (keys, accounts, endpoints, people) in your files | — |
+
+Common deductions: hard-coding fixture numbers or seeds in `relsafe/`; editing tests, fixtures or the given
+modules (`sim.py`, `provider.py`) to make tests pass; using `hash()`/unseeded `random`; quoting a simulated time
+as if it were measured.

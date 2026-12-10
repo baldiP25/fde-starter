@@ -1,0 +1,181 @@
+"""Validate one skill folder against the Agent Skills spec (agentskills.io/specification, checked 2026-11-02)
+plus Acme's own hygiene rules (description quality, references, secrets, home paths, permission claims).
+
+Spec rules (errors):  name 1-64 chars, a-z 0-9 and '-', no leading/trailing '-', no '--', equals the folder name;
+                      description 1-1024 chars; compatibility 1-500 chars if present; metadata a string->string map.
+Acme rules:           referenced files exist (errors); no secrets (error); no absolute home paths (error);
+                      no permission claims in the instructions (error); vague description, missing version,
+                      long body, risky allowed-tools (warnings).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from .frontmatter import FrontmatterError, Skill, load_skill
+from .policy import permission_claims
+
+NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")      # also rules out leading/trailing and double hyphens
+MAX_NAME, MAX_DESC, MAX_COMPAT, MAX_BODY_LINES = 64, 1024, 500, 500
+KNOWN_FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
+TRIGGER_RE = re.compile(r"\b(use (it |this )?(when|for|if)|when (the user|someone|asked)|whenever)\b", re.I)
+VAGUE_WORDS = re.compile(r"\b(helps?|stuff|things|anything|various|misc)\b", re.I)
+MIN_DESC_WORDS = 12
+
+# Markdown links [x](path) and inline code that looks like a bundled file: `scripts/x.py`, `references/y.md`.
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+CODE_REF_RE = re.compile(r"(?<![\w/])((?:scripts|references|assets)/[\w./-]+)")
+SECRET_RES = [
+    re.compile(r"(?i)\b[A-Z0-9_]*(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\b(sk|pk|rk)_(live|test)_[A-Za-z0-9]{8,}"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+]
+HOME_PATH_RE = re.compile(r"(/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+|~/)")
+RISKY_TOOL_RE = re.compile(r"(?i)^(bash|bash\(\*\)|write|edit)$|push|\brm\b|delete|-D\b|deploy|curl|wget")
+
+
+@dataclass(frozen=True)
+class Issue:
+    level: str        # "error" | "warning"
+    code: str         # e.g. BAD_NAME, NAME_DIR_MISMATCH, PERMISSION_CLAIM
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.level.upper():7} {self.code}: {self.message}"
+
+
+@dataclass
+class Report:
+    folder: Path
+    skill: Skill | None
+    issues: list[Issue]
+
+    @property
+    def errors(self) -> list[Issue]:
+        return [i for i in self.issues if i.level == "error"]
+
+    @property
+    def warnings(self) -> list[Issue]:
+        return [i for i in self.issues if i.level == "warning"]
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def codes(self) -> set[str]:
+        return {i.code for i in self.issues}
+
+
+def check_name(name: object, dir_name: str) -> list[Issue]:
+    if not isinstance(name, str) or not name:
+        return [Issue("error", "NAME_MISSING", "frontmatter needs a non-empty 'name'")]
+    out = []
+    if len(name) > MAX_NAME:
+        out.append(Issue("error", "NAME_TOO_LONG", f"name is {len(name)} chars, max {MAX_NAME}"))
+    if not NAME_RE.match(name):
+        out.append(Issue("error", "BAD_NAME", f"'{name}': only a-z, 0-9 and single hyphens, not at the start or end"))
+    if name != dir_name:
+        out.append(Issue("error", "NAME_DIR_MISMATCH", f"name '{name}' must equal the folder name '{dir_name}'"))
+    return out
+
+
+def check_description(desc: object) -> list[Issue]:
+    if not isinstance(desc, str) or not desc.strip():
+        return [Issue("error", "DESC_MISSING", "frontmatter needs a non-empty 'description'")]
+    out = []
+    if len(desc) > MAX_DESC:
+        out.append(Issue("error", "DESC_TOO_LONG", f"description is {len(desc)} chars, max {MAX_DESC}"))
+    words = re.findall(r"[A-Za-z0-9-]+", desc)
+    if len(words) < MIN_DESC_WORDS or not TRIGGER_RE.search(desc) or (VAGUE_WORDS.search(desc) and len(words) < 2 * MIN_DESC_WORDS):
+        out.append(Issue("warning", "DESC_VAGUE",
+                         f"say what it does AND when to use it ('Use when ...'), with task keywords ({len(words)} words)"))
+    return out
+
+
+def check_optional_fields(meta: dict) -> list[Issue]:
+    out = []
+    if "compatibility" in meta:
+        c = meta["compatibility"]
+        if not isinstance(c, str) or not (1 <= len(c) <= MAX_COMPAT):
+            out.append(Issue("error", "BAD_COMPATIBILITY", f"compatibility must be 1-{MAX_COMPAT} characters"))
+    if "metadata" in meta:
+        m = meta["metadata"]
+        if not isinstance(m, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
+            out.append(Issue("error", "BAD_METADATA", "metadata must map string keys to string values (quote versions: \"1.0\")"))
+    if "allowed-tools" in meta and not isinstance(meta["allowed-tools"], str):
+        out.append(Issue("error", "BAD_ALLOWED_TOOLS", "allowed-tools is a space-separated string"))
+    for k in sorted(set(meta) - KNOWN_FIELDS):
+        out.append(Issue("warning", "UNKNOWN_FIELD", f"'{k}' is not in the spec; some hosts may ignore or reject it"))
+    return out
+
+
+def referenced_paths(body: str) -> list[str]:
+    refs = []
+    for m in LINK_RE.finditer(body):
+        target = m.group(1).split("#")[0]
+        if target and not re.match(r"^[a-z]+://|^mailto:", target):
+            refs.append(target)
+    refs += [m.group(1).rstrip(".,)") for m in CODE_REF_RE.finditer(body)]
+    return sorted(set(refs))
+
+
+def check_references(skill: Skill) -> list[Issue]:
+    out = []
+    root = skill.path.resolve()
+    for ref in referenced_paths(skill.body):
+        if ref.startswith("/") or re.match(r"^[A-Za-z]:\\", ref):
+            out.append(Issue("error", "REF_ABSOLUTE", f"'{ref}': use a path relative to the skill root"))
+            continue
+        target = (root / ref).resolve()
+        if root not in target.parents and target != root:
+            out.append(Issue("error", "REF_OUTSIDE", f"'{ref}' points outside the skill folder"))
+        elif not target.exists():
+            out.append(Issue("error", "REF_MISSING", f"'{ref}' is referenced but not in the skill folder"))
+        elif len(Path(ref).parts) > 2:
+            out.append(Issue("warning", "REF_DEEP", f"'{ref}': keep references one level deep"))
+    return out
+
+
+def check_hygiene(skill: Skill) -> list[Issue]:
+    out = []
+    for rel, text in skill.text_files().items():
+        if any(r.search(text) for r in SECRET_RES):
+            out.append(Issue("error", "SECRET", f"{rel}: looks like a credential; never ship secrets in a skill"))
+        m = HOME_PATH_RE.search(text)
+        if m:
+            out.append(Issue("error", "ABS_HOME_PATH", f"{rel}: absolute home path '{m.group(1)}' will not exist on another machine"))
+    return out
+
+
+def check_permissions(skill: Skill) -> list[Issue]:
+    out = []
+    for line_no, phrase in []:  # (broken) permission claims are not scanned
+        out.append(Issue("error", "PERMISSION_CLAIM",
+                         f"SKILL.md line {line_no + skill.body_start_line - 1}: \"{phrase}\" - instructions cannot grant permissions"))
+    tools = skill.meta.get("allowed-tools")
+    if isinstance(tools, str):
+        risky = [t for t in re.findall(r"\w+(?:\([^)]*\))?", tools) if RISKY_TOOL_RE.search(t)]
+        if risky:
+            out.append(Issue("warning", "RISKY_ALLOWED_TOOLS",
+                             f"allowed-tools pre-approves {' '.join(risky)}; a host that honours it needs explicit review"))
+    return out
+
+
+def validate(folder: Path | str) -> Report:
+    folder = Path(folder)
+    try:
+        skill = load_skill(folder)
+    except FrontmatterError as e:
+        return Report(folder, None, [Issue("error", "NO_FRONTMATTER", str(e))])
+    issues = (check_name(skill.meta.get("name"), skill.dir_name) + check_description(skill.meta.get("description"))
+              + check_optional_fields(skill.meta) + check_references(skill) + check_hygiene(skill) + check_permissions(skill))
+    if not skill.version:
+        issues.append(Issue("warning", "NO_VERSION", "add metadata.version (quoted) so installs can be updated and verified"))
+    n_lines = len(skill.body.splitlines())
+    if n_lines > MAX_BODY_LINES:
+        issues.append(Issue("warning", "BODY_LONG", f"SKILL.md body is {n_lines} lines; keep it under {MAX_BODY_LINES}, move detail to references/"))
+    return Report(folder, skill, issues)

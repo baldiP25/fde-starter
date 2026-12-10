@@ -1,0 +1,53 @@
+"""Acme fixtures (fictional), loaded from data/. One place, so every pattern sees the same world."""
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+@lru_cache(maxsize=None)
+def _yaml(name: str) -> dict:
+    return yaml.safe_load((DATA / name).read_text(encoding="utf-8"))
+
+
+def oncall() -> dict[str, dict]:
+    """service -> {team, oncall, manager}"""
+    return _yaml("oncall.yaml")["services"]
+
+
+def users() -> dict[str, dict]:
+    """desk user -> {name, groups, rag_user}"""
+    return _yaml("users.yaml")["users"]
+
+
+def groups(user: str) -> set[str]:
+    return set(users().get(user, {}).get("groups", []))
+
+
+def services() -> list[str]:
+    return list(oncall())
+
+
+@lru_cache(maxsize=None)
+def _json(name: str):
+    return json.loads((DATA / name).read_text(encoding="utf-8"))
+
+
+def status() -> dict[str, dict]:
+    """The mock status page: service -> {state, note, updated}"""
+    return _json("status.json")["services"] if (DATA / "status.json").exists() else {}
+
+
+def runbooks() -> dict[str, dict]:
+    """error code -> {id, service, title, steps}"""
+    return _yaml("runbooks.yaml")["runbooks"] if (DATA / "runbooks.yaml").exists() else {}
+
+
+def tickets_seed() -> dict:
+    """{open: [...], existing_e4012: {...}, next_id}: the mock Jira at the start of a run."""
+    return _json("tickets_seed.json")

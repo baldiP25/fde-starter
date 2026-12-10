@@ -1,0 +1,51 @@
+"""Four small tests: the model's invariant, the source, the fake summariser, the sink."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from acme_docs.models import Department, Document
+from acme_docs.sinks import JsonlSink
+from acme_docs.sources import LocalFolderSource
+from acme_docs.summarise import FakeSummariser
+
+SHA = hashlib.sha256(b"x").hexdigest()
+
+
+def test_document_rejects_empty_id() -> None:
+    with pytest.raises(ValueError):
+        Document(id="  ", path=Path("x"), department=Department.HR, text="x", sha256=SHA)
+
+
+def test_local_source_reads_departments(tmp_path: Path) -> None:
+    (tmp_path / "hr").mkdir()
+    (tmp_path / "hr" / "leave.md").write_text("# Leave\nGermany: 16 weeks", encoding="utf-8")
+    (tmp_path / "misc").mkdir()
+    (tmp_path / "misc" / "note.txt").write_text("hello", encoding="utf-8")
+    docs = list(LocalFolderSource(tmp_path))
+    assert [(d.id, d.department) for d in docs] == [("hr/leave.md", Department.HR), ("misc/note.txt", Department.OTHER)]
+    assert docs[0].sha256 == hashlib.sha256(b"# Leave\nGermany: 16 weeks").hexdigest()
+
+
+async def test_fake_summariser_is_deterministic() -> None:
+    doc = Document(id="eng/runbook.md", path=Path("eng/runbook.md"), department=Department.ENG,
+                   text="# Runbook: payments\n\nE-4012: card-network timeout", sha256=SHA)
+    s1, s2 = await FakeSummariser().summarise(doc), await FakeSummariser().summarise(doc)
+    assert s1 == s2
+    assert (s1.department, s1.doc_type, s1.summary) == ("eng", "markdown document", "Runbook: payments")
+
+
+def test_jsonl_sink_writes_lines_and_closes(tmp_path: Path) -> None:
+    out = tmp_path / "out" / "records.jsonl"
+    with JsonlSink(out) as sink:
+        sink.write({"id": "a"})
+        sink.write({"id": "b", "summary": "Müller"})
+    assert sink._fh is None                       # closed by __exit__
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(ln)["id"] for ln in lines] == ["a", "b"]
+    with pytest.raises(RuntimeError):
+        sink.write({"id": "c"})                   # closed sinks refuse writes

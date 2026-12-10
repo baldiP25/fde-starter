@@ -1,0 +1,89 @@
+"""Part 2 - discover and route: the host sees only name + description."""
+
+import json
+
+from conftest import FIX, mod
+
+R = mod("route")
+cli = mod("cli")
+
+
+def reqs():
+    return [json.loads(x) for x in (FIX / "requests.jsonl").read_text().splitlines() if x.strip()]
+
+
+def descs(version):
+    return cli.load_descriptions(FIX / "routing" / version)
+
+
+SKILLS = {
+    "ticket-triage": "Triage an Acme support ticket: pick the queue and the priority. Use when a support ticket needs a queue.",
+    "release-notes": "Draft release notes or a changelog for a service version. Use when asked for release notes.",
+}
+
+
+def test_routes_clear_requests():
+    assert R.route("Which queue should this support ticket go to?", SKILLS).outcome == "ticket-triage"
+    assert R.route("Write the changelog and release notes for 2.0", SKILLS).outcome == "release-notes"
+
+
+def test_off_topic_request_routes_to_none():
+    r = R.route("Book a meeting room for Friday", SKILLS)
+    assert r.outcome == "none" and r.candidates == ()
+
+
+def test_empty_skill_set_routes_to_none():
+    assert R.route("Which queue for this ticket?", {}).outcome == "none"
+
+
+def test_near_tie_is_ambiguous():
+    skills = dict(SKILLS, **{"support-helper": "Helps the support team with any support ticket, queue or priority question."})
+    r = R.route("Which queue and priority for this support ticket?", skills)
+    assert r.outcome == "ambiguous"
+    assert set(r.candidates) == {"ticket-triage", "support-helper"}
+
+
+def test_clear_winner_is_not_ambiguous():
+    r = R.route("Draft release notes for version 2.0", SKILLS)
+    assert r.outcome == "release-notes" and r.candidates == ()
+
+
+def test_scores_are_sorted_and_deterministic():
+    a = R.route("support ticket queue", SKILLS)
+    b = R.route("support ticket queue", dict(reversed(list(SKILLS.items()))))
+    assert a == b
+    assert [s for _, s in a.scores] == sorted((s for _, s in a.scores), reverse=True)
+
+
+def test_router_reads_only_descriptions_not_bodies():
+    # v1 and v2 bodies are irrelevant: only the description text changes the result
+    assert R.route("Which queue for this ticket?", {"ticket-triage": "Writes notes."}).outcome == "none"
+
+
+def test_boundary_sentence_pushes_away():
+    with_b = {"ticket-triage": SKILLS["ticket-triage"] + " Not for reconciling invoices or payments.",
+              "invoice-reconciliation": "Reconcile supplier invoices against purchase orders. Use when invoices need matching."}
+    assert R.route("Reconcile these invoices and payments", with_b).outcome == "invoice-reconciliation"
+
+
+def test_overlap_report_flags_catch_all_skill():
+    pairs = R.overlaps(descs("v1"))
+    assert any({a, b} == {"support-helper", "ticket-triage"} for a, b, _, _ in pairs)
+
+
+def test_overlap_report_clean_after_fix():
+    assert R.overlaps(descs("v2")) == []
+
+
+def test_v1_misroutes_and_v2_routes_everything():
+    v1 = R.evaluate(reqs(), descs("v1"))
+    v2 = R.evaluate(reqs(), descs("v2"))
+    assert v1["counts"]["correct"] < v1["total"]
+    assert v1["counts"]["ambiguous"] >= 1, "the catch-all skill should tie with ticket-triage at least once"
+    assert v2["counts"]["correct"] == v2["total"] == 10
+
+
+def test_evaluate_counts_false_triggers():
+    res = R.evaluate([{"id": "x", "request": "Summarise Q3 operating margin for Bob in finance", "expect": "none"}],
+                     descs("v1"))
+    assert res["counts"]["false_trigger"] == 1

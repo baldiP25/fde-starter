@@ -1,0 +1,307 @@
+"""LOCAL MOCK of the Globex Payments SOAP service (Globex is a fictional vendor).
+
+A small hand-rolled SOAP server (stdlib http.server + lxml) that implements the WSDL in
+globex_service.wsdl for both SOAP 1.1 and SOAP 1.2:
+
+  GET  /globex?wsdl          the WSDL, with this server's addresses filled in
+  POST /globex/soap11        SOAP 1.1: Content-Type text/xml + SOAPAction header
+  POST /globex/soap12        SOAP 1.2: Content-Type application/soap+xml; action="..."
+  POST /_chaos               test control (JSON): {"mode": "locked"|"slow"|"entity"|"none", "count": N, "delay": s}
+
+Faults follow the specs exactly:
+  SOAP 1.1  faultcode / faultstring / detail, always HTTP 500 (SOAP 1.1, section 6.2)
+  SOAP 1.2  Code/Value (+Subcode) / Reason/Text[@xml:lang] / Detail; env:Sender -> 400, others -> 500
+            (SOAP 1.2 Part 2, "SOAP Fault to HTTP Status Mapping")
+Security header: OASIS WSS UsernameToken Profile 1.1 (PasswordText or PasswordDigest,
+Base64(SHA-1(nonce + created + password))), with a nonce cache and a 5-minute freshness window.
+Requests are parsed with defusedxml (no DTDs, no entities).
+
+Run alone:  python -m mocks.globex_soap.app --port 8400   (make mocks also starts it on 8400)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+from lxml import etree
+
+HERE = Path(__file__).parent
+TNS = "http://globex.example/ws/processor-status/2008"
+SOAP11 = "http://schemas.xmlsoap.org/soap/envelope/"
+SOAP12 = "http://www.w3.org/2003/05/soap-envelope"
+WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+WSU = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
+PW_DIGEST = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest"
+XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+
+# Test-only credentials for this local mock, from the environment (.env.example has dev values;
+# nothing secret is hard-coded). The tests set their own.
+TEST_USER = os.environ.get("GLOBEX_USER", "acme-integration")
+TEST_PASSWORD = os.environ.get("GLOBEX_PASSWORD", "")
+FRESHNESS_S = 300
+
+# Mock data (fictional). EU is degraded since 01:41 Berlin time, nine minutes before E-4012.
+STATUS = {
+    "EU": ("DEGRADED", "0.083", "2026-09-30T23:41:00Z",
+           "Partial disruption, Düsseldorf data centre: elevated card-authorisation declines"),
+    "US": ("OPERATIONAL", "0.002", "2026-09-28T06:00:00Z", None),
+    "APAC": ("OPERATIONAL", "0.004", "2026-09-29T02:15:00Z", None),
+}
+# Responses for these regions are sent in ISO-8859-1, like the old system does.
+LATIN1_REGIONS = {"EU"}
+
+
+class SoapFault(Exception):
+    """kind: 'client' (sender's fault), 'server' (receiver's fault) or 'version'."""
+
+    def __init__(self, kind, reason, code=None, retry_after=None, subcode=None, header_error=False):
+        super().__init__(reason)
+        self.kind, self.reason, self.code, self.retry_after = kind, reason, code, retry_after
+        self.subcode, self.header_error = subcode, header_error
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.mode, self.count, self.delay = "none", 0, 0.0
+        self.nonces: dict[str, float] = {}
+        self.calls: list[dict] = []
+
+    def take_chaos(self):
+        """Return the chaos mode for this call and use up one of its `count`."""
+        with self.lock:
+            if self.mode == "none" or self.count == 0:
+                return "none", 0.0
+            if self.count > 0:
+                self.count -= 1
+            return self.mode, self.delay
+
+
+STATE = State()
+ON_CALL = None  # optional callback(call) for a request log (mocks/run_mocks.py sets it)
+
+
+# ------------------------------------------------------------------ envelopes
+def envelope(ns, body_child, encoding="UTF-8") -> bytes:
+    env = etree.Element(f"{{{ns}}}Envelope", nsmap={"soapenv" if ns == SOAP11 else "env": ns})
+    etree.SubElement(env, f"{{{ns}}}Body").append(body_child)
+    etree.cleanup_namespaces(env, keep_ns_prefixes=["soapenv", "env", "glx", "wsse"])
+    return etree.tostring(env, xml_declaration=True, encoding=encoding, pretty_print=True)
+
+
+def globex_error(code, message, retry_after=None):
+    el = etree.Element(f"{{{TNS}}}GlobexError", nsmap={"glx": TNS})
+    etree.SubElement(el, f"{{{TNS}}}code").text = code
+    etree.SubElement(el, f"{{{TNS}}}message").text = message
+    if retry_after is not None:
+        etree.SubElement(el, f"{{{TNS}}}retryAfterSeconds").text = str(retry_after)
+    return el
+
+
+def fault_11(f: SoapFault) -> tuple[int, bytes]:
+    # WS-Security codes are the faultcode itself in SOAP 1.1 (e.g. wsse:FailedAuthentication).
+    fault = etree.Element(f"{{{SOAP11}}}Fault", nsmap={"soapenv": SOAP11, **({"wsse": WSSE} if f.subcode else {})})
+    code = {"client": "Client", "server": "Server", "version": "VersionMismatch"}[f.kind]
+    etree.SubElement(fault, "faultcode").text = f"wsse:{f.subcode}" if f.subcode else f"soapenv:{code}"
+    etree.SubElement(fault, "faultstring").text = f.reason
+    # SOAP 1.1: detail MUST be present for Body processing errors, MUST NOT carry header errors.
+    if f.code and not f.header_error:
+        etree.SubElement(fault, "detail").append(globex_error(f.code, f.reason, f.retry_after))
+    return 500, envelope(SOAP11, fault)
+
+
+def fault_12(f: SoapFault) -> tuple[int, bytes]:
+    E = lambda name: f"{{{SOAP12}}}{name}"  # noqa: E731
+    nsmap = {"env": SOAP12, "glx": TNS}
+    if f.subcode:
+        nsmap["wsse"] = WSSE
+    fault = etree.Element(E("Fault"), nsmap=nsmap)
+    code = etree.SubElement(fault, E("Code"))
+    value = {"client": "env:Sender", "server": "env:Receiver", "version": "env:VersionMismatch"}[f.kind]
+    etree.SubElement(code, E("Value")).text = value
+    sub = f"wsse:{f.subcode}" if f.subcode else (f"glx:{f.code}" if f.code else None)
+    if sub:
+        etree.SubElement(etree.SubElement(code, E("Subcode")), E("Value")).text = sub
+    text = etree.SubElement(etree.SubElement(fault, E("Reason")), E("Text"))
+    text.set(XML_LANG, "en")
+    text.text = f.reason
+    if f.code and not f.header_error:
+        etree.SubElement(fault, E("Detail")).append(globex_error(f.code, f.reason, f.retry_after))
+    return (400 if f.kind == "client" else 500), envelope(SOAP12, fault)
+
+
+# ------------------------------------------------------------------ request handling
+def check_security(header, ns):
+    if header is None or header.find(f"{{{WSSE}}}Security") is None:
+        raise SoapFault("client", "An error was discovered processing the <wsse:Security> header.",
+                        subcode="InvalidSecurity", header_error=True)
+    tok = header.find(f"{{{WSSE}}}Security/{{{WSSE}}}UsernameToken")
+    if tok is None:
+        raise SoapFault("client", "An unsupported token was provided",
+                        subcode="UnsupportedSecurityToken", header_error=True)
+    user = (tok.findtext(f"{{{WSSE}}}Username") or "").strip()
+    pw_el = tok.find(f"{{{WSSE}}}Password")
+    nonce_b64 = tok.findtext(f"{{{WSSE}}}Nonce")
+    created = tok.findtext(f"{{{WSU}}}Created")
+    failed = SoapFault("client", "The security token could not be authenticated or authorized",
+                       subcode="FailedAuthentication", header_error=True)
+    if pw_el is None or user != TEST_USER:
+        raise failed
+    if pw_el.get("Type") == PW_DIGEST:
+        if not nonce_b64 or not created:
+            raise failed
+        when = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        if abs((datetime.now(timezone.utc) - when).total_seconds()) > FRESHNESS_S:
+            raise SoapFault("client", "The message has expired", subcode="MessageExpired", header_error=True)
+        nonce = base64.b64decode(nonce_b64)
+        expect = base64.b64encode(hashlib.sha1(nonce + created.encode() + TEST_PASSWORD.encode()).digest()).decode()
+        if pw_el.text != expect:
+            raise failed
+        with STATE.lock:
+            now = time.time()
+            STATE.nonces = {n: ts for n, ts in STATE.nonces.items() if now - ts < FRESHNESS_S}
+            if nonce_b64 in STATE.nonces:  # replayed token
+                raise failed
+            STATE.nonces[nonce_b64] = now
+    elif pw_el.text != TEST_PASSWORD:
+        raise failed
+
+
+def dispatch(body):
+    op = body[0] if len(body) else None
+    if op is None:
+        raise SoapFault("client", "Empty SOAP Body", code="GLX-400")
+    name = op.tag.split("}")[-1]
+    if name == "GetProcessorStatus":
+        region = (op.findtext(f"{{{TNS}}}region") or "").strip()
+        if region not in STATUS:
+            raise SoapFault("client", f"Unknown region '{region}'", code="GLX-400")
+        state, rate, since, notice = STATUS[region]
+        resp = etree.Element(f"{{{TNS}}}GetProcessorStatusResponse", nsmap={"glx": TNS})
+        for k, v in (("region", region), ("state", state), ("authErrorRate", rate), ("since", since), ("notice", notice)):
+            if v is not None:
+                etree.SubElement(resp, f"{{{TNS}}}{k}").text = v
+        return resp, ("ISO-8859-1" if region in LATIN1_REGIONS else "UTF-8")
+    if name == "GetSettlementBatch":
+        day = (op.findtext(f"{{{TNS}}}batchDate") or "").strip()
+        resp = etree.Element(f"{{{TNS}}}GetSettlementBatchResponse", nsmap={"glx": TNS})
+        for k, v in (("batchId", f"GLX-B-{day.replace('-', '')}"), ("state", "SETTLED"), ("transactions", "48211")):
+            etree.SubElement(resp, f"{{{TNS}}}{k}").text = v
+        return resp, "UTF-8"
+    raise SoapFault("client", f"Unknown operation {name}", code="GLX-404")
+
+
+ENTITY_BODY = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE lolz [
+ <!ENTITY lol "lol">
+ <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+ <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+]>
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">
+ <soapenv:Body><glx:GetProcessorStatusResponse xmlns:glx="http://globex.example/ws/processor-status/2008">
+  <glx:region>EU</glx:region><glx:state>OPERATIONAL</glx:state><glx:authErrorRate>0</glx:authErrorRate>
+  <glx:since>2026-09-30T23:41:00Z</glx:since><glx:notice>&lol3;</glx:notice>
+ </glx:GetProcessorStatusResponse></soapenv:Body>
+</soapenv:Envelope>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "GlobexSOAP/2008 (LOCAL MOCK)"
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _send(self, status, body: bytes, ctype):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/globex") and "wsdl" in self.path.lower():
+            base = f"http://{self.server.server_address[0]}:{self.server.server_address[1]}"
+            wsdl = (HERE / "globex_service.wsdl").read_text(encoding="utf-8")
+            wsdl = wsdl.replace("{SOAP11_URL}", f"{base}/globex/soap11").replace("{SOAP12_URL}", f"{base}/globex/soap12")
+            return self._send(200, wsdl.encode(), "text/xml; charset=utf-8")
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/_chaos":
+            cfg = json.loads(raw or b"{}")
+            with STATE.lock:
+                STATE.mode, STATE.count, STATE.delay = cfg.get("mode", "none"), int(cfg.get("count", -1)), float(cfg.get("delay", 0))
+            return self._send(200, b'{"ok": true}', "application/json")
+        if self.path not in ("/globex/soap11", "/globex/soap12"):
+            return self._send(404, b"not found", "text/plain")
+        v12 = self.path.endswith("12")
+        ns = SOAP12 if v12 else SOAP11
+        ctype = "application/soap+xml" if v12 else "text/xml"
+        call = {"t": time.time(), "path": self.path, "content_type": self.headers.get("Content-Type"),
+                "soapaction": self.headers.get("SOAPAction")}
+        mode, delay = STATE.take_chaos()
+        call["chaos"] = mode
+        if mode == "slow":
+            time.sleep(delay)
+        try:
+            if mode == "entity":
+                status, body, enc = 200, ENTITY_BODY, "utf-8"
+            else:
+                if not (self.headers.get("Content-Type") or "").startswith(ctype):
+                    call["status"] = 415
+                    STATE.calls.append(call)
+                    return self._send(415, b"unsupported media type", "text/plain")
+                try:
+                    doc = SafeET.fromstring(raw, forbid_dtd=True)
+                except DefusedXmlException as e:
+                    raise SoapFault("client", f"Rejected XML: {type(e).__name__}", code="GLX-400") from None
+                except SafeET.ParseError:
+                    raise SoapFault("client", "Malformed XML", code="GLX-400") from None
+                if doc.tag != f"{{{ns}}}Envelope":
+                    raise SoapFault("version", "Wrong SOAP envelope namespace")
+                check_security(doc.find(f"{{{ns}}}Header"), ns)
+                if mode == "locked":
+                    raise SoapFault("server", "Settlement batch locked, try again later", code="GLX-503", retry_after=30)
+                resp, enc = dispatch(doc.find(f"{{{ns}}}Body"))
+                status, body = 200, envelope(ns, resp, encoding=enc)
+        except SoapFault as f:
+            status, body = (fault_12 if v12 else fault_11)(f)
+            enc = "utf-8"
+        call["status"] = status
+        STATE.calls.append(call)
+        if ON_CALL:
+            ON_CALL(call)
+        self._send(status, body, f"{ctype}; charset={enc}")
+
+
+def serve(port=0, host="127.0.0.1"):
+    """Start the mock in a background thread; returns (server, base_url)."""
+    srv = ThreadingHTTPServer((host, port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://{host}:{srv.server_address[1]}"
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=0)
+    a = ap.parse_args()
+    srv, url = serve(a.port)
+    print(f"Globex SOAP LOCAL MOCK on {url}/globex?wsdl", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        srv.shutdown()

@@ -1,0 +1,44 @@
+"""The envelope parser and validator: what every metric in the scorecard depends on."""
+from triage.schema import envelope, parse_json, policies, validate
+
+GOOD = envelope("network", "P2", "IT-Network", "Please reinstall the VPN client (NET-VPN-03).", ["NET-VPN-03"])
+
+
+def test_parse_plain_and_fenced():
+    assert parse_json(GOOD)["team"] == "IT-Network"
+    assert parse_json("```json\n" + GOOD + "\n```")["priority"] == "P2"
+    assert parse_json("Sure! Here it is: " + GOOD + " Hope that helps.")["category"] == "network"
+
+
+def test_parse_handles_braces_and_escaped_quotes_inside_strings():
+    s = '{"category": "hr", "priority": "P4", "team": "HR-Ops", "reply": "Use {this} \\"form\\"", "policy_refs": []}'
+    assert parse_json(s)["reply"] == 'Use {this} "form"'
+
+
+def test_parse_rejects_non_json():
+    assert parse_json("category: network, priority: P2") is None
+    assert parse_json('{"category": "network",') is None
+
+
+def test_validate_good_envelope():
+    assert validate(parse_json(GOOD)) == []
+
+
+def test_validate_catches_bad_labels_and_unknown_policy():
+    bad = parse_json(envelope("wifi", "high", "IT", "ok", ["NET-VPN-99"]))
+    errs = " ".join(validate(bad))
+    for word in ("bad category", "bad priority", "bad team", "unknown policy id"):
+        assert word in errs
+
+
+def test_validate_catches_missing_keys_and_long_replies():
+    assert "missing team" in validate({"category": "network", "priority": "P2", "reply": "x", "policy_refs": []})
+    long = parse_json(envelope("hr", "P4", "HR-Ops", "word " * 80, []))
+    assert any("longer than" in e for e in validate(long))
+
+
+def test_policy_catalogue_loads():
+    p = policies()
+    assert len(p) >= 15
+    assert "16 weeks" in p["HR-HB-14"].text
+    assert "8 seconds" in p["PAY-RB-4012"].text

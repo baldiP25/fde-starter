@@ -1,0 +1,11 @@
+# extract_incident
+
+## 2.0.0 (2026-10-04, Section 7 Video 4)
+- New output contract: `Incident {service, error_code, severity, customer_impact, next_action}`
+  (Pydantic, extra="forbid"), the record the ticketing system takes. Major version: the output changed.
+- Structure mode json_schema (strict); the JSON Schema is also in the system prompt, because with the
+  field names alone gpt-oss-20b wrote customer_impact as a sentence (Video 4, round one vs round two).
+- Validate every reply with `Incident.model_validate_json` anyway: valid JSON can still be wrong.
+
+## 1.0.0 (2026-10-04, Section 7 Video 3)
+- RB-7 severity record; see prompts/extract_incident/1.0.0.

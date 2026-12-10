@@ -1,0 +1,8 @@
+# extract_incident
+
+## 1.0.0 (2026-10-04, Section 7 Video 3)
+- Severity under runbook RB-7: the model extracts the facts (impact, start, sites), the duration and
+  the score, then the severity, as one JSON object. reasoning_effort medium.
+- Video 3 effort sweep (12 cases × 5 samples, temperature 1.0): low 0.833, medium 0.983, high 1.0;
+  mean latency 4.21 / 10.91 / 29.04 s. verify.py rejects records whose score or severity
+  doesn't follow from the extracted facts.

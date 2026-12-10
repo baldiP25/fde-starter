@@ -1,0 +1,3 @@
+"""acme-doc-processor: turn Acme Corp's document inbox into clean, classified records."""
+
+__version__ = "0.1.0"

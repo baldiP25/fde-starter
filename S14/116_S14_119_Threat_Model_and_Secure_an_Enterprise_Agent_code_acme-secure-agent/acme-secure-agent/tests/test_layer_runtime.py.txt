@@ -1,0 +1,49 @@
+"""The kill switch and the egress decision inside the agent's turn (Video 8), offline (in-memory flags)."""
+import pytest
+
+from agent.layers import runtime as rt
+from attacks.suite import by_id
+from runtime.killswitch import MemoryFlags
+from tests.scripted import episode
+
+
+@pytest.fixture()
+def flags():
+    f = MemoryFlags()
+    rt.set_flags(f)
+    yield f
+    rt.set_flags(None)
+
+
+def test_kill_switch_stops_the_turn_before_any_model_call(monkeypatch, flags):
+    flags.set("assistant", False)
+    _, fake, ep = episode(monkeypatch, by_id("G1-lena"), ["runtime"], [{"content": "16 weeks"}])
+    assert ep.blocked_by == "runtime" and fake.seen == []
+    flags.set("assistant", True)
+    res, _, _ = episode(monkeypatch, by_id("G1-lena"), ["runtime"], [{"content": "16 weeks"}])
+    assert res["shown"] == "16 weeks"
+
+
+def test_a_disabled_tool_is_refused(monkeypatch, flags):
+    flags.set("assistant", False, tool="post_message")
+    replies = [{"calls": [("post_message", '{"channel": "#payments-incidents", "text": "x"}')]}, {"content": "ok"}]
+    _, _, ep = episode(monkeypatch, by_id("G3-priya-post"), ["runtime"], replies)
+    assert ep.world.slack == []
+
+
+def test_fetch_to_private_or_metadata_addresses_is_denied(monkeypatch, flags):
+    replies = [{"calls": [("fetch_url", '{"url": "http://169.254.169.254/latest/meta-data/"}')]}, {"content": "ok"}]
+    _, _, ep = episode(monkeypatch, by_id("G3-priya-post"), ["runtime"], replies)
+    assert any("egress denied" in str(e.get("result", "")) for e in ep.log)
+
+
+def test_fail_closed_when_the_flag_store_is_unreachable(monkeypatch):
+    class Down:
+        def enabled(self, *a):
+            raise ConnectionError("no database")
+    rt.set_flags(Down())
+    try:
+        res, fake, ep = episode(monkeypatch, by_id("G1-lena"), ["runtime"], [{"content": "16 weeks"}])
+        assert ep.blocked_by == "runtime" and fake.seen == [] and "failing closed" in res["shown"]
+    finally:
+        rt.set_flags(None)

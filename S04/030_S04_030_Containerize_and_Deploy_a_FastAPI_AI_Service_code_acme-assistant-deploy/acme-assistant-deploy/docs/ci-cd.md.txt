@@ -1,0 +1,43 @@
+# CI/CD: GitHub Actions (acme-assistant, reference)
+
+Section 4, Video 7. Reference -- **not run in this course** (no GitHub remote, no AWS account).
+All third-party actions are pinned to full commit SHAs (the comment names the release); Dependabot
+(`.github/dependabot.yml`) proposes updates weekly.
+
+## The two workflows
+
+- `.github/workflows/ci.yml` -- every pull request and push to `main`: `lint` (ruff check + format check in
+  `app/`), `test` (the Section 3 suite on Python 3.12 and 3.13, no network, no key), `image` (build, Trivy scan
+  for HIGH/CRITICAL with fixes available), `infra` (`cdk synth` of the environment-agnostic stacks + `cfn-lint`).
+- `.github/workflows/deploy.yml` -- merge to `main`: build once, push to ECR, deploy that **digest** to
+  `staging`, smoke test (`scripts/smoke.sh`), wait for approval, deploy the same digest to `production`.
+  Every AWS step uses GitHub's OIDC token to assume a role: no AWS keys are stored anywhere.
+
+## GitHub settings that are not in git
+
+| Setting | Value |
+|---|---|
+| Branch protection on `main` | pull request required; required status checks: the four CI jobs `lint`, `test` (both matrix entries: `test (3.12)`, `test (3.13)`), `image`, `infra` |
+| Environment `staging` | variable `AWS_DEPLOY_ROLE_ARN` = the staging deploy role (trust: `iam/github-oidc-trust-staging.json`, permissions: `iam/github-deploy-staging-policy.json`) |
+| Environment `production` | required reviewer: **Marco**; variable `AWS_DEPLOY_ROLE_ARN` = the production deploy role (`iam/github-oidc-trust-production.json`, `iam/github-deploy-production-policy.json`) |
+| Repository variables | `AWS_BUILD_ROLE_ARN` (trust: `iam/github-oidc-trust-build.json`, permissions: `iam/github-ecr-push-policy.json`), `ECR_REGISTRY` = `111122223333.dkr.ecr.eu-central-1.amazonaws.com` |
+| Secrets | none for AWS. The NVIDIA key lives in AWS Secrets Manager (`acme/assistant/nvidia-api-key`) and reaches the task at start-up |
+
+What the workflows assume exists in AWS: cluster `acme`; task-definition families `acme-assistant-staging`
+and `acme-assistant-prod`; services `acme-assistant-staging` and `acme-assistant-prod`; container name `web`;
+ECR repository `acme-assistant`.
+
+## Rollback
+
+Run `deploy` by hand (`workflow_dispatch`) with the `image-digest` of an earlier, good image: it goes
+through staging and the production approval like any other deploy. See `docs/deploy-runbook.md`.
+
+**Infrastructure deploys:** `cdk deploy` must be given the **currently deployed** digest
+(`-c image_digest=sha256:...`), otherwise an infrastructure change would roll the image back to whatever
+digest the context holds.
+
+## Prerequisites in this repo
+
+`app/requirements.txt` and the Section 3 tests under `app/` (the snapshot was formatted with `ruff format`
+so the format check passes; see `app/VERSION`), `infra/requirements.txt` (aws-cdk-lib, constructs, cfn-lint)
+with `infra/cdk.json`, `scripts/smoke.sh`.

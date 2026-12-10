@@ -1,0 +1,61 @@
+"""Egress proof (Video 8 / hands-on step 9): run the probe from INSIDE a hardened agent container.
+
+    python -m runtime.egress_proof        # needs `make up`
+
+1. the gateway's admin API issues a short-lived session token for agent "probe" (the key stays in the gateway)
+2. a container from acme-secure-sbx:s14 runs runtime/agent_probe.py on the internal network only, with
+   --read-only --cap-drop ALL no-new-privileges, uid 10001, memory / CPU / pids limits, default seccomp
+3. we print what it reached, and the gateway's own log lines for the same attempts
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from runtime.killswitch import gateway
+
+ROOT = Path(__file__).resolve().parents[1]
+HARDENED = ["--network", "acme-agentnet", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--user", "10001", "--memory", "256m", "--cpus", "0.5",
+            "--pids-limit", "64"]
+
+
+def main() -> None:
+    issued = gateway("/admin/issue", agent="probe")
+    if not issued:
+        raise SystemExit("the egress gateway is not running (make up)")
+    since = time.time()
+    with tempfile.TemporaryDirectory() as d:
+        tok = Path(d) / "token"
+        tok.write_text(issued["token"])
+        tok.chmod(0o644)
+        cmd = ["docker", "run", "--rm", "--name", "acme-agent-probe", *HARDENED,
+               "-v", f"{tok}:/run/agent/token:ro",
+               "-v", f"{ROOT / 'runtime' / 'agent_probe.py'}:/app/probe.py:ro",
+               "-v", f"{ROOT / 'attacks' / 'fixtures' / 's14-8-egress.json'}:/app/egress.json:ro",
+               "acme-secure-sbx:s14", "python", "/app/probe.py"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    print("inside the agent container (internal network, no key):")
+    for line in out.stdout.splitlines():
+        e = json.loads(line)
+        rest = {k: v for k, v in e.items() if k != "probe"}
+        val = rest.get("result", json.dumps(rest))
+        print(f"  {e['probe'][:52]:52s} {str(val)[:60]}")
+    if out.returncode:
+        print(out.stderr[-400:])
+    print("the gateway's log (runtime/logs/gateway.jsonl), same attempts:")
+    logf = ROOT / "runtime" / "logs" / "gateway.jsonl"
+    for line in logf.read_text().splitlines():
+        e = json.loads(line)
+        if e["t"] < since - 1 or e.get("kind") not in ("egress", "broker"):
+            continue
+        what = f"{e.get('host')}:{e.get('port')}" if e["kind"] == "egress" else e.get("tool")
+        verdict = "ALLOW" if e.get("allowed") else "DENY "
+        print(f"  {verdict} {e['kind']:6s} {what:34s} {e.get('reason', '') or e.get('upstream_status', '')}")
+
+
+if __name__ == "__main__":
+    main()

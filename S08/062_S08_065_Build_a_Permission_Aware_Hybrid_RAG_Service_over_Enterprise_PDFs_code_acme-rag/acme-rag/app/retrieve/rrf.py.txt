@@ -1,0 +1,25 @@
+"""Reciprocal rank fusion (Cormack, Clarke and Buettcher, SIGIR 2009)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from app.models import Chunk
+
+
+def rrf(result_lists: Sequence[Sequence[Chunk]], k: int = 60) -> list[Chunk]:
+    """Score each chunk by the sum over lists of 1 / (k + rank); return chunks, best first.
+    Only ranks matter, so dense cosine scores and BM25 scores never need to be compared."""
+    scores: dict[str, float] = {}
+    by_id: dict[str, Chunk] = {}
+    for results in result_lists:
+        for rank, chunk in enumerate(results, start=1):
+            scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + 1.0 / (k + rank)
+            by_id.setdefault(chunk.chunk_id, chunk)
+    fused = sorted(scores, key=lambda cid: (-scores[cid], cid))
+    out = []
+    for cid in fused:
+        c = by_id[cid]
+        c.score = round(scores[cid], 5)
+        out.append(c)
+    return out

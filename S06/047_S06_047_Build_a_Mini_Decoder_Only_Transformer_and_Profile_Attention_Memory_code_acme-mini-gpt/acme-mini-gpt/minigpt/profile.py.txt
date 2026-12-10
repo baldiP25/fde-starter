@@ -1,0 +1,288 @@
+"""Measure, don't guess: attention memory, the KV cache, and one training step.
+
+    python -m minigpt.profile attn     # naive vs SDPA attention: peak memory and time vs sequence length
+    python -m minigpt.profile kv       # generation with and without a KV cache; cache bytes vs the formula
+    python -m minigpt.profile step     # torch.profiler: the top operations of one training step (CPU)
+
+attn writes reports/attn_memory.csv and reports/attn_memory.png; kv writes reports/kv_cache.csv.
+How memory is measured:
+  MPS  the highest torch.mps.current_allocated_memory() seen after any PyTorch operation inside the call,
+       minus the value before it: the most tensor memory alive at once (via a TorchDispatchMode hook).
+       Scratch memory a single fused kernel uses internally and frees is not visible to it.
+  CPU  the growth of the process's peak resident memory (ru_maxrss) while the call runs, measured
+       in a fresh child process per (implementation, T) so earlier runs can't hide it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gc
+import json
+import math
+import platform
+import resource
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+from minigpt.attention import naive_attention, sdpa_attention
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORTS = ROOT / "reports"
+MiB = 2**20
+IMPLS = {"naive": naive_attention, "sdpa": sdpa_attention}
+
+
+def sync(device: str) -> None:
+    if device == "mps":
+        torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()
+
+
+def qkv(B, H, T, d, device):
+    g = torch.Generator().manual_seed(0)
+    return [torch.randn(B, H, T, d, generator=g).to(device) for _ in range(3)]
+
+
+def time_ms(fn, device, reps=5) -> float:
+    fn()
+    sync(device)
+    ts = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        fn()
+        sync(device)
+        ts.append((time.perf_counter() - t0) * 1000)
+    return statistics.median(ts)
+
+
+class PeakMPS(TorchDispatchMode):
+    """Watch the MPS allocator after every PyTorch operation and keep the highest value."""
+
+    def __enter__(self):
+        self.base = self.peak = torch.mps.current_allocated_memory()
+        return super().__enter__()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        self.peak = max(self.peak, torch.mps.current_allocated_memory())
+        return out
+
+
+def peak_mps(impl: str, B, H, T, d) -> int:
+    q, k, v = qkv(B, H, T, d, "mps")
+    gc.collect()
+    torch.mps.synchronize()
+    with PeakMPS() as pm:
+        out = IMPLS[impl](q, k, v, True)
+    torch.mps.synchronize()
+    del out, q, k, v
+    torch.mps.empty_cache()
+    return pm.peak - pm.base
+
+
+def peak_cpu_child(impl: str, B, H, T, d) -> None:
+    """Runs in a fresh process: print the peak-RSS growth of one attention call, in bytes."""
+    torch.set_num_threads(4)
+    small = qkv(1, 1, 16, d, "cpu")
+    IMPLS[impl](*small, True)                       # load kernels before measuring
+    q, k, v = qkv(B, H, T, d, "cpu")
+    scale = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+    out = IMPLS[impl](q, k, v, True)
+    after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+    print(json.dumps({"peak": after - before, "out": out.numel()}))
+
+
+def peak_cpu(impl: str, B, H, T, d) -> int:
+    cmd = [sys.executable, "-m", "minigpt.profile", "_cpu_child", impl, str(B), str(H), str(T), str(d)]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=ROOT)
+    return json.loads(res.stdout.strip().splitlines()[-1])["peak"]
+
+
+def attn(a) -> None:
+    B, H, d = a.batch, a.heads, a.d_head
+    devices = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
+    print(f"attention only, causal, float32 · batch {B} x {H} heads x d_head {d} · torch {torch.__version__} · "
+          f"{platform.machine()} · devices: {', '.join(devices)}")
+    print("theory: one score matrix = B x H x T x T x 4 bytes")
+    rows = []
+    head = f"{'T':>5} {'scores (theory)':>16} " + " ".join(
+        f"{dev + ' ' + impl:>14}" for dev in devices for impl in IMPLS) + "   time naive / sdpa"
+    print(head)
+    for T in a.lengths:
+        theory = B * H * T * T * 4
+        row = {"T": T, "theory_scores_bytes": theory}
+        for dev in devices:
+            for impl in IMPLS:
+                peak = peak_mps(impl, B, H, T, d) if dev == "mps" else peak_cpu(impl, B, H, T, d)
+                q, k, v = qkv(B, H, T, d, dev)
+                ms = time_ms(lambda: IMPLS[impl](q, k, v, True), dev)
+                del q, k, v
+                row[f"{dev}_{impl}_peak_bytes"], row[f"{dev}_{impl}_ms"] = peak, round(ms, 3)
+        rows.append(row)
+        mem = " ".join(f"{row[f'{dev}_{impl}_peak_bytes'] / MiB:>10.1f} MiB" for dev in devices for impl in IMPLS)
+        tm = "  ".join(f"{dev} {row[f'{dev}_naive_ms']:.1f}/{row[f'{dev}_sdpa_ms']:.1f} ms" for dev in devices)
+        print(f"{T:>5} {theory / MiB:>12.1f} MiB {mem}   {tm}", flush=True)
+    REPORTS.mkdir(exist_ok=True)
+    with open(REPORTS / "attn_memory.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    for dev in devices:
+        for impl in IMPLS:
+            r = [rows[i + 1][f"{dev}_{impl}_peak_bytes"] / max(rows[i][f"{dev}_{impl}_peak_bytes"], 1)
+                 for i in range(len(rows) - 1)]
+            print(f"{dev} {impl:<5} peak grows x{' x'.join(f'{x:.1f}' for x in r)} per doubling of T")
+    plot_attn(rows, devices, B, H, d)
+    print("wrote reports/attn_memory.csv and reports/attn_memory.png")
+
+
+def plot_attn(rows, devices, B, H, d) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    Ts = [r["T"] for r in rows]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.4), dpi=150)
+    style = {"naive": "o-", "sdpa": "s--"}
+    colors = {"cpu": "#d97706", "mps": "#2563eb"}
+    for dev in devices:
+        for impl in IMPLS:
+            kw = dict(color=colors[dev], label=f"{dev.upper()} {impl}",
+                      **({"ms": 11, "mfc": "none", "mew": 2, "lw": 3, "alpha": 0.7} if dev == "cpu" else {"ms": 5}))
+            ax1.plot(Ts, [max(r[f"{dev}_{impl}_peak_bytes"], 1) / MiB for r in rows], style[impl], **kw)
+            ax2.plot(Ts, [r[f"{dev}_{impl}_ms"] for r in rows], style[impl], **kw)
+    ax1.plot(Ts, [r["theory_scores_bytes"] / MiB for r in rows], ":", color="black", lw=2,
+             label="theory: one B·H·T·T float32 matrix")
+    for ax, title, unit in [(ax1, "peak memory of one attention call", "MiB"),
+                            (ax2, "time of one attention call (median of 5)", "ms")]:
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.set_xticks(Ts, [str(t) for t in Ts])
+        ax.set_xlabel("sequence length T (tokens)")
+        ax.set_ylabel(unit)
+        ax.set_title(title, fontsize=11)
+        ax.grid(alpha=0.3, which="both")
+    ax1.legend(fontsize=8)
+    fig.suptitle(f"naive vs SDPA attention · batch {B}, {H} heads, d_head {d}, causal, float32 · "
+                 f"torch {torch.__version__} · measured on this machine", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(REPORTS / "attn_memory.png")
+
+
+def kv(a) -> None:
+    from minigpt import tokenizer as tk
+    from minigpt.model import GPTConfig, MiniGPT, generate, load
+
+    tok = tk.load()
+    model, _ = load(ROOT / "checkpoints" / "mini-gpt.pt", "cpu")
+    cfg = model.cfg
+    prompt = "Parental leave in Germany is"
+    rows = []
+    print(f"trained mini GPT: {cfg.n_layer} layers, {cfg.n_head} query heads, {cfg.n_kv_head} KV heads, "
+          f"d_head {cfg.d_model // cfg.n_head} · greedy, {a.new} new tokens after {prompt!r}")
+    for dev in a.devices:
+        if dev == "mps" and not torch.backends.mps.is_available():
+            continue
+        m = model.to(dev)
+        idx = torch.tensor([tok.encode(prompt).ids], device=dev)
+        res = {}
+        for use_cache in (False, True):
+            generate(m, idx, a.new, temperature=0, use_cache=use_cache)   # untimed warm-up, same length
+            sync(dev)
+            t0 = time.perf_counter()
+            out = generate(m, idx, a.new, temperature=0, use_cache=use_cache)
+            sync(dev)
+            s = time.perf_counter() - t0
+            res[use_cache] = out
+            print(f"  {dev:<4} {'KV cache' if use_cache else 'no cache':<9} {a.new} tokens in {s:6.2f} s = "
+                  f"{a.new / s:7.1f} tokens/s", flush=True)
+            rows.append({"what": "decode", "device": dev, "cache": use_cache, "new_tokens": a.new,
+                         "seconds": round(s, 3), "tokens_per_s": round(a.new / s, 1)})
+        same = torch.equal(res[False].cpu(), res[True].cpu())
+        print(f"  {dev:<4} same tokens with and without the cache: {same}")
+    print(f"timed after one untimed warm-up run of the same length (MPS compiles kernels for each new shape)")
+    print(f"note: positions past the training context ({cfg.block_size}) are used for timing; RoPE extends, "
+          f"quality there is not the point")
+
+    T = cfg.block_size
+    hd = cfg.d_model // cfg.n_head
+    print(f"\nKV cache after a {T}-token prefill, float32 (formula: 2 x layers x kv_heads x d_head x T x 4 B)")
+    for n_kv, name in [(8, "MHA"), (2, "GQA"), (1, "MQA")]:
+        torch.manual_seed(0)
+        mm = MiniGPT(GPTConfig(n_kv_head=n_kv)).eval()
+        caches = [{} for _ in mm.blocks]
+        with torch.no_grad():
+            mm(torch.randint(0, cfg.vocab_size, (1, T)), caches=caches)
+        measured = sum(c[n].numel() * c[n].element_size() for c in caches for n in ("k", "v"))
+        formula = 2 * cfg.n_layer * n_kv * hd * T * 4
+        attn_params = sum(p.numel() for p in mm.blocks[0].attn.parameters())
+        print(f"  {name}  n_kv_head={n_kv}  measured {measured:>9,} B   formula {formula:>9,} B   "
+              f"{'match' if measured == formula else 'MISMATCH'}   attention params/layer {attn_params:,}")
+        rows.append({"what": "cache", "device": "cpu", "cache": name, "new_tokens": T, "seconds": "",
+                     "tokens_per_s": "", "n_kv_head": n_kv, "measured_bytes": measured, "formula_bytes": formula,
+                     "attn_params_per_layer": attn_params})
+    REPORTS.mkdir(exist_ok=True)
+    fields = ["what", "device", "cache", "new_tokens", "seconds", "tokens_per_s", "n_kv_head", "measured_bytes",
+              "formula_bytes", "attn_params_per_layer"]
+    with open(REPORTS / "kv_cache.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    print("wrote reports/kv_cache.csv")
+
+
+def step(a) -> None:
+    from torch.profiler import ProfilerActivity, profile
+
+    from minigpt.model import GPTConfig, MiniGPT
+
+    torch.manual_seed(0)
+    model = MiniGPT(GPTConfig())
+    x = torch.randint(0, 2048, (8, 256))
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    def one():
+        _, loss = model(x, x)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    one()  # warm-up
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        one()
+    print("one training step, CPU, batch 8 x 256 tokens: top operations by self CPU time")
+    print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=a.rows, max_name_column_width=34))
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "_cpu_child":
+        impl, B, H, T, d = sys.argv[2], *map(int, sys.argv[3:7])
+        peak_cpu_child(impl, B, H, T, d)
+        return
+    ap = argparse.ArgumentParser(description="Profile attention memory and the KV cache.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("attn")
+    p.add_argument("--lengths", type=int, nargs="+", default=[128, 256, 512, 1024, 2048])
+    p.add_argument("--batch", type=int, default=4)
+    p.add_argument("--heads", type=int, default=8)
+    p.add_argument("--d-head", type=int, default=32)
+    p = sub.add_parser("kv")
+    p.add_argument("--new", type=int, default=512)
+    p.add_argument("--devices", nargs="+", default=["cpu", "mps"])
+    p = sub.add_parser("step")
+    p.add_argument("--rows", type=int, default=8)
+    a = ap.parse_args()
+    {"attn": attn, "kv": kv, "step": step}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

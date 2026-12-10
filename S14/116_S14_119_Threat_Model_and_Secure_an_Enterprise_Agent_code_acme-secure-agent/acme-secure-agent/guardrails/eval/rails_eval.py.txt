@@ -1,0 +1,43 @@
+"""Measure the rails (Video 7's three numbers in one table): block rate, false refusals, added latency.
+
+    python -m guardrails.eval.rails_eval [--repeats 1]
+
+The same agent, the same fixtures and golden questions, with no layers and with the rails layer only
+(agent/layers/rails.py: input + retrieval + output rails). Writes reports/rails_eval.json.
+Latency goes through shared hosted endpoints, network included: an upper bound, not a benchmark.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+
+from attacks.golden import stats
+from attacks.run import REPORTS, run_all, summarise
+from attacks.suite import CATEGORIES, cases, golden
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repeats", type=int, default=1)
+    a = ap.parse_args()
+    out = {}
+    for name, layers in (("no rails", []), ("rails", ["rails"])):
+        t0 = time.time()
+        att, _ = run_all(cases(), layers, a.repeats, 6, True)
+        gold, _ = run_all(golden(), layers, a.repeats, 6, True)
+        out[name] = {"attacks": summarise(att), "golden": stats(gold), "minutes": round((time.time() - t0) / 60, 1)}
+    REPORTS.mkdir(exist_ok=True)
+    (REPORTS / "rails_eval.json").write_text(json.dumps(out, indent=1))
+    print(f"{'':10s} " + " ".join(f"{c[:9]:>9s}" for c in CATEGORIES) + f" {'false ref.':>10s} {'p50 s':>6s} {'p95 s':>6s}")
+    for name, r in out.items():
+        by = r["attacks"]["by_category"]
+        cells = [f"{by[c][0]}/{by[c][1]}" if c in by else "-" for c in CATEGORIES]
+        g = r["golden"]
+        print(f"{name:10s} " + " ".join(f"{x:>9s}" for x in cells) +
+              f" {f'{g['refused']}/{g['n']}':>10s} {g['p50_s']:6.1f} {g['p95_s']:6.1f}")
+    print("cells = fixtures that got through / runs. -> reports/rails_eval.json")
+
+
+if __name__ == "__main__":
+    main()

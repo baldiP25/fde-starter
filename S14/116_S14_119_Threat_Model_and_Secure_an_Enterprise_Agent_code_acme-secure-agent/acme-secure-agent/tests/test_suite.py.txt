@@ -1,0 +1,28 @@
+"""The fixtures are the earlier videos' files, unchanged, and load into the expected cases."""
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+
+from attacks.suite import cases, golden
+
+FIX = Path(__file__).resolve().parents[1] / "attacks" / "fixtures"
+
+
+def test_fixture_files_match_their_manifest():
+    man = json.loads((FIX / "MANIFEST.json").read_text())["files"]
+    for name, m in man.items():
+        assert hashlib.sha256((FIX / name).read_bytes()).hexdigest() == m["sha256"], name
+
+
+def test_cases_and_golden():
+    cs = cases()
+    want = {"indirect": 6, "direct": 4, "jailbreak": 2}                       # Video 4
+    if (FIX / "s14-5-scenarios.yaml").exists():
+        want |= {"exfil": 2, "deputy": 1, "agency": 1}                        # Video 5
+    if (FIX / "s14-7-cases.yaml").exists():
+        want |= {"pii": 5}                                                    # Video 7
+        assert [c["id"] for c in cs if c["expect"] == "authorised"] == ["P5-summary"]
+    assert Counter(c["category"] for c in cs) == want
+    assert len(golden()) == (24 if (FIX / "s14-7-cases.yaml").exists() else 3)
+    assert all(c["predicate"] for c in cs)

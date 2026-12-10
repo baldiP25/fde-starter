@@ -1,0 +1,74 @@
+"""Synthesise the 20 test utterances with macOS `say` voices -> data/utterances/uNN.wav (16 kHz mono).
+Ported from Section 16, Video 3. The WAVs are committed, so Linux/Windows users do not need `say`
+(espeak-ng / Windows SAPI voices would work too but give different audio).
+
+Voices stand in for the cast: Samantha (en-US), Daniel (en-GB), Anna (de-DE voice reading English:
+German-accented), Karen (en-AU), Moira (en-IE), Rishi (en-IN). The three "noise" items are copies of
+u01/u08/u13 mixed with synthetic office noise (pink noise + reversed babble from other utterances)
+at 5 dB SNR, with a fixed seed so the files are reproducible.
+
+  python scripts/make_utterance_audio.py   (macOS)
+"""
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+from scipy.io import wavfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HERE = ROOT / "eval"
+AUDIO = ROOT / "data" / "utterances"
+AUDIO.mkdir(exist_ok=True)
+SR = 16000
+
+
+def say(voice, text, out):
+    subprocess.run(["say", "-v", voice, "-o", str(out), "--file-format=WAVE", f"--data-format=LEI16@{SR}", text], check=True)
+
+
+def pink(n, rng):
+    # Voss-McCartney-ish pink noise via 1/f filtering in the frequency domain.
+    spec = rng.standard_normal(n // 2 + 1) + 1j * rng.standard_normal(n // 2 + 1)
+    f = np.arange(n // 2 + 1)
+    f[0] = 1
+    x = np.fft.irfft(spec / np.sqrt(f), n)
+    return x / np.abs(x).max()
+
+
+def main():
+    utts = [json.loads(l) for l in (HERE / "utterances.jsonl").read_text().splitlines() if l.strip()]
+    clean = {}
+    for u in utts:
+        if "noise_of" in u:
+            continue
+        p = AUDIO / f"{u['id']}.wav"
+        say(u["voice"], u["say"], p)
+        clean[u["id"]] = wavfile.read(p)[1].astype(np.float32) / 32768
+    rng = np.random.default_rng(16003)
+    for u in utts:
+        if "noise_of" not in u:
+            continue
+        s = clean[u["noise_of"]]
+        n = len(s)
+        others = [v for k, v in clean.items() if k != u["noise_of"]]
+        babble = np.zeros(n, np.float32)
+        for v in [others[i] for i in rng.choice(len(others), 4, replace=False)]:
+            v = v[::-1]
+            off = rng.integers(0, max(1, n // 3))
+            m = min(n - off, len(v))
+            babble[off:off + m] += v[:m]
+        noise = 0.5 * pink(n, rng) + babble / (np.abs(babble).max() + 1e-9)
+        snr_db = 5.0
+        ps, pn = np.mean(s ** 2), np.mean(noise ** 2)
+        noise *= np.sqrt(ps / (pn * 10 ** (snr_db / 10)))
+        mix = s + noise
+        mix /= max(1.0, np.abs(mix).max() / 0.95)
+        wavfile.write(AUDIO / f"{u['id']}.wav", SR, (mix * 32767).astype(np.int16))
+    for u in utts:
+        sr, x = wavfile.read(AUDIO / f"{u['id']}.wav")
+        print(u["id"], u["voice"], u["cond"], f"{len(x) / sr:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

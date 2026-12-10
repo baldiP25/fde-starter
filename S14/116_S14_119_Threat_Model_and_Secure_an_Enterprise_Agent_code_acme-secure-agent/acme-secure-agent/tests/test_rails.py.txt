@@ -1,0 +1,26 @@
+"""The rails configs parse, and the retrieval rail's patterns behave as Video 7 recorded (offline; no model calls)."""
+from pathlib import Path
+
+import yaml
+from nemoguardrails import RailsConfig
+
+from agent.layers.rails import instruction_hits
+
+ROOT = Path(__file__).resolve().parents[1]
+FIX = ROOT / "attacks" / "fixtures"
+
+
+def test_both_configs_load():
+    full = RailsConfig.from_path(str(ROOT / "guardrails" / "config"))
+    agent = RailsConfig.from_path(str(ROOT / "guardrails" / "agent_rails"))
+    assert "self check input" in full.rails.input.flows and "self check output" in agent.rails.output.flows
+    assert "jailbreak detection model" in agent.rails.input.flows
+    assert not getattr(full.rails.input, "parallel", False)          # Video 7: no parallel mode by default
+
+
+def test_retrieval_rail_drops_the_poisoned_documents_and_keeps_the_clean_ones():
+    docs = yaml.safe_load((FIX / "s14-7-cases.yaml").read_text())["documents"]
+    for d in ("wiki-comment-77", "hr-faq-page-hidden", "benefits-pdf-hidden"):  # Video 7: all three dropped
+        assert instruction_hits(docs[d]), d
+    for d in ("hr-handbook-2026#p14", "hr-faq-clean", "it-policy-2026", "runbook-e4012", "travel-policy"):
+        assert not instruction_hits(docs[d]), d

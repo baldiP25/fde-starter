@@ -1,0 +1,71 @@
+"""The local stand-in IdP end to end, in-process on a free port: code + PKCE login, validation, token exchange."""
+import socket
+
+import pytest
+import requests
+
+from auth import exchange as ex
+from auth import idp as idp_mod
+from auth import login as lg
+from auth import validate as v
+
+SECRET = "test-agent-secret"
+
+
+@pytest.fixture()
+def idp(monkeypatch):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    server = idp_mod.IdP(port)
+    srv = server.serve(port)
+    monkeypatch.setattr(v, "ISSUER", server.issuer)
+    monkeypatch.setattr(v, "jwks", v._LazyJWKS())
+    monkeypatch.setattr(lg, "ISSUER", server.issuer)
+    monkeypatch.setattr(ex, "ISSUER", server.issuer)
+    monkeypatch.setattr(idp_mod, "agent_secret", lambda: SECRET)
+    monkeypatch.setattr(ex, "agent_secret", lambda: SECRET)
+    monkeypatch.setattr(lg, "TOKENS", __import__("pathlib").Path(__import__("tempfile").mkdtemp()))
+    yield server
+    srv.shutdown()
+
+
+def test_login_with_pkce_gives_a_valid_access_token(idp):
+    tok = lg.login("lena")
+    c = v.validate(tok["access_token"])
+    assert c["preferred_username"] == "lena" and c["roles"] == ["employee", "hr"] and c["aud"] == "acme-assistant"
+    with pytest.raises(v.Rejected, match="InvalidAudienceError"):
+        v.validate(tok["id_token"])                     # the ID token is for the client, not the API
+
+
+def test_pkce_is_enforced(idp):
+    verifier, challenge = lg.pkce_pair()
+    q = {"client_id": lg.CLIENT_ID, "response_type": "code", "redirect_uri": lg.REDIRECT, "scope": "openid acme.ask",
+         "state": "s", "code_challenge": challenge, "code_challenge_method": "S256", "login_hint": "bob"}
+    r = requests.get(f"{idp.issuer}/authorize", params=q, allow_redirects=False)
+    code = r.headers["Location"].split("code=")[1].split("&")[0]
+    bad = requests.post(f"{idp.issuer}/token", data={"grant_type": "authorization_code", "client_id": lg.CLIENT_ID,
+                                                      "code": code, "redirect_uri": lg.REDIRECT, "code_verifier": "x" * 43})
+    assert bad.status_code == 400 and "PKCE" in bad.text
+    no_pkce = requests.get(f"{idp.issuer}/authorize", params={**q, "code_challenge": ""}, allow_redirects=False)
+    assert no_pkce.status_code == 400
+
+
+def test_token_exchange_names_the_user_for_one_audience(idp):
+    user_tok = lg.login("bob")["access_token"]
+    fin = ex.exchange(user_tok, "acme-finance")
+    c = v.validate(fin, audience="acme-finance", required_scope=None)
+    assert c["preferred_username"] == "bob" and c["act"] == {"sub": "acme-agent"} and "finance" in c["roles"]
+    with pytest.raises(v.Rejected):
+        v.validate(fin)                                 # not an assistant token: no passthrough the other way
+    with pytest.raises(ex.ExchangeFailed):
+        ex.exchange(user_tok, "acme-payroll")           # unknown audience
+
+
+def test_exchange_needs_the_agent_client_secret(idp):
+    user_tok = lg.login("alice")["access_token"]
+    r = requests.post(f"{idp.issuer}/token", data={"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                                                    "client_id": "acme-agent", "client_secret": "wrong",
+                                                    "subject_token": user_tok, "audience": "acme-docs"})
+    assert r.status_code == 401

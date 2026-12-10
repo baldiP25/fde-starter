@@ -1,0 +1,61 @@
+"""Capability probe (Section 7 Video 4): which structure modes does the endpoint ENFORCE for this model?
+
+One request per mode that asks for PROSE and never mentions JSON, with the Incident schema attached
+the mode's way. If the reply is still a schema-valid Incident, the mode constrains decoding; if it is
+prose, the parameter was accepted but not enforced. Re-run it whenever the provider or model changes.
+
+    python -m acme_prompt_kit.probe
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+from openai import APIStatusError
+
+from . import config
+from .client import call_structured
+from .schemas import Incident
+
+PRIYA = "E-4012 spiking on checkout since 09:10, customers can't pay"
+PROSE = [{"role": "system", "content": "You are a friendly assistant."},
+         {"role": "user", "content": "In two friendly sentences, tell me what's going on here: " + PRIYA}]
+PROBE_MODES = ["prompt", "json_object", "json_schema", "guided_json", "tool"]
+
+
+def is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+        return True
+    except (json.JSONDecodeError, TypeError):
+        return False
+
+
+def verdict(mode: str, s) -> str:
+    if s.parsed is not None:
+        return "schema enforced"
+    if is_json(s.raw):
+        return "JSON enforced"
+    if mode == "prompt":
+        return "nothing enforced"
+    return "not enforced" if mode == "tool" else "ignored"
+
+
+def main() -> None:
+    print(f"probe {dt.datetime.now().isoformat(timespec='minutes')}  model={config.PRIMARY_MODEL}  "
+          f"base={config.BASE_URL}  (a prose request, Incident schema attached)")
+    verdicts = {}
+    for mode in PROBE_MODES:
+        try:
+            s = call_structured(PROSE, Incident, mode=mode, params={"temperature": 1.0, "max_tokens": 2048})
+        except APIStatusError as e:
+            verdicts[mode] = f"HTTP {e.status_code}"
+            print(f"{mode:12} HTTP {e.status_code}: {str(e.message)[:120]}")
+            continue
+        verdicts[mode] = verdict(mode, s)
+        print(f"{mode:12} {verdicts[mode]:17} via {s.how:22} {s.reply.latency_s:5.1f}s  {s.raw[:70]!r}")
+    print(" · ".join(f"{m}: {v}" for m, v in verdicts.items() if m != "prompt"))
+
+
+if __name__ == "__main__":
+    main()

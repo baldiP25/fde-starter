@@ -1,0 +1,71 @@
+"""Typed settings. Layers, later wins: defaults < acme.toml < .env < environment < CLI flags.
+
+The API key is a SecretStr: it prints as '**********' in logs, reprs and tracebacks.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import (BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict,
+                               TomlConfigSettingsSource)
+
+from acme_docs.errors import ConfigError
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", toml_file="acme.toml",
+                                      extra="ignore")
+
+    nvidia_api_key: SecretStr | None = None
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    chat_model: str = "openai/gpt-oss-20b"
+    summariser: Literal["fake", "nvidia"] = "nvidia"
+    reasoning_effort: Literal["low", "medium", "high"] | None = "low"
+    fake_latency: float = Field(default=0.0, ge=0)
+    input_dir: Path = Path("data/inbox")
+    out_dir: Path = Path("out")
+    concurrency: int = Field(default=8, ge=1, le=64)
+    cpu_workers: int = Field(default=4, ge=1, le=32)
+    request_timeout: float = Field(default=30.0, gt=0)
+    max_attempts: int = Field(default=5, ge=1)
+    blocking: Literal["off", "on", "to_thread"] = "off"     # BLOCKING=1: the blocking-call demo
+    fake_429_rate: float = Field(default=0.0, ge=0, lt=1)   # FAKE_429_RATE=0.3: simulated 429s
+    fresh: bool = False                                     # FRESH=1: start over instead of resuming
+    log_level: str = "INFO"
+    log_format: Literal["text", "json"] = "text"
+
+    @field_validator("blocking", mode="before")
+    @classmethod
+    def _blocking_aliases(cls, v: object) -> object:
+        aliases = {"": "off", "0": "off", "false": "off", "no": "off", "1": "on", "true": "on", "yes": "on"}
+        return aliases.get(str(v).strip().lower(), v) if v is not None else v
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls: type[BaseSettings],
+                                   init_settings: PydanticBaseSettingsSource,
+                                   env_settings: PydanticBaseSettingsSource,
+                                   dotenv_settings: PydanticBaseSettingsSource,
+                                   file_secret_settings: PydanticBaseSettingsSource,
+                                   ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # First wins here: CLI flags (init) > environment > .env > acme.toml > defaults.
+        return (init_settings, env_settings, dotenv_settings, TomlConfigSettingsSource(settings_cls))
+
+    def require_key(self) -> SecretStr:
+        """The key, or a ConfigError that says exactly what to do."""
+        key = self.nvidia_api_key
+        if key is None or not key.get_secret_value().strip() or "your-key-here" in key.get_secret_value():
+            raise ConfigError("NVIDIA_API_KEY is not set: cp .env.example .env and paste your key "
+                              "(or run with --summariser fake)")
+        return key
+
+
+def load_settings(**overrides: Any) -> Settings:
+    """Build Settings; CLI flags come in as overrides (None means 'not given')."""
+    try:
+        return Settings(**{k: v for k, v in overrides.items() if v is not None})
+    except ValidationError as err:
+        lines = [f"  {'.'.join(map(str, e['loc'])).upper()}: {e['msg']}" for e in err.errors()]
+        raise ConfigError("invalid configuration:\n" + "\n".join(lines)) from err

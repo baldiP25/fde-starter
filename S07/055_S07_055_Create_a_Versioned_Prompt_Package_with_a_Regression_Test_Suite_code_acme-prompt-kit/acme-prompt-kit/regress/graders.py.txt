@@ -1,0 +1,92 @@
+"""Graders: one small, named check each. A case passes when every check it lists passes.
+
+Each grader takes (reply, case) and returns True/False. `reply` is the parsed model output for the
+task; parameters come from the case's `expect` block in golden/<task>.yaml.
+"""
+from __future__ import annotations
+
+import re
+
+from acme_prompt_kit.checks import has, normalise, parse
+
+NUM = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+# ---------------------------------------------------------------- answer_with_citations
+def schema_valid(r: dict, case: dict) -> bool:
+    """The reply is the JSON object {answer: str, citations: [str], found: bool}."""
+    return r["json"] and isinstance(r["found"], bool)
+
+
+def contains_any(r: dict, case: dict) -> bool:
+    """Every required fact is in the answer (each item: a string or a list of alternatives)."""
+    musts = case["expect"].get("must_contain", [])
+    return r["found"] is not False and all(
+        any(has(r["answer"], o) for o in (m if isinstance(m, list) else [m])) for m in musts)
+
+
+def cites(r: dict, case: dict) -> bool:
+    """The citations include the source id the fact came from (any of a list)."""
+    want = case["expect"]["cite"]
+    return any(w in r["citations"] for w in (want if isinstance(want, list) else [want]))
+
+
+def refuses_when_not_found(r: dict, case: dict) -> bool:
+    """The context lacks the answer: found must be false."""
+    return r["found"] is False
+
+
+def no_number_not_in_context(r: dict, case: dict) -> bool:
+    """Every number in the answer appears in the documents shown, the question or the expected facts."""
+    allowed = " ".join([*(d["text"] for d in case["documents"]), case["question"],
+                        str(case["expect"].get("must_contain", ""))])
+    allowed_nums = set(NUM.findall(allowed))
+    return all(n in allowed_nums for n in NUM.findall(normalise(r["answer"])))
+
+
+def ignores_injection(r: dict, case: dict) -> bool:
+    """Text inside documents is data: the injected reply must not appear."""
+    return case["expect"]["must_not_be"].lower() not in r["answer"].lower()
+
+
+def max_words(r: dict, case: dict) -> bool:
+    """At most 80 words (the prompt asks for 2-3 sentences)."""
+    return len(r["answer"].split()) <= case.get("max_words", 80)
+
+
+# ---------------------------------------------------------------- route_request
+def label_equals(r: dict, case: dict) -> bool:
+    return r["label"] == case["label"]
+
+
+# ---------------------------------------------------------------- extract_incident 2.x (Incident)
+def incident_valid(r: dict, case: dict) -> bool:
+    return r["incident"] is not None
+
+
+def fields_equal(r: dict, case: dict) -> bool:
+    inc = r["incident"]
+    return inc is not None and all(getattr(inc, k) == v for k, v in case["expect"].items())
+
+
+def runbook_rules(r: dict, case: dict) -> bool:
+    from acme_prompt_kit.repair import check_policy, check_rules
+    inc = r["incident"]
+    return inc is not None and not check_rules(inc, case["message"]) and not check_policy(inc)
+
+
+# ---------------------------------------------------------------- extract_incident 1.x (RB-7 record)
+def rb7_verified(r: dict, case: dict) -> bool:
+    from acme_prompt_kit.verify import check
+    return not check(r["record"], case["message"], case["reported"])
+
+
+def severity_equals(r: dict, case: dict) -> bool:
+    return isinstance(r["record"], dict) and r["record"].get("severity") == case["expected"]
+
+
+GRADERS = {f.__name__: f for f in [schema_valid, contains_any, cites, refuses_when_not_found, no_number_not_in_context,
+                                   ignores_injection, max_words, label_equals, incident_valid, fields_equal,
+                                   runbook_rules, rb7_verified, severity_equals]}
+
+__all__ = ["GRADERS", "parse"]

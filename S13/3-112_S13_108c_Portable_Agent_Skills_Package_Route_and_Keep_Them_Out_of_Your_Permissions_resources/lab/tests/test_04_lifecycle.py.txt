@@ -1,0 +1,122 @@
+"""Part 4 - lifecycle in a FAKE host folder: install, verify, update, uninstall, precedence."""
+
+import json
+
+import pytest
+from conftest import FIX, mod
+
+L = mod("lifecycle")
+
+TRIAGE = FIX / "skills" / "ticket-triage"
+TRIAGE_110 = FIX / "updates" / "ticket-triage"
+
+
+def test_install_project_scope_writes_files_and_lock(host):
+    e = L.install(TRIAGE, host, "project")
+    d = host / "project/.claude/skills/ticket-triage"
+    assert (d / "SKILL.md").is_file() and (d / "references/queues.md").is_file()
+    lock = json.loads((host / "skills-lock.json").read_text())
+    entry = lock["skills"]["project:ticket-triage"]
+    assert entry["version"] == "1.0.0" and entry == e
+    assert set(entry["files"]) == {"SKILL.md", "references/queues.md", "scripts/triage_rules.py"}
+    assert all(len(h) == 64 for h in entry["files"].values())
+
+
+def test_install_user_scope(host):
+    L.install(TRIAGE, host, "user")
+    assert (host / "user/.claude/skills/ticket-triage/SKILL.md").is_file()
+
+
+def test_verify_ok_after_install(host):
+    L.install(TRIAGE, host)
+    assert [f.status for f in L.verify(host)] == ["OK"]
+
+
+def test_invalid_skill_is_refused(host):
+    with pytest.raises(L.LifecycleError, match="PERMISSION_CLAIM"):
+        L.install(FIX / "bad-skills" / "deploy-hotfix", host)
+    assert not (host / "project/.claude/skills/deploy-hotfix").exists()
+
+
+def test_skill_without_version_is_refused(host, make_skill):
+    d = make_skill("nover", "name: nover\ndescription: Triage tickets into queues. Use when a ticket needs a queue and a priority today.")
+    with pytest.raises(L.LifecycleError, match="version"):
+        L.install(d, host)
+
+
+def test_double_install_is_refused(host):
+    L.install(TRIAGE, host)
+    with pytest.raises(L.LifecycleError, match="update"):
+        L.install(TRIAGE, host)
+
+
+def test_tampering_is_detected(host):
+    L.install(TRIAGE, host)
+    (host / "project/.claude/skills/ticket-triage/references/queues.md").write_text("payments -> general\n")
+    f = L.verify(host)[0]
+    assert f.status == "MODIFIED" and "references/queues.md" in f.detail
+
+
+def test_extra_and_missing_files_detected(host):
+    L.install(TRIAGE, host)
+    d = host / "project/.claude/skills/ticket-triage"
+    (d / "scripts/extra.sh").write_text("echo hi\n")
+    assert L.verify(host)[0].status == "EXTRA_FILE"
+    (d / "scripts/extra.sh").unlink()
+    (d / "scripts/triage_rules.py").unlink()
+    assert L.verify(host)[0].status == "MODIFIED"
+
+
+def test_hand_installed_skill_is_untracked(host):
+    d = host / "project/.claude/skills/sneaky"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: sneaky\ndescription: x\n---\n")
+    assert any(f.status == "UNTRACKED" and f.name == "sneaky" for f in L.verify(host))
+
+
+def test_update_requires_a_higher_version(host):
+    L.install(TRIAGE, host)
+    with pytest.raises(L.LifecycleError, match="greater"):
+        L.update(TRIAGE, host)
+    assert L.update(TRIAGE_110, host) == ("1.0.0", "1.1.0")
+    assert [f.status for f in L.verify(host)] == ["OK"]
+    assert "E-4013" in (host / "project/.claude/skills/ticket-triage/SKILL.md").read_text()
+    with pytest.raises(L.LifecycleError, match="greater"):
+        L.update(TRIAGE, host)          # downgrade
+
+
+def test_update_of_missing_skill_is_refused(host):
+    with pytest.raises(L.LifecycleError, match="install"):
+        L.update(TRIAGE_110, host)
+
+
+def test_uninstall_removes_folder_and_lock_entry(host):
+    L.install(TRIAGE, host)
+    L.uninstall("ticket-triage", host)
+    assert not (host / "project/.claude/skills/ticket-triage").exists()
+    assert L.verify(host) == [] and L.installed(host) == []
+    with pytest.raises(L.LifecycleError):
+        L.uninstall("ticket-triage", host)
+
+
+@pytest.mark.parametrize("name", ["../../etc", "a/b", "", "UPPER"])
+def test_unsafe_names_refused(host, name):
+    with pytest.raises(L.LifecycleError):
+        L.uninstall(name, host)
+
+
+def test_user_scope_shadows_project_scope(host):
+    L.install(TRIAGE, host, "project")
+    assert L.resolve(host, "ticket-triage") == ("project", [])
+    L.install(TRIAGE_110, host, "user")
+    assert L.resolve(host, "ticket-triage") == ("user", ["project"])
+    assert L.resolve(host, "release-notes") == (None, [])
+
+
+@pytest.mark.parametrize("v,ok", [("1.0.0", True), ("10.2.33", True), ("1.0", False), ("v1.0.0", False), ("", False)])
+def test_version_format(v, ok):
+    if ok:
+        assert L.parse_version(v)
+    else:
+        with pytest.raises(L.LifecycleError):
+            L.parse_version(v)

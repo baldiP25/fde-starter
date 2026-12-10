@@ -1,0 +1,52 @@
+# acme-doc-processor. Windows without make: .\scripts\run.ps1 <target> (see README.md).
+#
+#   make run                       resume: documents already in out/records.jsonl are skipped
+#   make run FRESH=1               start over
+#   make run CONCURRENCY=1         one document at a time
+#   make run BLOCKING=1            demo: a blocking call inside a coroutine (BLOCKING=to_thread: the fix)
+#   make run FAKE_429_RATE=0.3     demo: about 30 % SIMULATED 429s, made locally, to watch the retries
+# Variables given on the make command line reach the program as environment variables.
+PYTHON ?= python3.12
+PY := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(PYTHON))
+CONCURRENCY ?= 8
+
+.PHONY: help setup corpus check list run stop profile bench test sample clean
+
+help:
+	@echo "make setup | corpus | check | list | run | stop | profile | bench | test | sample | clean"
+
+setup:                 ## virtual environment + pinned requirements
+	$(PYTHON) -m venv .venv
+	.venv/bin/pip install -r requirements.txt
+
+corpus:                ## generate Acme's fictional document inbox in data/inbox
+	$(PY) scripts/make_corpus.py
+
+check:                 ## environment checklist: Python, venv, packages, .env mode, key (masked), live ping
+	@$(PY) scripts/check_env.py
+
+list:                  ## documents per department
+	$(PY) -m acme_docs.cli list data/
+
+run:                   ## data/inbox -> out/records.jsonl via the NVIDIA API
+	$(PY) -m acme_docs.cli run --concurrency $(CONCURRENCY)
+
+stop:                  ## graceful stop: SIGTERM to the running processor (drains, flushes, exits 0)
+	@if [ -f out/processor.pid ]; then echo "kill -TERM $$(cat out/processor.pid)"; kill -TERM $$(cat out/processor.pid); \
+	else echo "not running (no out/processor.pid)"; fi
+
+profile:               ## cProfile + tracemalloc report -> out/profile.txt
+	$(PY) scripts/profile_run.py
+
+bench:                 ## CPU stage: sequential vs threads vs processes vs async+processes
+	$(PY) scripts/bench.py
+
+test:                  ## unit tests (no network: the API is mocked)
+	$(PY) -m pytest -q
+
+sample:                ## refresh fixtures/records.sample.jsonl (10 records) from out/records.jsonl
+	$(PY) scripts/make_sample.py
+
+clean:                 ## remove generated data, outputs and caches (not the venv)
+	rm -rf data out .pytest_cache
+	find . -name __pycache__ -prune -exec rm -rf {} +

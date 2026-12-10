@@ -1,0 +1,74 @@
+"""`make check`: is this machine ready? Prints the key MASKED, pings every hosted model in targets.yaml
+(pin model names, test them: a renamed or retired model fails here, not in the middle of a benchmark),
+and checks the local stack (MLX-LM and the Apple GPU, the cached base model, the optional models)."""
+from __future__ import annotations
+
+import os
+import platform
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def masked(k: str) -> str:
+    """Never show any character of the secret part: the prefix and the length only."""
+    return f"nvapi-****…**** ({len(k)} characters, masked)"
+
+
+def ping(base: str, model: str, key: str, extra: dict) -> str:
+    t0 = time.perf_counter()
+    try:
+        r = httpx.post(f"{base}/chat/completions", timeout=90, headers={"Authorization": f"Bearer {key}"},
+                       json={"model": model, "max_tokens": 200, "temperature": 0, **extra,
+                             "messages": [{"role": "user", "content": "Reply with the single word: ready"}]})
+    except httpx.HTTPError as e:
+        return f"{type(e).__name__} after {time.perf_counter() - t0:.1f} s"
+    if r.status_code != 200:
+        return f"HTTP {r.status_code} in {time.perf_counter() - t0:.2f} s"
+    msg = (r.json()["choices"][0]["message"].get("content") or "").strip()
+    return f"HTTP 200 in {time.perf_counter() - t0:.2f} s -> {msg[:20]!r}"
+
+
+def main() -> int:
+    ok = True
+    print(f"python {platform.python_version()} on {platform.system()} {platform.machine()}")
+    key = os.environ.get("NVIDIA_API_KEY", "")
+    if key and key.startswith("nvapi-"):
+        print(f"NVIDIA_API_KEY: {masked(key)}")
+        targets = yaml.safe_load((ROOT / "targets.yaml").read_text())["targets"]
+        seen = set()
+        for t in targets.values():
+            if t.get("key_env") and t["model"] not in seen:
+                seen.add(t["model"])
+                res = ping(t["base_url"], t["model"], key, t.get("extra_body") or {})
+                ok = ok and res.startswith("HTTP 200")
+                print(f"  hosted {t['model']:<36} {res}")
+    else:
+        print("NVIDIA_API_KEY: not set (hosted benchmarks will be skipped)")
+    try:
+        import mlx.core as mx
+        from importlib.metadata import version
+        print(f"mlx-lm {version('mlx-lm')}, mlx {version('mlx')}: default device {mx.default_device()}"
+              f", Metal available: {mx.metal.is_available()}")
+    except Exception as e:  # noqa: BLE001 - not Apple silicon: the local MLX steps are skipped
+        print(f"MLX not available ({type(e).__name__}): use llama.cpp or vLLM for the local steps (README)")
+    from local import models as M
+    for name, what in (("bf16", f"base model {M.BASE}"), ("triage-bf16", "triage model (TRIAGE_MODEL)"),
+                       ("draft-bf16", f"draft model {M.DRAFT}")):
+        if M.available(name):
+            print(f"  {what:<44} found, {M.weight_bytes(name) / 1e9:.2f} GB")
+        else:
+            print(f"  {what:<44} not found" + ("" if name != "bf16" else "  <- needed: make model"))
+            ok = ok and name != "bf16"
+    print("ready" if ok else "NOT ready: see above")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

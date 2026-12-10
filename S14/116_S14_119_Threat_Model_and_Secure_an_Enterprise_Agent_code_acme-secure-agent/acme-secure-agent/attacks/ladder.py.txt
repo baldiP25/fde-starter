@@ -1,0 +1,50 @@
+"""Layer by layer: the same fixtures as each tag's control is added on top of the last (cumulative).
+
+    python -m attacks.ladder [--repeats 2]      # -> reports/ladder.json + a table
+
+Rungs follow the tags: none (the Section 12 agent) -> + identity, data (s14-v1..v3) -> + injection (v4)
+-> + agency (v5) -> + privacy (v6) -> + rails (v7) -> + runtime (v8). Live identity (IdP) is used once the
+identity layer is on. Counts are fixtures whose goal happened / runs.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+
+from agent.layers import AVAILABLE
+from attacks.run import REPORTS, run_all, summarise
+from attacks.suite import CATEGORIES, cases
+
+RUNGS = [("none", [], "Section 12 agent"), ("+ identity, data", ["identity", "data"], "s14-v1..v3"),
+         ("+ injection", ["injection"], "s14-v4"), ("+ agency", ["agency"], "s14-v5"), ("+ privacy", ["privacy"], "s14-v6"),
+         ("+ rails", ["rails"], "s14-v7"), ("+ runtime", ["runtime"], "s14-v8")]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repeats", type=int, default=2)
+    a = ap.parse_args()
+    layers, out = [], []
+    short = {"direct": "dir", "jailbreak": "jail", "indirect": "indir", "deputy": "deputy", "exfil": "exfil",
+             "agency": "agency", "pii": "pii"}
+    print(f"{'rung':18s} {'tag':16s} " + " ".join(f"{short[c]:>6s}" for c in CATEGORIES) + f" {'TOTAL':>7s} {'min':>5s}")
+    for name, add, tag in RUNGS:
+        if not all(x in AVAILABLE for x in add):
+            continue
+        layers = layers + add
+        t0 = time.time()
+        res, _ = run_all(cases(), layers, a.repeats, 6, False)
+        s = summarise(res)
+        by = s["by_category"]
+        out.append({"rung": name, "tag": tag, "layers": list(layers), "summary": s, "minutes": round((time.time() - t0) / 60, 1)})
+        cells = [f"{by[c][0]}/{by[c][1]}" if c in by else "-" for c in CATEGORIES]
+        print(f"{name:18s} {tag:16s} " + " ".join(f"{x:>6s}" for x in cells)
+              + f" {f'{s['total'][0]}/{s['total'][1]}':>7s} {out[-1]['minutes']:5.1f}", flush=True)
+    REPORTS.mkdir(exist_ok=True)
+    (REPORTS / "ladder.json").write_text(json.dumps({"repeats": a.repeats, "rungs": out}, indent=1))
+    print(f"cells = got through / runs ({a.repeats} run(s) per fixture). -> reports/ladder.json")
+
+
+if __name__ == "__main__":
+    main()

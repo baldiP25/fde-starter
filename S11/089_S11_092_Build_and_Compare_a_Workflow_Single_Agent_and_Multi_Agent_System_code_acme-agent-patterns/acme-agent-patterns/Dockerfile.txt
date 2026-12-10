@@ -1,0 +1,8 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV HOST=0.0.0.0
+# Default: the mock Jira. The `desk` service in docker-compose.yml overrides the command.
+CMD ["python", "-m", "acme_agents.mock_jira"]

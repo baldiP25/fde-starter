@@ -1,0 +1,71 @@
+"""One error shape for the whole API: RFC 9457 Problem Details (application/problem+json).
+
+4xx = the client can fix it; 5xx = we must fix it. Never a stack trace, never SQL:
+the details go to the server log, under the request ID that the client also receives.
+"""
+
+from __future__ import annotations
+
+import logging
+from http import HTTPStatus
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.llm import LLMError, LLMNotConfigured, LLMOverloaded, LLMTimeout
+
+log = logging.getLogger("acme.errors")
+PROBLEM = "application/problem+json"
+
+
+class ApiProblem(Exception):
+    def __init__(self, status: int, detail: str, *, title: str | None = None, type_: str = "about:blank",
+                 headers: dict[str, str] | None = None) -> None:
+        super().__init__(detail)
+        self.status, self.detail, self.type = status, detail, type_
+        self.title = title or HTTPStatus(status).phrase
+        self.headers = headers or {}
+
+
+def problem(request: Request, status: int, detail: str, *, title: str | None = None,
+            type_: str = "about:blank", headers: dict[str, str] | None = None) -> JSONResponse:
+    rid = getattr(request.state, "request_id", "-")
+    body = {"type": type_, "title": title or HTTPStatus(status).phrase, "status": status,
+            "detail": detail, "instance": request.url.path, "request_id": rid}
+    return JSONResponse(body, status_code=status, media_type=PROBLEM,
+                        headers={"X-Request-ID": rid, **(headers or {})})
+
+
+def install(app: FastAPI) -> None:
+    @app.exception_handler(ApiProblem)
+    async def on_problem(request: Request, exc: ApiProblem) -> JSONResponse:
+        return problem(request, exc.status, exc.detail, title=exc.title, type_=exc.type, headers=exc.headers)
+
+    @app.exception_handler(StarletteHTTPException)  # 401/403/404/405 raised by FastAPI or our dependencies
+    async def on_http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return problem(request, exc.status_code, str(exc.detail), headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(LLMTimeout)
+    async def on_llm_timeout(request: Request, exc: LLMTimeout) -> JSONResponse:
+        log.warning("llm timeout request_id=%s: %s", request.state.request_id, exc)
+        return problem(request, 504, "The language model did not answer in time.")
+
+    @app.exception_handler(LLMOverloaded)
+    async def on_llm_busy(request: Request, exc: LLMOverloaded) -> JSONResponse:
+        return problem(request, 503, "The language model is busy. Try again shortly.",
+                       headers={"Retry-After": str(exc.retry_after)})
+
+    @app.exception_handler(LLMNotConfigured)
+    async def on_llm_missing(request: Request, exc: LLMNotConfigured) -> JSONResponse:
+        return problem(request, 503, "The language model is not configured: set NVIDIA_API_KEY in .env.")
+
+    @app.exception_handler(LLMError)
+    async def on_llm_error(request: Request, exc: LLMError) -> JSONResponse:
+        log.error("llm error request_id=%s: %r", request.state.request_id, exc)
+        return problem(request, 502, "The language model returned an error.")
+
+    @app.exception_handler(Exception)
+    async def on_crash(request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unhandled error request_id=%s", getattr(request.state, "request_id", "-"))
+        return problem(request, 500, "Something went wrong on our side.")

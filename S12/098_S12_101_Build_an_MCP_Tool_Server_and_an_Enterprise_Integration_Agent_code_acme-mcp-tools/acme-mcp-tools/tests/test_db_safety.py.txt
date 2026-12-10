@@ -1,0 +1,76 @@
+"""finance_ro and run_readonly against the real PostgreSQL container (make db-up db-seed).
+Skipped when the database isn't reachable."""
+
+from __future__ import annotations
+
+import time
+
+import psycopg
+import pytest
+
+from db.client import DSN_RO, QueryRejected, run_readonly
+
+DAY = "2026-10-03"
+INJECTION = "' OR 1=1 --"
+
+
+def _up() -> bool:
+    try:
+        psycopg.connect(DSN_RO, connect_timeout=2).close()
+        return True
+    except psycopg.Error:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _up(), reason="PostgreSQL not running (docker compose up -d postgres; make db-seed)")
+
+
+def ro(stmts: list[str], department: str = "finance"):
+    with psycopg.connect(DSN_RO, connect_timeout=5, autocommit=True) as conn:
+        conn.execute("SELECT set_config('app.department', %s, false)", [department])
+        for s in stmts:
+            conn.execute(s)
+
+
+def test_injection_string_is_just_a_value():
+    assert run_readonly("failed_payments", {"region": INJECTION, "day": DAY}, department="finance")["row_count"] == 0
+
+
+def test_bad_sort_and_unknown_query_rejected():
+    with pytest.raises(QueryRejected):
+        run_readonly("failed_payments", {"region": "EU", "day": DAY}, department="finance", sort="amount_eur; DROP TABLE payments")
+    with pytest.raises(QueryRejected):
+        run_readonly("drop_everything", {}, department="finance")
+
+
+@pytest.mark.parametrize("stmts", [
+    ["UPDATE v_payments SET amount_eur = 0"],
+    ["SET default_transaction_read_only = off", "UPDATE v_payments SET amount_eur = 0"],
+    ["SET default_transaction_read_only = off", "DELETE FROM payments"],
+    ["SET default_transaction_read_only = off", "DROP VIEW v_payments"],
+    ["SELECT * FROM hr_payroll"],
+    ["SELECT customer_email FROM payments LIMIT 1"],
+])
+def test_finance_ro_cannot_write_or_read_raw_tables(stmts):
+    with pytest.raises((psycopg.errors.InsufficientPrivilege, psycopg.errors.ReadOnlySqlTransaction)) as e:
+        ro(stmts)
+    if stmts[0].startswith("SET"):
+        assert isinstance(e.value, psycopg.errors.InsufficientPrivilege)
+
+
+def test_statement_timeout_cancels_sleep():
+    t0 = time.perf_counter()
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        ro(["SELECT pg_sleep(5)"])
+    assert time.perf_counter() - t0 < 4
+
+
+def test_row_cap_sets_truncated():
+    r = run_readonly("payments_on_day", {"day": DAY}, department="finance")
+    assert r["row_count"] == 100 and r["truncated"] is True
+
+
+def test_rls_finance_sees_rows_all_employees_sees_none():
+    bob = run_readonly("revenue_lost", {"error_code": "E-4012", "day": DAY}, department="finance")
+    alice = run_readonly("revenue_lost", {"error_code": "E-4012", "day": DAY}, department="all-employees")
+    assert bob["row_count"] > 0 and alice["row_count"] == 0

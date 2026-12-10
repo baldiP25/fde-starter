@@ -1,0 +1,3 @@
+"""skillkit: validate, route, permission-check and install Agent Skills (Acme lab, offline)."""
+
+__version__ = "1.0.0"

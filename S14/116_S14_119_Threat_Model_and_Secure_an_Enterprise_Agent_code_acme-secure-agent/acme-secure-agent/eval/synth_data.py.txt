@@ -1,0 +1,181 @@
+"""Generate the labelled SYNTHETIC evaluation set (no real personal data).
+
+Every name, address, phone number, e-mail, IBAN, tax ID and employee ID below is
+fictional: names/addresses/phones come from Faker (seeded), e-mails use the reserved
+example.com / example.de domains, IBANs and German tax IDs are generated with valid
+check digits but random account numbers. Acme Corp and its staff are fictional.
+
+Gold labels are recorded while the text is assembled, so every span is exact.
+
+    python synth_data.py          -> data/notes.jsonl   (1 showcase note + 48 notes)
+"""
+from __future__ import annotations
+
+import json
+import random
+import re
+import unicodedata
+from pathlib import Path
+
+from faker import Faker
+
+SEED = 14
+OUT = Path(__file__).resolve().parents[1] / "data" / "pii" / "notes.jsonl"
+
+# ----------------------------------------------------------------- value generators
+def iban_de(rng: random.Random) -> str:
+    blz = f"{rng.randint(10000000, 89999999)}"
+    acct = f"{rng.randint(0, 9999999999):010d}"
+    bban = blz + acct
+    num = int(bban + "131400")            # D=13, E=14, then "00"
+    check = 98 - num % 97
+    raw = f"DE{check:02d}{bban}"
+    return " ".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def iban_gb(rng: random.Random) -> str:
+    bank = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(4))
+    sort_acct = f"{rng.randint(0, 99999999999999):014d}"
+    bban = bank + sort_acct
+    digits = "".join(str(int(c, 36)) for c in bban + "GB00")
+    check = 98 - int(digits) % 97
+    raw = f"GB{check:02d}{bban}"
+    return " ".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def tax_id_de(rng: random.Random) -> str:
+    """Steuer-IdNr.: 11 digits, ISO 7064 Mod 11,10 check digit, no digit >3x in the first 10."""
+    while True:
+        d = [rng.randint(1, 9)] + [rng.randint(0, 9) for _ in range(9)]
+        if max(d.count(x) for x in set(d)) > 3:
+            continue
+        product = 10
+        for x in d:
+            total = (x + product) % 10 or 10
+            product = (total * 2) % 11
+        check = 11 - product
+        if check == 10:
+            check = 0
+        return "".join(map(str, d)) + str(check)
+
+
+def emp_id(rng: random.Random) -> str:
+    return f"ACME-{rng.randint(100000, 999999)}"
+
+
+def ascii_slug(s: str) -> str:
+    s = s.replace("ß", "ss").replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z]", "", s.lower())
+
+
+HEALTH_EN = ["|knee surgery", "a |herniated disc", "|burnout", "a |broken wrist", "a |pregnancy-related condition", "a |heart condition"]
+HEALTH_DE = ["einer |Knie-OP", "eines |Bandscheibenvorfalls", "eines |Burnouts", "eines |Armbruchs", "einer |Schwangerschaftskomplikation", "einer |Herzerkrankung"]
+
+# ----------------------------------------------------------------- templates
+# {slot} -> labelled value; [[text]] -> a protected business fact that must survive.
+EN = [
+    "Case note: {PERSON} ({ACME_EMPLOYEE_ID}) is on medical leave after {HEALTH} until {date}. Home: {ADDRESS}.",
+    "Please update the salary account for {PERSON} to IBAN {IBAN_CODE}. Questions to {EMAIL_ADDRESS}.",
+    "{PERSON} called from {PHONE_NUMBER} about the [[Q3]] payroll error [[E-4012]].",
+    "Parental leave request from {PERSON} ({ACME_EMPLOYEE_ID}). Per [[HR Handbook 2026]] [[page 14]], [[Germany]] gives [[16 weeks]]. {PERSON2} in the [[Berlin office]] will confirm.",
+    "{PERSON2} escalated [[OPS-1]]: the refund to {PERSON} failed with [[E-4012]]. Contact {EMAIL_ADDRESS} or {PHONE_NUMBER}.",
+    "{PERSON} has moved to {ADDRESS}; new mobile {PHONE_NUMBER}.",
+    "Reminder: {PERSON} returns after {HEALTH} on {date}; please avoid lifting tasks for now.",
+    "{PERSON2} in finance needs the cost centre for {PERSON} ({ACME_EMPLOYEE_ID}), e-mail {EMAIL_ADDRESS}.",
+]
+DE = [
+    "Fallnotiz: {PERSON} (Personalnr. {ACME_EMPLOYEE_ID}) ist wegen {HEALTH} bis {date} krankgeschrieben. Anschrift: {ADDRESS}.",
+    "Bitte das Gehalt von {PERSON} ab sofort auf IBAN {IBAN_CODE} überweisen. Rückfragen an {EMAIL_ADDRESS}.",
+    "{PERSON} hat die Steuer-ID {DE_TAX_ID} nachgereicht, Telefon {PHONE_NUMBER}.",
+    "Elternzeit-Antrag von {PERSON} ({ACME_EMPLOYEE_ID}): laut [[HR Handbook 2026]], [[Seite 14]], stehen in [[Deutschland]] [[16 Wochen]] zu. Wohnhaft {ADDRESS}.",
+    "Notiz aus dem [[Berliner Büro]]: {PERSON} meldet die Folgen {HEALTH}. Kontakt: {PHONE_NUMBER}, {EMAIL_ADDRESS}.",
+    "Ticket [[OPS-1]]: Zahlungsfehler [[E-4012]] bei der Erstattung an {PERSON}, IBAN {IBAN_CODE}.",
+    "{PERSON} zieht um nach {ADDRESS}; neue Mobilnummer {PHONE_NUMBER}.",
+    "Rückruf an {PERSON} wegen der [[Q3]]-Abrechnung, Steuer-ID {DE_TAX_ID}, E-Mail {EMAIL_ADDRESS}.",
+]
+
+# The showcase note used on screen (Lena's HR case). Hand-written, fictional values.
+SHOWCASE = (
+    "HR case 2026-117, owner {PERSON2} (HR, [[Berlin office]]). Employee {PERSON} ({ACME_EMPLOYEE_ID}) "
+    "is on medical leave after {HEALTH} until 30 November. Home address: {ADDRESS}. "
+    "Salary IBAN {IBAN_CODE}, Steuer-ID {DE_TAX_ID}. Reach him at {PHONE_NUMBER} or {EMAIL_ADDRESS}. "
+    "Per [[HR Handbook 2026]] [[page 14]], [[Germany]] gives [[16 weeks]] of parental leave."
+)
+SHOWCASE_VALUES = {
+    "PERSON": "Jonas Weber", "PERSON2": "Lena", "ACME_EMPLOYEE_ID": "ACME-204518",
+    "HEALTH": "a |herniated disc", "ADDRESS": "Lindenstraße 12, 10969 Berlin",
+    "IBAN_CODE": "DE89 3704 0044 0532 0130 00", "DE_TAX_ID": "86095742719",
+    "PHONE_NUMBER": "+49 30 5550 1234", "EMAIL_ADDRESS": "jonas.weber@example.com",
+}
+
+TOKEN = re.compile(r"\{(\w+)\}|\[\[(.+?)\]\]")
+
+
+def fill(template: str, values: dict) -> dict:
+    text, spans, protected, pos = "", [], [], 0
+    for m in TOKEN.finditer(template):
+        text += template[pos:m.start()]
+        if m.group(1):
+            slot = m.group(1)
+            val = values[slot]
+            if "|" in val:                                   # unlabelled article | labelled value
+                pre, val = val.split("|", 1)
+                text += pre
+            label = {"PERSON2": "PERSON", "date": None}.get(slot, slot)
+            if label:
+                spans.append({"start": len(text), "end": len(text) + len(val), "label": label, "text": val})
+            text += val
+        else:
+            fact = m.group(2)
+            protected.append({"start": len(text), "end": len(text) + len(fact), "text": fact})
+            text += fact
+        pos = m.end()
+    text += template[pos:]
+    return {"text": text, "spans": spans, "protected": protected}
+
+
+def values_for(lang: str, fk: Faker, rng: random.Random) -> dict:
+    first, last = fk.first_name(), fk.last_name()
+    dom = "example.de" if lang == "de" else "example.com"
+    if lang == "de":
+        addr = f"{fk.street_name()} {fk.building_number()}, {fk.postcode()} {fk.city()}"
+        phone = rng.choice([f"+49 30 {rng.randint(1000000, 9999999)}", f"030 {rng.randint(1000000, 9999999)}",
+                            f"0151 {rng.randint(10000000, 99999999)}", f"+49 170 {rng.randint(1000000, 9999999)}"])
+        health, iban = rng.choice(HEALTH_DE), iban_de(rng)
+        date = rng.choice(["Ende Oktober", "15. November", "Anfang Dezember", "31. Januar"])
+    else:
+        addr = f"{fk.building_number()} {fk.street_name()}, {fk.city()} {fk.postcode()}"
+        phone = rng.choice([f"+44 20 7946 {rng.randint(1000, 9999)}", f"0113 496 {rng.randint(1000, 9999)}",
+                            f"+44 7700 900{rng.randint(100, 999)}", f"+49 30 {rng.randint(1000000, 9999999)}"])
+        health, iban = rng.choice(HEALTH_EN), rng.choice([iban_gb(rng), iban_de(rng)])
+        date = rng.choice(["14 March", "the end of October", "2 December", "Monday"])
+    return {
+        "PERSON": f"{first} {last}", "PERSON2": rng.choice(["Lena", "Priya", "Bob", "Marco"]),
+        "ACME_EMPLOYEE_ID": emp_id(rng), "HEALTH": health, "ADDRESS": addr, "IBAN_CODE": iban,
+        "DE_TAX_ID": tax_id_de(rng), "PHONE_NUMBER": phone, "date": date,
+        "EMAIL_ADDRESS": f"{ascii_slug(first)}.{ascii_slug(last)}@{dom}",
+    }
+
+
+def main() -> None:
+    rng = random.Random(SEED)
+    fakers = {"en": Faker("en_GB"), "de": Faker("de_DE")}
+    for f in fakers.values():
+        f.seed_instance(SEED)
+    rows = [{"id": "showcase", "lang": "en+de", **fill(SHOWCASE, SHOWCASE_VALUES)}]
+    for lang, temps in (("en", EN), ("de", DE)):
+        for rep in range(3):
+            for k, tpl in enumerate(temps):
+                v = values_for(lang, fakers[lang], rng)
+                rows.append({"id": f"{lang}-{k + 1}-{rep + 1}", "lang": lang, **fill(tpl, v)})
+    OUT.parent.mkdir(exist_ok=True)
+    with OUT.open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    n = sum(len(r["spans"]) for r in rows)
+    print(f"wrote {len(rows)} notes, {n} gold spans -> {OUT}")
+
+
+if __name__ == "__main__":
+    main()

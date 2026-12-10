@@ -1,0 +1,95 @@
+"""The HTTP MCP server's security layers, one test per case shown in Video 2."""
+
+from __future__ import annotations
+
+import httpx
+
+import dev_tokens
+
+PV = "2026-07-28"
+TICKET = {"code": "E-4012", "service": "payments-service", "status": "investigating", "oncall": "Priya",
+          "report_text": "E-4012 on checkout since 01:50"}
+
+
+def rpc(url, method, params=None, *, token=None, name=None, header_name=None, origin=None):
+    params = dict(params or {})
+    params["_meta"] = {"io.modelcontextprotocol/protocolVersion": PV,
+                       "io.modelcontextprotocol/clientInfo": {"name": "acme-test", "version": "0.1"},
+                       "io.modelcontextprotocol/clientCapabilities": {}}
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+         "MCP-Protocol-Version": PV, "Mcp-Method": method}
+    if name or header_name:
+        h["Mcp-Name"] = header_name or name
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if origin:
+        h["Origin"] = origin
+    return httpx.post(url, headers=h, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10)
+
+
+def tok(keydir, url, user, scopes=None, aud=None, ttl=600):
+    return dev_tokens.mint(user, scopes, aud=aud or url, ttl=ttl, d=keydir)
+
+
+def test_no_token_401_points_to_prm(mcp_url):
+    r = rpc(mcp_url, "tools/list")
+    assert r.status_code == 401
+    assert "resource_metadata=" in r.headers["www-authenticate"]
+
+
+def test_wrong_audience_401(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/list", token=tok(keydir, mcp_url, "priya", aud="http://127.0.0.1:8300/a2a"))
+    assert r.status_code == 401
+
+
+def test_expired_401(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/list", token=tok(keydir, mcp_url, "priya", ttl=-60))
+    assert r.status_code == 401
+
+
+def test_priya_find_oncall_200(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/call", {"name": "find_oncall", "arguments": {"service": "payments-service"}},
+            token=tok(keydir, mcp_url, "priya"), name="find_oncall")
+    assert r.status_code == 200
+    res = r.json()["result"]
+    assert res["isError"] is False and res["structuredContent"]["primary"] == "Priya"
+
+
+def test_alice_ticket_403_insufficient_scope(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/call", {"name": "create_or_update_ticket", "arguments": TICKET},
+            token=tok(keydir, mcp_url, "alice"), name="create_or_update_ticket")
+    assert r.status_code == 403
+    assert 'error="insufficient_scope"' in r.headers["www-authenticate"]
+    assert 'scope="tickets:write"' in r.headers["www-authenticate"]
+
+
+def test_header_body_mismatch_400(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/call", {"name": "create_or_update_ticket", "arguments": TICKET},
+            token=tok(keydir, mcp_url, "alice"), header_name="find_oncall")
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == -32020
+
+
+def test_bad_origin_403(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/list", token=tok(keydir, mcp_url, "priya"), origin="http://evil.example")
+    assert r.status_code == 403
+
+
+def test_pattern_violation_is_tool_error(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/call", {"name": "find_oncall", "arguments": {"service": "payments; cat /etc/passwd"}},
+            token=tok(keydir, mcp_url, "priya"), name="find_oncall")
+    assert r.status_code == 200 and r.json()["result"]["isError"] is True
+
+
+def test_unknown_service_lists_known(mcp_url, keydir):
+    r = rpc(mcp_url, "tools/call", {"name": "find_oncall", "arguments": {"service": "billing-legacy"}},
+            token=tok(keydir, mcp_url, "priya"), name="find_oncall")
+    res = r.json()["result"]
+    assert res["isError"] is True and "payments-service" in res["content"][0]["text"]
+
+
+def test_alice_post_update_403(mcp_url, keydir):
+    args = {k: v for k, v in TICKET.items()} | {"channel": "payments-incidents"}
+    r = rpc(mcp_url, "tools/call", {"name": "post_incident_update", "arguments": args},
+            token=tok(keydir, mcp_url, "alice"), name="post_incident_update")
+    assert r.status_code == 403 and 'scope="incidents:write"' in r.headers["www-authenticate"]

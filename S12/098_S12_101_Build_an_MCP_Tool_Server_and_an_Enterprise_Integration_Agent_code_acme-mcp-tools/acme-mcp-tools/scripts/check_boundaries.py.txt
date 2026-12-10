@@ -1,0 +1,44 @@
+"""Fail if an MCP tool or an A2A skill exists in code without a row in docs/integration-boundaries.md.
+
+    python scripts/check_boundaries.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def documented() -> set[str]:
+    text = (ROOT / "docs" / "integration-boundaries.md").read_text()
+    return {m.group(1) for m in re.finditer(r"^\| `([^`]+)` \|", text, re.M)}
+
+
+def in_code() -> dict[str, str]:
+    from a2a_finance.agent import agent_card
+    from server.acme_mcp import mcp
+
+    found = {t.name: "MCP tool" for t in asyncio.run(mcp.list_tools())}
+    found.update({s.id: "A2A skill" for s in agent_card.skills})
+    return found
+
+
+def main() -> int:
+    rows, code = documented(), in_code()
+    missing = sorted(n for n in code if n not in rows)
+    for n, kind in sorted(code.items()):
+        print(f"{'ok     ' if n in rows else 'MISSING'} {kind:9} {n}")
+    if missing:
+        print(f"{len(missing)} integration(s) without a row in docs/integration-boundaries.md: {', '.join(missing)}")
+        return 1
+    print(f"all {len(code)} integrations documented")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

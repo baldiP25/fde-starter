@@ -1,0 +1,165 @@
+"""A small "lost in the middle"-style probe of openai/gpt-oss-20b on the NVIDIA API.
+
+One question (Lena's): how many weeks of paid parental leave in Germany, and which page says so?
+The answer sits in ONE document (HR Handbook 2026, page 14: Germany 16 weeks). We hide that
+document at five depths (start ... end) inside ~1K, ~16K and ~64K tokens of synthetic Acme
+documents, with two distractors (an outdated 2025 handbook page saying 12 weeks, and a page on
+statutory unpaid Elternzeit). Each call is streamed so we can time the first token.
+
+    python scripts/long_context_probe.py          # -> reports/long_context.csv, reports/long_context.json
+    python scripts/long_context_probe.py 1K       # one size only -> reports/long_context_1K.csv
+
+Needs NVIDIA_API_KEY in the environment or in .env (never printed). 30 calls in total
+(3 sizes x 5 depths x 2 trials), about 0.5M prompt tokens, mostly in the 64K cells.
+
+Single runs per cell on a shared hosted endpoint: timings include network and queueing.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+MODEL = "openai/gpt-oss-20b"
+SIZES = {"1K": 1_000, "16K": 16_000, "64K": 64_000}   # target prompt tokens
+DEPTHS = [0.0, 0.25, 0.5, 0.75, 1.0]                   # where the answer document sits
+TRIALS = 2                                             # different filler order per trial
+OUT = Path(__file__).resolve().parents[1] / "reports"
+
+QUESTION = ("According to the Acme HR Handbook 2026, how many weeks of paid parental leave do "
+            "employees based in Germany get? Answer in one sentence and cite the page number.")
+NEEDLE = ("Acme HR Handbook 2026, page 14. Parental leave by country. All parents are eligible after "
+          "their probation period. Employees based in Germany receive 16 weeks of fully paid parental "
+          "leave. Apply in the HR portal at least 8 weeks before the expected start date.")
+DISTRACTORS = [
+    "Acme HR Handbook 2025 (superseded), page 13. Parental leave. Employees based in Germany receive "
+    "12 weeks of fully paid parental leave. This edition is no longer valid.",
+    "Acme Germany office notes, page 3. Statutory Elternzeit in Germany is a separate legal "
+    "entitlement: parents may take up to three years of leave per child, which Acme does not pay.",
+]
+
+# ---------------------------------------------------------------- synthetic filler documents
+SOURCES = ["Acme IT Runbook", "Acme Travel Policy", "Acme Security Standard", "Acme Facilities Guide",
+           "Acme Engineering Handbook", "Acme Finance Procedures", "Acme All-hands Notes"]
+CITIES = ["Berlin", "Bangalore", "Austin", "Paris", "Tokyo", "Sao Paulo", "Singapore", "London"]
+SYSTEMS = ["the VPN gateway", "the payments service", "the HR portal", "the build cluster", "the wiki",
+           "the expense tool", "the badge system", "the ticket queue", "the data warehouse"]
+ACTIONS = ["restart the service and check the logs", "open a ticket with the on-call team",
+           "rotate the credentials within one business day", "confirm the change in the weekly review",
+           "record the outcome in the incident log", "ask your manager for approval first",
+           "attach the receipt in the expense tool", "book through the travel desk"]
+TOPICS = ["incident response", "laptop setup", "travel booking", "expense claims", "office access",
+          "code review", "release checklists", "data retention", "meeting rooms", "on-call rotation",
+          "printer support", "visitor registration", "backup checks", "license requests"]
+OK_NUMS = [n for n in range(2, 60) if n not in (12, 13, 14, 16)]   # keep the answer numbers unique
+
+
+def filler_doc(rng: random.Random, page: int) -> str:
+    src, topic = rng.choice(SOURCES), rng.choice(TOPICS)
+    out = [f"{src}, page {page}. {topic.capitalize()}."]
+    for _ in range(rng.randint(7, 10)):
+        s = rng.choice([
+            f"For {topic}, staff in {rng.choice(CITIES)} should {rng.choice(ACTIONS)}.",
+            f"If {rng.choice(SYSTEMS)} is slow for more than {rng.choice(OK_NUMS)} minutes, {rng.choice(ACTIONS)}.",
+            f"Requests about {topic} are answered within {rng.choice(OK_NUMS)} hours on working days.",
+            f"The {rng.choice(CITIES)} office reviews {topic} every {rng.choice(OK_NUMS)} days.",
+            f"Before changing {rng.choice(SYSTEMS)}, {rng.choice(ACTIONS)}.",
+            f"Keep records about {topic} for {rng.choice(OK_NUMS)} months, then archive them.",
+            f"New joiners learn about {topic} in week {rng.choice([1, 2, 3, 4])} of onboarding.",
+        ])
+        out.append(s)
+    return " ".join(out)
+
+
+def build_context(target_tokens: int, depth: float, seed: int) -> str:
+    rng = random.Random(seed)
+    budget_chars = int(target_tokens * 4.4) - 900          # rough chars/token for this text
+    pages = [p for p in range(20, 2000) if p not in (13, 14, 16)]
+    rng.shuffle(pages)
+    docs = []
+    while sum(len(d) for d in docs) < max(budget_chars - len(NEEDLE) - sum(map(len, DISTRACTORS)), 0):
+        docs.append(filler_doc(rng, pages[len(docs)]))
+    # Distractors at fixed relative spots; then the needle at the requested depth.
+    for frac, d in zip([0.35, 0.65], DISTRACTORS):
+        docs.insert(round(frac * len(docs)), d)
+    docs.insert(round(depth * len(docs)), NEEDLE)
+    return "\n\n".join(f"[Document {i + 1}] {d}" for i, d in enumerate(docs)), len(docs)
+
+
+def grade(answer: str) -> dict:
+    a = answer.lower()
+    weeks = bool(re.search(r"\b16\b", a)) and not re.search(r"\b12 weeks\b", a)
+    page = bool(re.search(r"(page|p\.)\s*14\b", a))
+    return {"weeks_ok": weeks, "page_ok": page, "correct": weeks and page}
+
+
+def ask(client: OpenAI, context: str) -> dict:
+    messages = [
+        {"role": "system", "content": "Answer only from the documents provided by the user."},
+        {"role": "user", "content": f"Documents:\n\n{context}\n\nQuestion: {QUESTION}"},
+    ]
+    t0 = time.perf_counter()
+    first = first_answer = None
+    answer, usage = [], None
+    stream = client.chat.completions.create(
+        model=MODEL, messages=messages, max_tokens=2048, temperature=0.0,
+        stream=True, stream_options={"include_usage": True})
+    for chunk in stream:
+        if chunk.usage:
+            usage = chunk.usage
+        if not chunk.choices:
+            continue
+        d = chunk.choices[0].delta
+        reasoning = (d.model_extra or {}).get("reasoning_content") or (d.model_extra or {}).get("reasoning")
+        if (d.content or reasoning) and first is None:
+            first = time.perf_counter() - t0
+        if d.content:
+            if first_answer is None:
+                first_answer = time.perf_counter() - t0
+            answer.append(d.content)
+    total = time.perf_counter() - t0
+    return {"ttft_s": round(first or total, 3), "first_answer_s": round(first_answer or total, 3),
+            "total_s": round(total, 3), "answer": "".join(answer).strip(),
+            "prompt_tokens": usage.prompt_tokens if usage else None,
+            "completion_tokens": usage.completion_tokens if usage else None}
+
+
+def main() -> None:
+    load_dotenv()
+    client = OpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=os.environ["NVIDIA_API_KEY"])
+    only = sys.argv[1:]                                     # optional: subset of sizes, e.g. 1K
+    OUT.mkdir(exist_ok=True)
+    rows = []
+    for size, target in SIZES.items():
+        if only and size not in only:
+            continue
+        for trial in range(TRIALS):
+            for depth in DEPTHS:
+                ctx, ndocs = build_context(target, depth, seed=1000 * trial + target)
+                r = ask(client, ctx)
+                row = {"size": size, "trial": trial, "depth": depth, "docs": ndocs, **r, **grade(r["answer"])}
+                rows.append(row)
+                print(f"{size} t{trial} depth {depth}  docs {ndocs}  prompt {row['prompt_tokens']}  "
+                      f"ttft {row['ttft_s']:.2f}s  total {row['total_s']:.2f}s  correct {row['correct']}", flush=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    name = "long_context" + ("_" + "_".join(only) if only else "")
+    with open(OUT / f"{name}.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    (OUT / f"{name}.json").write_text(json.dumps({"model": MODEL, "date": stamp, "question": QUESTION,
+                                                   "needle": NEEDLE, "distractors": DISTRACTORS,
+                                                   "rows": rows}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

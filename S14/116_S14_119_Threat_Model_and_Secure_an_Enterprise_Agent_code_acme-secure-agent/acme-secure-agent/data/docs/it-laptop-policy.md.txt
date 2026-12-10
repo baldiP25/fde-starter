@@ -1,0 +1,10 @@
+---
+id: it-laptop-policy
+title: IT Laptop and Security Policy
+acl: [docs:read:all-employees]
+label: internal
+---
+IT Laptop Policy, version 3. Every employee receives a company laptop that is replaced every 4 years, or earlier if it fails.
+Request a replacement or a new laptop through the IT portal under "Hardware request". Approval by your manager is required.
+Report a lost or stolen laptop, or any suspected security incident, within 1 hour to security@acme.example or on the #security-help channel.
+Never store customer data on USB sticks. Full-disk encryption must stay on.

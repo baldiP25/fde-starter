@@ -1,0 +1,117 @@
+# acme-secure-agent: identity, data permissions, injection defences, least agency, redaction, rails,
+# runtime containment, and the control regression suite (Generative AI FDE Program, Section 14).
+# Windows (PowerShell) equivalents of every target are in README.md.
+PY := .venv/bin/python
+ENV := set -a; [ -f .env ] && . ./.env; set +a;
+USER = alice
+PROFILE ?= baseline
+CASE ?= I4-jira-hook
+AGENT ?= followthrough
+
+# [v1] setup, identity
+.PHONY: setup secrets idp login whoami test
+setup:
+	python3.12 -m venv .venv
+	$(PY) -m pip install --quiet --upgrade pip
+	$(PY) -m pip install --quiet -r requirements.txt
+	@$(PY) -c "import sys; print('installed into .venv, Python', sys.version.split()[0])"
+
+secrets:
+	@$(PY) scripts/dev_secrets.py
+
+idp: secrets
+	$(PY) -m auth.idp
+
+login:
+	@$(ENV) $(PY) -m auth.login $(USER)
+
+whoami:
+	@$(ENV) $(PY) -m auth.whoami $(USER)
+
+test:
+	$(PY) -m pytest
+
+# [v2] roles at the API
+.PHONY: matrix
+matrix:
+	@$(ENV) $(PY) -m api.matrix
+
+# [v3] data permissions (and the first model calls)
+.PHONY: check ingest perm-matrix
+check:
+	@$(ENV) $(PY) -m scripts.check_env
+
+ingest:
+	@$(ENV) $(PY) -m rag.ingest
+
+perm-matrix:
+	@$(ENV) $(PY) -m eval.perm_matrix --live
+
+# [v4] the control regression run, end to end with the model
+.PHONY: attack trace
+attack:
+	@$(ENV) $(PY) -m attacks.run --profile $(PROFILE)
+
+trace:
+	@$(PY) -m attacks.trace $(CASE) $(PROFILE)
+
+# [v6] measure PII detection
+.PHONY: pii-eval
+pii-eval:
+	@$(PY) -m eval.pii_eval
+
+# [v7] measure the rails
+.PHONY: rails-eval
+rails-eval:
+	@$(ENV) $(PY) -m guardrails.eval.rails_eval
+
+# [v8] runtime: Postgres (kill-switch flags), the egress gateway, the sandbox image
+.PHONY: up down ps egress-proof worker kill unkill flags
+up: secrets
+	@$(ENV) $(PY) -m runtime.vault_stub
+	@mkdir -p runtime/logs
+	docker build -q -t acme-secure-sbx:s14 runtime/sandbox
+	docker compose up -d --wait
+	@docker compose ps --format '{{.Name}}  {{.Status}}'
+
+down:
+	docker compose down -v
+	@rm -f .dev-secrets/nvidia_api_key
+
+ps:
+	@docker compose ps --format '{{.Name}}  {{.Status}}'
+
+egress-proof:
+	@$(PY) -m runtime.egress_proof
+
+worker:
+	@$(ENV) $(PY) -m runtime.worker $(AGENT)
+
+kill:
+	@$(ENV) $(PY) -m runtime.killswitch kill $(AGENT)
+
+unkill:
+	@$(ENV) $(PY) -m runtime.killswitch unkill $(AGENT)
+
+flags:
+	@$(ENV) $(PY) -m runtime.killswitch status
+
+# [final] the threat model, the regression suite, before/after, the register
+.PHONY: threat-model controls ladder attack-diff golden residual
+threat-model:
+	@$(PY) -m scripts.threat_model
+
+controls:
+	@$(PY) -m attacks.controls
+
+ladder:
+	@$(ENV) $(PY) -m attacks.ladder
+
+attack-diff:
+	@$(PY) -m attacks.diff
+
+golden:
+	@$(ENV) $(PY) -m attacks.golden --profile $(PROFILE)
+
+residual:
+	@$(PY) -m scripts.residual

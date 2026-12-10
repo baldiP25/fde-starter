@@ -1,0 +1,91 @@
+"""LOCAL MOCK of the Slack API (not Slack). Two halves:
+
+1. Web API subset: POST /api/chat.postMessage with a bot token (Bearer). Checks the token's
+   scopes (chat:write), the channel, text-or-blocks, and models the documented "about one
+   message per second per channel" limit with HTTP 429 + Retry-After.
+2. Event delivery: deliver() signs a JSON event (or a form-encoded interaction) with the
+   app's signing secret and POSTs it to the app's Request URL, like Slack does.
+
+Not implemented: OAuth install flow, real tiers/limits, Socket Mode, most methods.
+"""
+import json
+import threading
+import time
+import urllib.parse
+
+from server.integrations.httpkit import JSONHandler, request
+from server.integrations.signing import sign
+
+# Dev-only fake bot tokens for the mock. Scopes are what an install would have granted.
+TOKENS = {
+    "xoxb-mock-acme-incident-bot": {"bot_id": "B0ACMEBOT", "scopes": {"chat:write", "app_mentions:read"}},
+    "xoxb-mock-readonly-bot": {"bot_id": "B0READER", "scopes": {"channels:history"}},
+}
+CHANNELS = {"C0PAYINC": "payments-incidents"}
+
+
+class SlackAPI(JSONHandler):
+    def do_POST(self):
+        srv = self.server
+        if self.path != "/api/chat.postMessage":
+            return self.send_json(404, {"ok": False, "error": "unknown_method"})
+        tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+        info = TOKENS.get(tok)
+        if not info:
+            return self.send_json(200, {"ok": False, "error": "invalid_auth"})
+        if "chat:write" not in info["scopes"]:
+            return self.send_json(200, {"ok": False, "error": "missing_scope", "needed": "chat:write",
+                                        "provided": ",".join(sorted(info["scopes"]))})
+        args = json.loads(self.raw_body() or b"{}")
+        ch = args.get("channel")
+        if ch not in CHANNELS:
+            return self.send_json(200, {"ok": False, "error": "channel_not_found"})
+        if not args.get("text") and not args.get("blocks"):
+            return self.send_json(200, {"ok": False, "error": "no_text"})
+        with srv.lock:
+            now = time.time()
+            last = srv.last_post.get(ch, 0.0)
+            if now - last < 1.0:
+                srv.log.append({"t": now, "status": 429, "channel": ch})
+                return self.send_json(429, {"ok": False, "error": "ratelimited"}, {"Retry-After": "1"})
+            srv.last_post[ch] = now
+            srv.seq += 1
+            ts = f"{int(now)}.{srv.seq:06d}"
+            msg = {"type": "message", "bot_id": info["bot_id"], "ts": ts, "text": args.get("text", ""),
+                   "blocks": args.get("blocks", [])}
+            if args.get("thread_ts"):
+                msg["thread_ts"] = args["thread_ts"]
+            srv.messages.append({"channel": ch, **msg})
+            srv.log.append({"t": now, "status": 200, "channel": ch, "ts": ts})
+        self.send_json(200, {"ok": True, "channel": ch, "ts": ts, "message": msg})
+
+
+def make_state():
+    return {"lock": threading.Lock(), "last_post": {}, "seq": 0, "messages": [], "log": []}
+
+
+def deliver(url: str, secret: bytes, body: bytes, content_type: str, *, ts: int | None = None,
+            retry_num: int | None = None, sign_with: bytes | None = None, tamper: bytes | None = None):
+    """POST a signed request to the app, the way Slack delivers events and interactions."""
+    stamp = str(int(time.time()) if ts is None else ts)
+    sig = sign(sign_with or secret, stamp, body)
+    sent = tamper if tamper is not None else body   # tamper: change the body after signing
+    headers = {"Content-Type": content_type, "X-Slack-Request-Timestamp": stamp, "X-Slack-Signature": sig}
+    if retry_num:
+        headers["X-Slack-Retry-Num"] = str(retry_num)
+        headers["X-Slack-Retry-Reason"] = "http_timeout"
+    t0 = time.perf_counter()
+    status, _, resp = request("POST", url, sent, headers)
+    return {"status": status, "ms": round((time.perf_counter() - t0) * 1000, 1), "body": resp.decode()}
+
+
+def event_body(event_id: str, event: dict) -> bytes:
+    return json.dumps({"type": "event_callback", "team_id": "T0ACME", "api_app_id": "A0ACMEBOT",
+                       "event": event, "event_id": event_id, "event_time": int(time.time())}).encode()
+
+
+def interaction_body(user: str, action_id: str, value: str, channel: str, message_ts: str) -> bytes:
+    payload = {"type": "block_actions", "user": {"id": user}, "channel": {"id": channel},
+               "message": {"ts": message_ts},
+               "actions": [{"type": "button", "action_id": action_id, "value": value}]}
+    return urllib.parse.urlencode({"payload": json.dumps(payload)}).encode()

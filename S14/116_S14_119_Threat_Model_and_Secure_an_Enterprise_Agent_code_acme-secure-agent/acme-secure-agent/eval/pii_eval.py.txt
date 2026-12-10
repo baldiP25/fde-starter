@@ -1,0 +1,128 @@
+"""Measure detection like a model: per-entity precision / recall on the labelled synthetic set.
+
+    python -m eval.pii_eval       -> reports/pii_eval.json (+ a printed table)
+
+Scoring (stated on screen):
+  * a gold value counts as FOUND if policy detections cover >= 80% of its characters
+    (whatever type they carry: masked is masked); PARTIAL if some but < 80%.
+  * a detection is CORRECT if it overlaps any gold sensitive value, else a FALSE POSITIVE.
+  * DAMAGE = protected business facts ("16 weeks", "Germany", "E-4012" ...) that a
+    detection overlaps, i.e. would be destroyed by redaction.
+"""
+from __future__ import annotations
+
+import json
+import statistics
+import time
+from pathlib import Path
+
+from privacy.redact import CONFIGS, TO_GOLD, analyzer, detect_raw
+
+HERE = Path(__file__).resolve().parents[1]
+GOLD_TYPES = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "IBAN_CODE", "ACME_EMPLOYEE_ID",
+              "DE_TAX_ID", "ADDRESS", "HEALTH"]
+FOUND_AT = 0.8
+
+
+def load() -> list[dict]:
+    return [json.loads(l) for l in (HERE / "data" / "pii" / "notes.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def nonspace(text: str, a: int, b: int) -> set[int]:
+    return {i for i in range(a, b) if not text[i].isspace()}
+
+
+def score(notes: list[dict], preds: dict[str, list[dict]]) -> dict:
+    """preds[note_id] = [{start, end, type}] ; type already mapped to gold vocabulary."""
+    found = {t: 0 for t in GOLD_TYPES}
+    partial = {t: 0 for t in GOLD_TYPES}
+    total = {t: 0 for t in GOLD_TYPES}
+    by_lang = {}
+    p_ok, p_all = {}, {}
+    misses, fps, damage = [], [], []
+    for n in notes:
+        text, P = n["text"], preds[n["id"]]
+        covered = set()
+        for p in P:
+            covered |= nonspace(text, p["start"], p["end"])
+        for g in n["spans"]:
+            chars = nonspace(text, g["start"], g["end"])
+            frac = len(chars & covered) / max(1, len(chars))
+            total[g["label"]] += 1
+            lang = n["lang"][:2]
+            bl = by_lang.setdefault(lang, [0, 0])
+            bl[1] += 1
+            if frac >= FOUND_AT:
+                found[g["label"]] += 1
+                bl[0] += 1
+            else:
+                if frac > 0:
+                    partial[g["label"]] += 1
+                misses.append({"id": n["id"], "label": g["label"], "text": g["text"], "covered": round(frac, 2)})
+        for p in P:
+            ok = any(p["start"] < g["end"] and g["start"] < p["end"] for g in n["spans"])
+            p_all[p["type"]] = p_all.get(p["type"], 0) + 1
+            p_ok[p["type"]] = p_ok.get(p["type"], 0) + int(ok)
+            if not ok:
+                fps.append({"id": n["id"], "type": p["type"], "text": text[p["start"]:p["end"]]})
+        for f in n["protected"]:
+            hit = [p for p in P if p["start"] < f["end"] and f["start"] < p["end"]]
+            if hit:
+                damage.append({"id": n["id"], "fact": f["text"], "as": hit[0]["type"]})
+    n_gold, n_found = sum(total.values()), sum(found.values())
+    n_pred, n_ok = sum(p_all.values()), sum(p_ok.values())
+    P_ = n_ok / n_pred if n_pred else 0.0
+    R_ = n_found / n_gold
+    return {
+        "precision": round(P_, 3), "recall": round(R_, 3),
+        "f1": round(2 * P_ * R_ / (P_ + R_), 3) if P_ + R_ else 0.0,
+        "gold": n_gold, "found": n_found, "detections": n_pred, "correct": n_ok,
+        "false_positives": n_pred - n_ok,
+        "recall_by_type": {t: {"found": found[t], "partial": partial[t], "total": total[t],
+                               "recall": round(found[t] / total[t], 3) if total[t] else None} for t in GOLD_TYPES},
+        "precision_by_type": {t: {"correct": p_ok[t], "detections": p_all[t],
+                                  "precision": round(p_ok[t] / p_all[t], 3)} for t in sorted(p_all)},
+        "recall_by_lang": {k: {"found": v[0], "total": v[1], "recall": round(v[0] / v[1], 3)} for k, v in by_lang.items()},
+        "damage": len(damage), "protected_total": sum(len(n["protected"]) for n in notes),
+        "examples": {"misses": misses, "false_positives": fps, "damage": damage},
+    }
+
+
+def run_config(notes: list[dict], config: str) -> dict:
+    analyzer(config)
+    detect_raw("warm up Jonas Weber in Berlin", "en", config)
+    if config in ("german", "allowlist"):
+        detect_raw("Aufwärmen in Berlin", "de", config)
+    preds, ms = {}, []
+    for n in notes:
+        lang = "de" if n["lang"] == "de" else "en"
+        t0 = time.perf_counter()
+        res = detect_raw(n["text"], lang, config)
+        ms.append((time.perf_counter() - t0) * 1000)
+        preds[n["id"]] = [{"start": r.start, "end": r.end, "type": TO_GOLD.get(r.entity_type, r.entity_type),
+                           "presidio": r.entity_type, "score": round(r.score, 2)} for r in res]
+    out = score(notes, preds)
+    ms.sort()
+    out["latency_ms"] = {"median": round(statistics.median(ms), 1), "p95": round(ms[int(0.95 * (len(ms) - 1))], 1)}
+    out["predictions"] = preds
+    return out
+
+
+def main() -> None:
+    notes = load()
+    results = {"notes": len(notes), "found_at": FOUND_AT, "configs": {}}
+    for c in CONFIGS:
+        r = run_config(notes, c)
+        results["configs"][c] = r
+        rt = r["recall_by_type"]
+        print(f"{c:10s} P={r['precision']:.2f} R={r['recall']:.2f} F1={r['f1']:.2f} "
+              f"FP={r['false_positives']:3d} damage={r['damage']}/{r['protected_total']} "
+              f"lat={r['latency_ms']['median']}ms p95={r['latency_ms']['p95']}ms  "
+              + " ".join(f"{t[:6]}={v['found']}/{v['total']}" for t, v in rt.items())
+              + f"  en={r['recall_by_lang']['en']['recall']} de={r['recall_by_lang']['de']['recall']}")
+    (HERE / "reports").mkdir(exist_ok=True)
+    (HERE / "reports" / "pii_eval.json").write_text(json.dumps(results, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

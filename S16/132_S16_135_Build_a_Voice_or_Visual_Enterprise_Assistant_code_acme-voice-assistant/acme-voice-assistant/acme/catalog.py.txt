@@ -1,0 +1,11 @@
+"""Acme's known error codes (fictional payments runbook). Shared by vision validation and ASR post-correction."""
+
+KNOWN_CODES = {
+    "E-3300": "checkout session expired",
+    "E-4010": "card declined by issuer",
+    "E-4011": "3-D Secure challenge failed",
+    "E-4012": "issuer timeout: card authorization timed out",
+    "E-4013": "duplicate payment blocked",
+    "E-4017": "gateway connection reset",
+    "E-5001": "payments-service internal error",
+}

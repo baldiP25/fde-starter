@@ -1,0 +1,37 @@
+"""Fault injection for demos and tests: SIMULATED HTTP 429s, produced locally.
+
+    FAKE_429_RATE=0.3 make run
+
+wraps the real HTTP transport. For about 30 % of requests it answers immediately with a
+locally made `429 Too Many Requests` + `Retry-After: 1` instead of calling the API, so you
+can watch the retry logic work without hammering anyone's rate limit. The rest go to the
+real API. Seeded, so a run is repeatable. Never enable it in production.
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+
+import httpx2
+
+log = logging.getLogger(__name__)
+
+
+class FaultInjectingTransport(httpx2.AsyncBaseTransport):
+    def __init__(self, inner: httpx2.AsyncBaseTransport, rate_429: float, seed: int = 429) -> None:
+        self.inner = inner
+        self.rate_429 = rate_429
+        self.rng = random.Random(seed)
+        self.injected = 0
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if self.rng.random() < self.rate_429:
+            self.injected += 1
+            log.warning("simulated 429 (FAKE_429_RATE=%s): not sent to the API", self.rate_429)
+            return httpx2.Response(429, headers={"retry-after": "1"}, request=request,
+                                   json={"error": {"message": "simulated rate limit (FAKE_429_RATE)"}})
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()

@@ -1,0 +1,87 @@
+"""Small, dependency-free statistics for canary decisions (GIVEN - complete).
+
+All functions are pure. They are the same tools Section 15 Video 8 used for its simulated canary
+(two-proportion test, Wilson interval), plus a sample-size helper for the minimum canary sample.
+"""
+
+from __future__ import annotations
+
+from math import ceil, erf, sqrt
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
+
+def norm_ppf(p: float) -> float:
+    """Inverse of norm_cdf by bisection (accurate to ~1e-10; plenty for thresholds)."""
+    if not 0.0 < p < 1.0:
+        raise ValueError("p must be in (0, 1)")
+    lo, hi = -40.0, 40.0
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if norm_cdf(mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Wilson score interval for a proportion k/n. (0, 1) when n == 0."""
+    if n <= 0:
+        return 0.0, 1.0
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, c - h), min(1.0, c + h)
+
+
+def worse_p_value(bad_control: int, n_control: int, bad_canary: int, n_canary: int) -> float:
+    """One-sided p-value for H1: the canary's bad rate is HIGHER than the control's (pooled two-proportion z).
+
+    Returns 1.0 when there is no evidence at all (an empty arm, or no bad events anywhere).
+    """
+    if n_control <= 0 or n_canary <= 0:
+        return 1.0
+    pooled = (bad_control + bad_canary) / (n_control + n_canary)
+    if pooled <= 0.0 or pooled >= 1.0:
+        return 1.0
+    se = sqrt(pooled * (1 - pooled) * (1 / n_control + 1 / n_canary))
+    z = (bad_canary / n_canary - bad_control / n_control) / se
+    return 1.0 - norm_cdf(z)
+
+
+def min_sample(p0: float, p1: float, alpha: float, power: float) -> int:
+    """Canary requests needed to tell a bad rate p1 from the normal p0 with a one-sided test.
+
+    One-sample normal approximation (the control arm is ~10-20x larger, so its rate is treated as known):
+        n = ((z_(1-alpha) * sqrt(p0 q0) + z_power * sqrt(p1 q1)) / (p1 - p0))^2
+    """
+    if not 0 <= p0 < p1 <= 1:
+        raise ValueError("need 0 <= p0 < p1 <= 1")
+    za, zb = norm_ppf(1 - alpha), norm_ppf(power)
+    n = ((za * sqrt(p0 * (1 - p0)) + zb * sqrt(p1 * (1 - p1))) / (p1 - p0)) ** 2
+    return int(ceil(n))
+
+
+def mde(p0: float, n: int, alpha: float, power: float) -> float:
+    """Minimum detectable bad rate: the smallest p1 that min_sample(p0, p1, alpha, power) says n can detect."""
+    lo, hi = p0 + 1e-9, 1.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        if min_sample(p0, mid, alpha, power) <= n:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def percentile(values: list[float], q: float) -> float:
+    """Nearest-rank percentile (q in 0..100). 0.0 for an empty list."""
+    if not values:
+        return 0.0
+    s = sorted(values)
+    k = max(0, min(len(s) - 1, int(ceil(q / 100 * len(s))) - 1))
+    return s[k]

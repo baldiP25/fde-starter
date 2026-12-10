@@ -1,0 +1,48 @@
+"""GIVEN: the synthetic router dataset (a stand-in for the Acme router's message features).
+
+Nothing here is real data. Each of 120 "templates" is a point near its team's centre; every message row is
+its template plus a little noise, so rows from one template are near-duplicates (like V1's template siblings).
+A few rows are exact copies. Groups = template ids.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+TEAMS = ["hr", "it", "payments", "finance"]
+FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "router_features.npz"
+
+
+def make_router_data(seed: int = 5022, n_templates: int = 120, d: int = 16, row_noise: float = 0.15,
+                     template_spread: float = 1.6, dup_frac: float = 0.05):
+    """Return X [N, d] float64, y [N] int, groups [N] int (template id). Deterministic for a seed."""
+    rng = np.random.default_rng(seed)
+    centres = rng.normal(0.0, 1.0, size=(len(TEAMS), d))
+    team_p = np.array([0.30, 0.30, 0.125, 0.275])
+    t_team = rng.choice(len(TEAMS), size=n_templates, p=team_p)
+    t_centre = centres[t_team] + rng.normal(0.0, template_spread, size=(n_templates, d))
+    sizes = rng.integers(8, 23, size=n_templates)
+    X, y, g = [], [], []
+    for t in range(n_templates):
+        X.append(t_centre[t] + rng.normal(0.0, row_noise, size=(sizes[t], d)))
+        y += [t_team[t]] * sizes[t]
+        g += [t] * sizes[t]
+    X, y, g = np.vstack(X), np.array(y), np.array(g)
+    # A few exact copies (re-sent messages): copy whole rows, keep their label and template.
+    n_dup = int(dup_frac * len(y))
+    src = rng.choice(len(y), size=n_dup, replace=False)
+    X, y, g = np.vstack([X, X[src]]), np.concatenate([y, y[src]]), np.concatenate([g, g[src]])
+    # Shift some features to a large scale (raw counts next to rates), so standardising matters.
+    X[:, :4] = X[:, :4] * 40.0 + 200.0
+    return X, y, g
+
+
+def load_fixture(path: Path = FIXTURE):
+    with np.load(path) as z:
+        return z["X"], z["y"], z["groups"]
+
+
+def accuracy(y_true, y_pred) -> float:
+    return float(np.mean(np.asarray(y_true) == np.asarray(y_pred)))

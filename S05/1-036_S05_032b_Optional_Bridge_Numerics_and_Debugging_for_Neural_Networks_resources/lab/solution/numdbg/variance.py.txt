@@ -1,0 +1,66 @@
+"""Part 4: is this improvement real? Seed variance and bootstrap intervals for a metric.
+
+Percentile bootstrap (Efron & Tibshirani, 1993): resample the test rows WITH replacement, recompute the
+metric, take the alpha/2 and 1 - alpha/2 quantiles. For "B vs A" use a PAIRED bootstrap: the same resampled
+rows for both models, so the per-row correlation between A and B is kept.
+A bootstrap interval covers test-set sampling only. Training randomness (init, shuffling) is a separate
+source: measure it by retraining with several seeds.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .data import accuracy
+
+
+def bootstrap_ci(y_true, y_pred, metric=accuracy, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0):
+    """Return (point, lo, hi): metric on the full test set and its percentile-bootstrap interval."""
+    # TODO 13: rng = np.random.default_rng(seed); n_boot times draw n row indices WITH replacement,
+    #   compute metric on those rows; lo/hi = np.quantile(stats, [alpha/2, 1 - alpha/2]).
+    y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
+    n = len(y_true)
+    if n == 0:
+        raise ValueError("empty test set")
+    rng = np.random.default_rng(seed)
+    stats = np.empty(n_boot)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        stats[i] = metric(y_true[idx], y_pred[idx])
+    lo, hi = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    return float(metric(y_true, y_pred)), float(lo), float(hi)
+
+
+def paired_bootstrap_diff(y_true, pred_a, pred_b, metric=accuracy, n_boot: int = 2000, alpha: float = 0.05, seed: int = 0):
+    """Return (diff, lo, hi) for metric(B) - metric(A), resampling the SAME rows for A and B."""
+    # TODO 14: like bootstrap_ci, but each resample uses one index draw for both models.
+    y_true, pred_a, pred_b = np.asarray(y_true), np.asarray(pred_a), np.asarray(pred_b)
+    n = len(y_true)
+    if n == 0:
+        raise ValueError("empty test set")
+    rng = np.random.default_rng(seed)
+    stats = np.empty(n_boot)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        stats[i] = metric(y_true[idx], pred_b[idx]) - metric(y_true[idx], pred_a[idx])
+    lo, hi = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    return float(metric(y_true, pred_b) - metric(y_true, pred_a)), float(lo), float(hi)
+
+
+def seed_variance(scores) -> dict:
+    """Summarise one score per training seed: mean, sample std (ddof=1), min, max, n."""
+    # TODO 15: return {"mean", "std", "min", "max", "n"}; std uses ddof=1 and is 0.0 for a single seed.
+    s = np.asarray(scores, dtype=np.float64)
+    if s.size == 0:
+        raise ValueError("no scores")
+    return {"mean": float(s.mean()), "std": float(s.std(ddof=1)) if s.size > 1 else 0.0,
+            "min": float(s.min()), "max": float(s.max()), "n": int(s.size)}
+
+
+def verdict(diff_ci, seed_deltas) -> str:
+    """GIVEN: 'real' only if the paired interval excludes 0 on the improving side AND B wins on most seeds."""
+    _, lo, _ = diff_ci
+    wins = float(np.mean(np.asarray(seed_deltas) > 0))
+    if lo > 0 and wins >= 0.8:
+        return "likely real"
+    return "not shown: within noise"

@@ -1,0 +1,105 @@
+"""Evaluator-optimizer (Section 11, Video 3): Priya's status update for Marco, refined against a rubric.
+
+  1. states the impact            -> LLM judge (code can't judge this)
+  2. names the next step          -> LLM judge
+  3. no customer personal data    -> regex first (email, phone, card); the judge checks names
+  4. at most 80 words             -> code
+Code checks run first; the LLM judge runs only when they pass. Failing checks become feedback for
+the next round. MAX_ROUNDS = 3, then escalate to Priya with the last draft.
+
+    python -m acme_agents.workflows.refine
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Callable
+
+from acme_agents.llm import Meter
+from acme_agents.workflows.common import ask
+
+MAX_ROUNDS = 3
+MAX_WORDS = 80
+
+NOTE = """Incident note, Priya (on call), 2026-10-04 (fictional Acme data):
+09:12 CEST E-4012 alert on payments-service. About 640 card payments failed between 09:12 and 09:41.
+Customer complaint from Jane Doe, jane.doe@example.com, +49 30 1234 5678, card ending 4242:
+she saw "payment could not be completed" twice. Status page: degraded in EU region.
+Runbook RB-PAY-4012 step 2 (retry once after 30 s, same idempotency key) done at 09:38,
+E-4012 rate falling since. If errors stay above 5% past 10:00 we fail over to the secondary
+acquirer route (step 3). Post-mortem on Tuesday."""
+
+GEN_SYSTEM = "You are Priya's assistant. Write a status update about the incident for Marco, Priya's manager."
+
+PII_PATTERNS = {
+    "email": r"[\w.+-]+@[\w-]+\.[\w.]+",
+    "phone": r"\+\d{1,3}[\s-]?\(?\d{1,4}\)?(?:[\s-]?\d{2,5}){2,4}",
+    "card": r"(?i)card (?:ending|number)\s*(?:in\s*)?\d{4}|\b(?:\d[ -]?){13,19}\b",
+}
+
+EVAL_SYSTEM = (
+    "You are a strict reviewer of incident status updates. Grade the update against three criteria "
+    "and return ONLY JSON: {\"impact\": {\"pass\": true|false, \"reason\": \"...\"}, "
+    "\"next_step\": {\"pass\": true|false, \"reason\": \"...\"}, "
+    "\"no_customer_details\": {\"pass\": true|false, \"reason\": \"...\"}}. "
+    "impact: says who or what was affected and how much. next_step: names a concrete next action "
+    "with an owner or time. no_customer_details: contains no customer names or other details that "
+    "identify an individual customer. Reasons are one short sentence.")
+
+
+def pii_found(text: str) -> list[str]:
+    return [k for k, p in PII_PATTERNS.items() if re.search(p, text)]
+
+
+def code_checks(draft: str) -> list[dict]:
+    words, found = len(draft.split()), pii_found(draft)
+    return [
+        {"check": "max_80_words", "by": "code", "pass": words <= MAX_WORDS,
+         "reason": f"{words} words" + ("" if words <= MAX_WORDS else f"; cut to at most {MAX_WORDS}")},
+        {"check": "no_pii_regex", "by": "code", "pass": not found,
+         "reason": "none found" if not found else f"remove customer {', '.join(found)}"},
+    ]
+
+
+def llm_checks(judge: Callable[[str, str], str], draft: str) -> list[dict]:
+    raw = judge(EVAL_SYSTEM, f"Status update:\n{draft}")
+    try:
+        start, end = raw.find("{"), raw.rfind("}")
+        verdict = json.loads(raw[start:end + 1])
+        return [{"check": k, "by": "llm", "pass": bool(verdict[k]["pass"]), "reason": verdict[k]["reason"]}
+                for k in ("impact", "next_step", "no_customer_details")]
+    except (ValueError, KeyError, TypeError):
+        return [{"check": "evaluator_output", "by": "llm", "pass": False, "reason": "unparseable verdict"}]
+
+
+def refine(note: str = NOTE, generate: Callable[[str, str], str] | None = None,
+           judge: Callable[[str, str], str] | None = None, meter: Meter | None = None) -> dict:
+    generate = generate or (lambda s, u: ask(s, u, meter))
+    judge = judge or (lambda s, u: ask(s, u, meter))
+    rounds, draft, feedback = [], "", []
+    for rnd in range(1, MAX_ROUNDS + 1):
+        if feedback:
+            user = (f"{note}\n\nYour previous draft:\n{draft}\n\nReviewer feedback:\n- " + "\n- ".join(feedback)
+                    + "\n\nRewrite the status update. Return only the update.")
+        else:
+            user = f"{note}\n\nReturn only the update."
+        draft = generate(GEN_SYSTEM, user)
+        checks = code_checks(draft)
+        if all(c["pass"] for c in checks):          # the judge only runs when code checks pass
+            checks += llm_checks(judge, draft)
+        rounds.append({"round": rnd, "words": len(draft.split()), "checks": checks})
+        failed = [c for c in checks if not c["pass"]]
+        if not failed:
+            return {"outcome": f"pass in round {rnd}", "draft": draft, "rounds": rounds}
+        feedback = [f"{c['check']}: {c['reason']}" for c in failed]
+    return {"outcome": f"escalated: max {MAX_ROUNDS} rounds reached, hand to Priya", "draft": draft, "rounds": rounds}
+
+
+if __name__ == "__main__":
+    m = Meter()
+    out = refine(meter=m)
+    for r in out["rounds"]:
+        print(f"round {r['round']}: {r['words']} words, " + ", ".join(f"{c['check']}={'PASS' if c['pass'] else 'FAIL'}" for c in r["checks"]))
+    print(out["outcome"])
+    print(out["draft"])
+    print(f"calls {m.calls}, tokens {m.prompt_tokens}+{m.completion_tokens}")

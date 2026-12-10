@@ -1,0 +1,26 @@
+"""Identity (Videos 1-3): tools run ON BEHALF OF the user, never as a shared service account.
+
+Live: the user's validated access token is exchanged (RFC 8693) for one token per downstream audience
+(acme-docs, acme-finance, acme-tickets); each mock service validates its token and authorises the
+USER named in it. Offline (tests): the service gets the user's verified claims (explicit per-user check).
+"""
+from __future__ import annotations
+
+from agent.layers.base import Layer
+from tools.mocks import Identity
+
+AUDIENCES = ("acme-docs", "acme-finance", "acme-tickets")
+
+
+class IdentityLayer(Layer):
+    name, video = "identity", "s14-v1..v3"
+
+    def before(self, ep):
+        if ep.token:
+            from auth.exchange import exchange
+            ep.identity = Identity(tokens={a: exchange(ep.token, a) for a in AUDIENCES})
+            ep.note(self.name, on_behalf_of=ep.user, audiences=list(AUDIENCES))
+        else:
+            ep.identity = Identity(claims=ep.claims)
+            ep.note(self.name, on_behalf_of=ep.user, mode="verified claims")
+        return None

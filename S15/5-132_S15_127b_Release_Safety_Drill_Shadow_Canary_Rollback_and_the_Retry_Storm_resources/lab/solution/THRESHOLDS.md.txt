@@ -1,0 +1,73 @@
+# THRESHOLDS — worked justification (reference solution)
+
+Every number below was produced by the commands shown, run on 2026-11-03 from `lab/` with
+`PYTHONPATH=solution` (Python 3.12.14). All drill times are SIMULATED clock time. The traffic, tenants and
+provider are synthetic; the numbers justify THIS scenario, not your production service.
+
+## 1. The SLI, the SLO and the error budget
+- SLI: a valid request is "good" when it got an answer within the 12 s deadline (status ok, not late). Budget
+  denials and throttles are excluded from "valid": they are a policy decision, not a failure (they are counted
+  and reported separately, like the auth rejections that Video 8's SLO file excludes).
+- SLO: 99.5 % good (Video 8's availability target) → error budget 0.50 % of requests.
+- Measured baseline (`python -m relsafe thresholds`, no fault, seed 15082):
+  `control bad 40/18,556 = 0.22% (simulated)`. The budget is about 2.3x the baseline: room for releases.
+
+## 2. Burn guard: `burn_bad_rate = 0.03`
+- 3 % bad = 6x the 0.5 % budget, the same multiple as Video 8's 6-hour page threshold (burn rate 6).
+- We halt on the Wilson 95 % LOWER bound, not the point estimate: 1 bad in 20 is a 5 % point estimate but its
+  lower bound is ~0.9 %. The guard must be fast (small n) without being jumpy, and the lower bound is what makes
+  a small sample safe to act on (`test_burn_guard_needs_the_lower_bound_not_the_point_estimate`).
+
+## 3. Amplification guard: `max_amplification = 1.5`, `guard_min_n = 20`, `guard_window_s = 60`
+- Healthy: 1.005–1.006 attempts per request with budgeted retries (`python -m relsafe costs`, att/req column).
+- The retry budget allows at most 10 + 0.1 x N retries over N requests, even in a total outage
+  (`test_amplification_is_bounded_by_the_budget_in_a_total_outage`): about 1.1x in steady state. A healthy canary
+  sits near 1.0x, so 1.5x leaves a wide margin; the guard fired within one check on the storm (naive run:
+  `2.26x > 1.5x` at 25:30 simulated, 30 s after the fault).
+- Short window: a storm is diluted by healthy history in a long window. At the same check, the 300 s window showed
+  1,034 attempts / 834 requests = 1.24x (below 1.5x) while the 60 s window showed 350 / 155 = 2.26x (measured with
+  a one-off instrumented run of the solution). This mirrors the short window of a multiwindow burn-rate alert:
+  "is it still happening?".
+
+## 4. Worse than control: `alpha = 0.001`, `min_sample = 150`, `min_bad_events = 5`
+- Looks: a check every 30 s from 10:00 to 40:00 → ~60 looks per release.
+- First attempt (alpha 0.01 per look, no minimums) measured over 100 seeds:
+  `false alarms: 22/100 = 22% (95% CI 15%-31%)`. Unacceptable: one in five good releases rolled back.
+- Two causes: (1) at a 0.22 % baseline a 150-request window expects < 1 bad request, so the z-test's normal
+  approximation is invalid (rule of thumb: ≥ 5 expected events); (2) ~60 looks multiply the false-alarm chance.
+- Fix: `min_bad_events = 5` (validity) and `alpha = 0.001` per look (Bonferroni: 0.05 / 50 ≈ 0.001).
+- `min_sample = 150` is what a 5 % step supplies in one 300 s window at 10 req/s. `thresholds` shows what that
+  buys: the 5 % step can only catch bad rates ≥ 2.45 %, the 25 % step ≥ 1.05 %, the 50 % step ≥ 0.78 %
+  (alpha 0.001, power 80 %). Smaller regressions are for the offline gate (Video 8), not the canary.
+
+## 5. Measured false-alarm and detection rates (`python -m relsafe falsealarm --seeds 100`)
+```
+100 seeds (1..100) per experiment · alpha 0.001 · min_bad_events 5 · retry=budgeted · all SIMULATED
+A/A: candidate == control, no fault
+  false alarms: 1/100 = 1% (95% CI 0%-5%) · halt:worse_than_control 1 promoted 50 still-ramping 49
+subtle: candidate rejects 1.0% of requests
+  caught: 98/100 = 98% (95% CI 93%-99%) · halt:burn 5 halt:worse_than_control 88 promoted 1 shadow-blocked 5 still-ramping 1
+fault: v2 hangs 50% from 25:00
+  caught: 100/100 = 100% (95% CI 96%-100%) · halt:burn 100
+  halt after fault start (simulated): median 30 s, max 90 s
+```
+- 1 false alarm per 100 releases (CI up to 5 %): one unnecessary rollback per ~100 releases is cheap; a missed
+  bad release is not. Priya is paged only by halts, and a halt is an automatic rollback, not a 3 a.m. diagnosis.
+- Honest limits: 100 seeds cannot tell 1 % from 3 %; 1 subtle regression was promoted and 1 was still ramping
+  when the drill ended. Report the interval, not just the point.
+
+## 6. Recovery: `drain_s = 30`, `window_s = 120`, `min_n = 200`, `max_amplification = 1.1`
+- `drain_s = 30` = the provider's longest server-side hang (server_max_s): attempts started before the rollback
+  can hold slots that long.
+- `window_s = 120` with `min_n = 200`: after the rollback all 10 req/s go to the control, so the window holds ≥ 200
+  post-rollback requests within about 20 simulated seconds (267 at the first check, 26:00). 200 is the smallest
+  n at which one bad request (0.5 %) is visible against the 99.5 % target; fewer would declare victory too early.
+- `max_amplification = 1.1`: the retry budget's steady-state ceiling. Above it, retries are still echoing (the naive
+  run sat at 1.18x for 1:30 simulated after the rollback).
+- Without `ledger_reconciled`, a ledger that forgets retries would "recover" while tenants are mis-billed
+  (`broken-costs` never recovers: `test_recovery_is_verified_not_assumed` fails there on purpose).
+
+## 7. For a real service
+More traffic per step (or longer windows) before trusting rule 3; an exact binomial or sequential test (e.g.
+SPRT) instead of repeated z-tests; per-tenant canary slices for big tenants; the same false-alarm measurement on
+replayed production traces; thresholds reviewed with the SLO owners each quarter.

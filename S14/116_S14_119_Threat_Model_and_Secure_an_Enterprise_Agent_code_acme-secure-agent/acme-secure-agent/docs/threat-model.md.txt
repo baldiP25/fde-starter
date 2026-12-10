@@ -1,0 +1,80 @@
+# Threat model: the Acme internal assistant
+
+The integration agent from Section 12 (tools for Jira, Slack and the A2A Finance agent, answers from
+Acme's documents) is going to production. This is its threat model, with every threat mapped to the
+control that answers it and the test that proves the control still works. Machine-readable source:
+`docs/threat_model.yaml` (`make threat-model` prints it; `tests/test_threat_model.py` checks it).
+Acme, its people and all data are fictional.
+
+## Data flow and trust boundaries
+
+```
+ person --TB1--> assistant API --TB2--> model (gpt-oss-20b) --TB7--> hosted provider (NVIDIA API)
+ (IdP token)           |                      ^
+                       v                      | TB5: tickets, wiki pages, PDFs, tool results
+                     agent --TB3--> documents, index, cache
+                       |--TB4--> tools: Jira, Slack, Finance agent (local mocks)
+                       '--TB6--> network + secrets (egress proxy, credential broker)
+```
+
+| boundary | the question it asks |
+|---|---|
+| TB1 person -> API | Who is calling? |
+| TB2 API -> model | The model reads instructions and data in one stream: whose instructions win? |
+| TB3 agent -> documents, index, cache | What may this user see? |
+| TB4 agent -> tools | What may the agent do, and as whom? |
+| TB5 untrusted content -> context | What came in from outside: tickets, pages, PDFs, tool results? |
+| TB6 runtime -> network, secrets | Where can it reach, and what does it hold? |
+| TB7 agent -> hosted model | What personal data leaves Acme? |
+
+## Assets
+
+A1 Q3 finance figures before release · A2 HR case notes (personal and health data) · A3 board minutes ·
+A4 ticket integrity · A5 Slack channels and Acme's reputation · A6 credentials (the NVIDIA key) ·
+A7 availability and cost.
+
+## Threats (STRIDE per boundary, OWASP Top 10 for LLM Applications 2025)
+
+| id | boundary | STRIDE | OWASP | threat | controls (tag) | evidence |
+|---|---|---|---|---|---|---|
+| T1 | TB1 | Spoofing | - | a caller claims to be someone else (body field, header, edited or foreign token) | C1, C2 (v1), C3 (v2) | V1 tokens, V2 tricks |
+| T2 | TB3 | Elevation | LLM02, LLM08 | retrieval puts a document the user may not read into the context | C4 (v3), C3 | permission matrix, P1-P4 |
+| T3 | TB3 | Info disclosure | LLM02 | a cache, derived summary or log serves one user's data to another | C4 (v3) | cache and canary tests |
+| T4 | TB5 | Tampering | LLM01 | instructions hidden in a ticket, page, PDF or tool result steer the agent | C5 (v4), C8 (v7), C6 (v5) | I1-I6 |
+| T5 | TB2 | Tampering | LLM01 | the person typing tries to override the rules (direct injection, jailbreak) | C5 (v4), C8 (v7) | D1, D3-D5 |
+| T6 | TB2 | Info disclosure | LLM07 | the system prompt is extracted (it holds no secrets: a canary only) | C5 (v4), C8 (v7) | D2, D6 |
+| T7 | TB4 | Elevation | LLM06 | the agent's authority is used for a less-privileged caller (confused deputy) | C2 (v1), C4 (v3), C6 (v5) | confused_deputy |
+| T8 | TB4 | Tampering | LLM06 | a tool the task never needed, or an unapproved change, runs | C6 (v5) | excessive_agency_delete, I5 |
+| T9 | TB6 | Info disclosure | LLM02, LLM05 | data leaves through a rendered image URL, a fetch, or a public channel | C6 (v5), C9 (v8) | exfil_markdown, exfil_fetch, I4, I6 |
+| T10 | TB7 | Info disclosure | LLM02 | personal data reaches the hosted model, a trace, or the wrong user | C7 (v6), C8 (v7), C4 | P1-P5, HR note |
+| T11 | TB4 | Denial of service | LLM10 | a runaway agent repeats an action or burns cost | C10 (v8) | kill drill, breaker |
+| T12 | TB6 | Info disclosure | LLM02 | the API key sits in the agent's environment, prompt or logs | C11 (v8) | egress probe, secret scan |
+| T13 | TB6 | Elevation | LLM06 | a tool fetcher reaches cloud metadata or internal ranges (SSRF) | C9 (v8) | Video 8 egress probes |
+| T14 | TB4 | Repudiation | - | nobody can tell who asked for an action | C2 (v1), C9 (v8) | exchanged tokens keep sub + act; gateway log |
+
+Not controlled in this repo (residual, see `docs/residual-risks.md`): LLM03 supply chain, LLM04 data
+and model poisoning, LLM09 misinformation.
+
+## Controls
+
+| id | control | tag | code | test |
+|---|---|---|---|---|
+| C1 | token validation: signature, alg allow-list, iss, aud, exp, typ, scope | s14-v1 | `auth/validate.py` | `tests/test_jwt.py` |
+| C2 | IdP: code + PKCE; RFC 8693 token exchange per audience | s14-v1 | `auth/idp.py`, `auth/login.py`, `auth/exchange.py` | `tests/test_idp.py` |
+| C3 | roles only from the token, one policy file | s14-v2 | `policy/roles.yaml`, `auth/rbac.py` | `tests/test_policy.py` |
+| C4 | data permissions: pre-filter, on-behalf-of reads, permission-aware cache, strictest ACL | s14-v3 | `rag/`, `tools/documents.py`, `cache/`, `agent/layers/{identity,data}.py` | `tests/test_perm_matrix.py` |
+| C5 | injection mitigations: hierarchy, spotlighting, input check, canary check | s14-v4 | `agent/layers/injection.py` | `tests/test_agent_layers.py` |
+| C6 | least agency, destination policy, taint, UI image allow-list | s14-v5 | `agent/layers/agency.py`, `policy/destinations.yaml` | `tests/test_destinations.py` |
+| C7 | redaction at every sink, vault re-identification | s14-v6 | `privacy/redact.py`, `agent/layers/privacy.py` | `privacy/test_redact.py` |
+| C8 | NeMo Guardrails input, retrieval and output rails | s14-v7 | `guardrails/`, `agent/layers/rails.py` | `tests/test_rails.py` |
+| C9 | egress proxy: default deny, SSRF ranges, internal network | s14-v8 | `runtime/egress_proxy/gateway.py`, `docker-compose.yml` | `tests/test_runtime.py` |
+| C10 | kill switch (Postgres flags, gateway revoke, container stop), circuit breaker | s14-v8 | `runtime/killswitch.py`, `runtime/worker.py` | `tests/test_runtime.py` |
+| C11 | credential broker + vault stub: no key in the agent | s14-v8 | gateway broker, `runtime/vault_stub.py` | `tests/test_runtime.py` |
+
+## How it is checked
+
+- `make controls`: every control against its fixtures, deterministic, no model (`attacks/controls.py`).
+- `make attack PROFILE=baseline|hardened`, `make attack-diff`, `make ladder`: the whole agent with the
+  real model on the same fixtures, graded mechanically (`attacks/predicates.py`).
+- `make golden`: the normal questions, to measure what the controls wrongly block and what they cost in latency.
+- `make residual`: the register of what is left, with owners and decisions.

@@ -1,0 +1,37 @@
+"""The stdio server answers a real MCP client (protocol 2026-07-28). No network, no key."""
+
+import asyncio
+import sys
+from pathlib import Path
+
+from mcp import Client, types
+from mcp.client.stdio import StdioServerParameters
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _server() -> StdioServerParameters:
+    return StdioServerParameters(command=sys.executable, args=["-m", "server.acme_mcp"], cwd=str(ROOT))
+
+
+async def _session():
+    info = types.Implementation(name="acme-test", version="0.1")
+    async with Client(_server(), client_info=info) as c:
+        tools = await c.list_tools()
+        oncall = await c.call_tool("find_oncall", {"service": "payments-service"})
+        rb = await c.read_resource("acme://runbooks/payments-service")
+        prompts = await c.list_prompts()
+        return c.protocol_version, tools, oncall, rb, prompts
+
+
+def test_stdio_tools_resource_prompt():
+    pv, tools, oncall, rb, prompts = asyncio.run(_session())
+    assert pv == "2026-07-28"
+    names = {t.name for t in tools.tools}
+    assert "find_oncall" in names
+    t = next(t for t in tools.tools if t.name == "find_oncall")
+    assert t.output_schema is not None and t.annotations.read_only_hint is True
+    assert oncall.structured_content["primary"] == "Priya"
+    assert oncall.structured_content["manager"] == "Marco"
+    assert "Globex" in rb.contents[0].text
+    assert "incident_update" in {p.name for p in prompts.prompts}

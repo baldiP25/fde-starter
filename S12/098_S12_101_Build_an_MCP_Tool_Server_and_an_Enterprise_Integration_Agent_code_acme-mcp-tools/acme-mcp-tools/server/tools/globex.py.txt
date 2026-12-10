@@ -1,0 +1,74 @@
+"""MCP tool get_processor_status(region): Globex Payments' SOAP service, wrapped (LOCAL MOCK in this course).
+
+The model never sees XML. It gets a typed status, or a tool error (isError: true) whose text is the
+Section 11 contract {error_code, retryable, user_message, hint, retry_after_s}. Inside: zeep with
+strict/no-DTD/no-entity settings, WS-Security UsernameToken digest, retries with backoff for
+retryable errors inside an 8 s budget, a circuit breaker and a 60 s cache
+(server/integrations/globex_client.py). The server holds its OWN Globex credentials.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import asdict
+from datetime import datetime
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel
+
+from server.audit import args_hash, caller, log_event
+from server.integrations import globex_client as gx
+
+
+class ProcessorStatus(BaseModel):
+    region: str
+    state: str
+    auth_error_rate: float
+    since: str
+    since_local: str
+    notice: str | None
+    source: str
+    cached: bool
+
+
+_TOOL: gx.GlobexTool | None = None
+
+
+def tool() -> gx.GlobexTool:
+    global _TOOL  # one per process: it holds the cache and the circuit breaker
+    if _TOOL is None:
+        _TOOL = gx.GlobexTool(os.environ.get("GLOBEX_WSDL", "http://127.0.0.1:8400/globex?wsdl"),
+                              os.environ.get("GLOBEX_USER", "acme-integration"), os.environ.get("GLOBEX_PASSWORD", ""))
+    return _TOOL
+
+
+def register(mcp: MCPServer) -> None:
+    @mcp.tool(
+        description="Current status of Globex Payments (Acme's card processor) for one region, from Globex's vendor "
+                    "status API. Use when a payments incident might be caused by the card processor. Returns state "
+                    "(OPERATIONAL, DEGRADED, OUTAGE, MAINTENANCE), auth error rate, since when and a notice; or an "
+                    "error with error_code, retryable, user_message and hint.",
+        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    )
+    def get_processor_status(region: Literal["EU", "US", "APAC"]) -> ProcessorStatus:
+        t0 = time.monotonic()
+        try:
+            t = tool()
+            r = t.get_processor_status(region, user=caller())
+            attempts = len(t.last.attempts)
+        except Exception as e:  # WSDL unreachable at start-up, etc.
+            r, attempts = gx.map_error(e), 0
+        event = {"event": "tool_call", "who": caller(), "tool": "get_processor_status", "args_sha256": args_hash({"region": region}),
+                 "outcome": "ok" if isinstance(r, gx.ProcessorStatus) else r.error_code,
+                 "cached": getattr(r, "cached", False), "attempts": attempts, "ms": round((time.monotonic() - t0) * 1000)}
+        log_event(event)
+        if isinstance(r, gx.ToolError):
+            raise ToolError(json.dumps(asdict(r)))
+        local = datetime.fromisoformat(r.since.replace("Z", "+00:00")).astimezone(ZoneInfo("Europe/Berlin"))
+        return ProcessorStatus(**asdict(r), since_local=local.strftime("%Y-%m-%d %H:%M %Z"))

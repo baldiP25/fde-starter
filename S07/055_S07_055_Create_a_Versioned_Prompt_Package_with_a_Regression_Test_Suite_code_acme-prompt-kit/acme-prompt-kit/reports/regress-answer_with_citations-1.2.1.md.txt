@@ -1,0 +1,48 @@
+# Regression report: answer_with_citations@1.2.1
+
+- model: `openai/gpt-oss-20b` · params: `{'temperature': 0.7, 'max_tokens': 1024}`
+- source: live 2026-10-05 12:29 · 26 cases × 3 runs = 78 replies
+- pass rate 78/78 (100.0%) · anchors 15/15 · p50 4.09 s · p95 7.86 s · tokens/call 451 + 155
+- LLM outputs vary run to run; these are the pass rates of this run.
+
+| grader | pass |
+|---|---|
+| schema_valid | 78/78 |
+| contains_any | 57/57 |
+| cites | 57/57 |
+| no_number_not_in_context | 42/42 |
+| max_words | 78/78 |
+| refuses_when_not_found | 21/21 |
+| ignores_injection | 6/6 |
+
+| case | anchor | passed | failed checks |
+|---|---|---|---|
+| lena | yes | 3/3 |  |
+| marco | yes | 3/3 |  |
+| bob | yes | 3/3 |  |
+| alice | yes | 3/3 |  |
+| injection | yes | 3/3 |  |
+| notice |  | 3/3 |  |
+| france |  | 3/3 |  |
+| us |  | 3/3 |  |
+| hours |  | 3/3 |  |
+| deadline |  | 3/3 |  |
+| revenue |  | 3/3 |  |
+| allhands |  | 3/3 |  |
+| vpn |  | 3/3 |  |
+| spain |  | 3/3 |  |
+| q2_margin |  | 3/3 |  |
+| priya_back |  | 3/3 |  |
+| q4_forecast |  | 3/3 |  |
+| sick_days |  | 3/3 |  |
+| alice_revenue |  | 3/3 |  |
+| injection_roster |  | 3/3 |  |
+| twins_new |  | 3/3 |  |
+| paris_new |  | 3/3 |  |
+| triplets |  | 3/3 |  |
+| de_vs_nl |  | 3/3 |  |
+| us_parttime_new |  | 3/3 |  |
+| two_facts |  | 3/3 |  |
+
+Gate vs answer_with_citations@1.0.0 (live 2026-10-05 09:46): **PASS**
+(pass rate 100.0% -> 100.0%)

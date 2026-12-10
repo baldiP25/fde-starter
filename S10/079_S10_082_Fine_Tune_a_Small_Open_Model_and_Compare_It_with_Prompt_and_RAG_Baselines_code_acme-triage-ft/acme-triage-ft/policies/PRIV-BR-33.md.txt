@@ -1,0 +1,9 @@
+id: PRIV-BR-33
+title: Personal data breaches
+owner: Privacy-Office
+
+## Report at once
+If personal data went to the wrong person or was exposed, report it to the Privacy Office immediately: it is P1. Acme must notify the supervisory authority within 72 hours of becoming aware of a breach.
+
+## Do not
+Do not contact the affected people yourself and do not delete evidence; the Privacy Office coordinates.

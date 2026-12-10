@@ -1,0 +1,141 @@
+"""Offline realtime tests (no keys, no network): endpointing on WAV fixtures, the chunker, the latency line,
+and a protocol round trip over a real local WebSocket with fake ASR / LLM / TTS."""
+import asyncio
+import base64
+import json
+import socket
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from acme import config
+from realtime.chunker import SentenceChunker
+from realtime.latency import TurnClock, line, percentile
+from realtime.session import Deps
+from realtime.vad import SR, Endpointer, make_vad
+from speech.asr import load_wav
+
+
+def fragment(pause_s=0.7, tail_s=1.2) -> np.ndarray:
+    """Two real utterances with a 700 ms pause between them, then silence (like an open mic)."""
+    a = load_wav(config.DATA / "utterances/u02.wav")
+    b = load_wav(config.DATA / "utterances/u15.wav")
+    trim = lambda x: x[np.nonzero(np.abs(x) > 300)[0][0]: np.nonzero(np.abs(x) > 300)[0][-1]]  # noqa: E731
+    z = lambda s: np.zeros(int(s * SR), np.int16)  # noqa: E731
+    return np.concatenate([z(0.3), trim(a), z(pause_s), trim(b), z(tail_s)])
+
+
+def turn_ends(x, kind, silence_ms):
+    ep = Endpointer(make_vad(kind, **({"aggressiveness": 2} if kind == "webrtcvad" else {})), silence_ms=silence_ms)
+    evs = []
+    for i in range(0, len(x), 320):
+        evs += ep.feed(x[i:i + 320])
+    return [t for e, t in evs if e == "turn_end"]
+
+
+@pytest.mark.parametrize("kind", ["silero", "webrtcvad"])
+def test_pause_cut_at_300_kept_at_1000(kind):
+    x = fragment()
+    assert len(turn_ends(x, kind, 300)) == 2      # the 700 ms pause splits the turn
+    assert len(turn_ends(x, kind, 1000)) == 1     # one turn
+
+
+def test_chunker_emits_sentences_as_they_end():
+    c = SentenceChunker()
+    out = []
+    for tok in ["Dev Patel is ", "on call. ", "Sara Lind is the ", "backup until eight. ", "Anything else"]:
+        out += c.push(tok)
+    assert out == ["Dev Patel is on call.", "Sara Lind is the backup until eight."]
+    assert c.flush() == ["Anything else"]
+
+
+def test_short_abbreviation_does_not_split():
+    assert SentenceChunker().push("E. Open it. ") == []
+
+
+def test_latency_line():
+    m = {"endpoint": 863, "asr": 1284, "llm": 1846, "sentence": 1965, "tts": 2307}
+    assert line(m, 1) == "turn 1  endpoint 863 · asr +421 · llm +562 · sentence +119 · tts +342  →  first audio 2,307 ms"
+    c = TurnClock(2, 800.0, now=100.0)
+    assert c.mark("asr", now=100.5) == 1300 and c.mark("asr", now=101.0) == 1300   # first mark wins
+    assert percentile(list(range(1, 16)), 50) == 8 and percentile(list(range(1, 16)), 95) == 15
+
+
+# ------------------------------------------------------------------ round trip
+class FakeTTS:
+    name = "fake"
+
+    def synthesize_stream(self, text, tag=""):
+        yield np.zeros(SR // 4, np.int16)
+
+
+def fake_deps(log):
+    return Deps(transcribe=lambda a: {"text": "Who's on call for card processing tonight?", "seconds": 0.01},
+                respond=lambda text, hist: iter([("content", "Dev Patel is on call. "), ("content", "Sara Lind is backup.")]),
+                tts=FakeTTS, log=log.append)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@pytest.fixture()
+def server():
+    import uvicorn
+
+    from realtime.server import make_app
+
+    log = []
+    port = free_port()
+    srv = uvicorn.Server(uvicorn.Config(make_app(fake_deps(log)), host="127.0.0.1", port=port, log_level="error"))
+    th = threading.Thread(target=srv.run, daemon=True)
+    th.start()
+    for _ in range(100):
+        if srv.started:
+            break
+        time.sleep(0.05)
+    yield port, log
+    srv.should_exit = True
+    th.join(5)
+
+
+async def talk(port, sid, audio, until="response.done"):
+    import websockets
+
+    got = []
+    async with websockets.connect(f"ws://127.0.0.1:{port}/ws", max_size=2 ** 22) as ws:
+        await ws.send(json.dumps({"type": "session.start", "session_id": sid, "config": {"silence_ms": 500}}))
+        got.append(json.loads(await ws.recv()))
+        if got[0]["type"] == until:
+            return got
+        for i in range(0, len(audio), 320):                   # no real-time pacing needed with fakes
+            await ws.send(json.dumps({"type": "audio.append", "audio": base64.b64encode(audio[i:i + 320].tobytes()).decode()}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            got.append(m)
+            if m["type"] == until:
+                return got
+
+
+def test_protocol_round_trip_and_resume(server):
+    port, log = server
+    a = load_wav(config.DATA / "utterances/u02.wav")
+    audio = np.concatenate([np.zeros(SR // 4, np.int16), a, np.zeros(SR, np.int16)])
+    got = asyncio.run(talk(port, "s-test", audio))
+    types = [m["type"] for m in got]
+    assert types[0] == "session.created"
+    for t in ("vad.speech_started", "turn.end", "transcript.final", "response.text.delta", "response.sentence",
+              "response.audio", "response.done"):
+        assert t in types, t
+    done = got[-1]
+    assert done["text"] == "Dev Patel is on call. Sara Lind is backup."
+    assert {"endpoint", "asr", "llm", "sentence", "tts", "done"} <= set(done["timings_ms"])
+    assert [m["text"] for m in got if m["type"] == "response.sentence"] == ["Dev Patel is on call.", "Sara Lind is backup."]
+    got2 = asyncio.run(talk(port, "s-test", np.zeros(SR // 2, np.int16), until="session.resumed"))
+    assert got2[0]["type"] == "session.resumed" and got2[0]["history_turns"] == 1

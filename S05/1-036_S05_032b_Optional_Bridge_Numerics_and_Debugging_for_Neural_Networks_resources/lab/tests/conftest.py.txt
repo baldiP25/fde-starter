@@ -1,0 +1,55 @@
+"""Lab tests grade ONE workspace, chosen by LAB_TARGET (default: starter).
+
+    LAB_TARGET=starter           python -m pytest -q     # your work (default)
+    LAB_TARGET=solution          python -m pytest -q     # the reference
+    LAB_TARGET=broken            python -m pytest -q     # softmax / logsumexp without the max shift
+    LAB_TARGET=broken-gradcheck  python -m pytest -q     # one-sided difference + absolute error
+    LAB_TARGET=broken-leak       python -m pytest -q     # scaler fitted on all rows before the split
+    LAB_TARGET=broken-variance   python -m pytest -q     # bootstrap resamples WITHOUT replacement
+    LAB_TARGET=/abs/path/to/ws   python -m pytest -q
+
+The `numdbg` package is imported from <workspace>/numdbg/ and nowhere else: the session stops at start-up if
+the import resolves to any other folder (so a starter run can never silently use solution/).
+Offline, NumPy only, synthetic seeded data.
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+LAB = Path(__file__).resolve().parents[1]
+
+
+def workspace() -> Path:
+    target = os.environ.get("LAB_TARGET", "starter")
+    p = Path(target)
+    return p.resolve() if p.is_absolute() else (LAB / target).resolve()
+
+
+WS = workspace()
+if not (WS / "numdbg" / "__init__.py").is_file():
+    raise pytest.UsageError(f"LAB_TARGET workspace {WS} has no numdbg/ package")
+for m in [m for m in sys.modules if m == "numdbg" or m.startswith("numdbg.")]:
+    del sys.modules[m]
+sys.path.insert(0, str(WS))
+numdbg = importlib.import_module("numdbg")
+if Path(numdbg.__file__).resolve().parent != WS / "numdbg":
+    raise pytest.UsageError(f"numdbg imported from {numdbg.__file__}, expected {WS / 'numdbg'}")
+
+
+def pytest_report_header(config):
+    return f"LAB_TARGET workspace: {WS}"
+
+
+def mod(name: str):
+    return importlib.import_module(f"numdbg.{name}")
+
+
+@pytest.fixture(scope="session")
+def router():
+    return mod("data").load_fixture(LAB / "fixtures" / "router_features.npz")

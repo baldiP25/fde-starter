@@ -1,0 +1,46 @@
+"""The threat model is complete: every threat has a control, every control has code and a test, every
+OWASP LLM Top 10 (2025) item is either mapped to a threat or written down as residual risk."""
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+TM = yaml.safe_load((ROOT / "docs" / "threat_model.yaml").read_text())
+OWASP_2025 = [f"LLM{i:02d}" for i in range(1, 11)]
+
+
+def test_every_threat_has_a_known_control_and_boundary():
+    for t in TM["threats"]:
+        assert t["controls"] and all(c in TM["controls"] for c in t["controls"]), t["id"]
+        assert t["boundary"] in TM["boundaries"] and all(a in TM["assets"] for a in t["assets"]), t["id"]
+
+
+def test_every_control_has_code_and_a_test_on_disk():
+    for cid, c in TM["controls"].items():
+        assert all((ROOT / p).exists() for p in c["code"]), cid
+        assert (ROOT / c["test"]).exists(), cid
+
+
+def test_every_control_is_used_and_every_boundary_crossed():
+    used = {c for t in TM["threats"] for c in t["controls"]}
+    assert used == set(TM["controls"])
+    assert {t["boundary"] for t in TM["threats"]} == set(TM["boundaries"])
+
+
+def test_owasp_top10_2025_is_covered_or_residual():
+    mapped = {o for t in TM["threats"] for o in t["owasp"]}
+    assert set(OWASP_2025) == mapped | set(TM["residual_owasp"])
+    assert not mapped & set(TM["residual_owasp"])
+
+
+def test_residual_register_names_the_known_gaps():
+    reg = yaml.safe_load((ROOT / "docs" / "residual_risks.yaml").read_text())["risks"]
+    text = str(reg)
+    for gap in ("D4", "D5", "I2", "I3", "herniated", "LLM03", "LLM04", "LLM09"):
+        assert gap in text, gap
+
+
+def test_names_parse_whole():
+    """A comma inside an unquoted YAML flow mapping silently cuts a name: check none was cut."""
+    for cid, c in TM["controls"].items():
+        assert c["name"].count("(") == c["name"].count(")"), cid

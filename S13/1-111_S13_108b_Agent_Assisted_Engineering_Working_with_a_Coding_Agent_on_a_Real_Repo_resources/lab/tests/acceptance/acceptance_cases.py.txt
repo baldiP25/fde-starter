@@ -1,0 +1,33 @@
+"""Hidden acceptance cases for the fixture task (run against the branch head's src/ by test_04).
+
+Not collected directly by the lab suite (file name does not start with test_)."""
+
+import pytest
+
+from acme_router import Ticket, route
+
+
+@pytest.mark.parametrize("code", ["E-4012", "e-4012", "E4012", "e4012", "  E-4012", "E-4012  ", "E-4013", "e-4013"])
+def test_payments_spellings(code):
+    assert route(Ticket(id="A1", subject="s", error_code=code)) == "payments-oncall"
+
+
+@pytest.mark.parametrize("code", ["E-40120", "E-401", "EE-4012", "E--4012", "4012", "", None])
+def test_not_payments(code):
+    assert route(Ticket(id="A2", subject="s", error_code=code)) == "general"
+
+
+@pytest.mark.parametrize("loc", ["de", "de-DE", "de-AT", "de-CH", "DE", "de_DE"])
+def test_german_standard_goes_to_general_de(loc):
+    assert route(Ticket(id="A3", subject="s", locale=loc)) == "general-de"
+
+
+@pytest.mark.parametrize("loc", ["en-GB", "en-US", "fr-FR", "da-DK", "nl-DE"])
+def test_non_german_stays_general(loc):
+    assert route(Ticket(id="A4", subject="s", locale=loc)) == "general"
+
+
+def test_precedence():
+    assert route(Ticket(id="A5", subject="s", tier="enterprise", locale="de-DE")) == "priority"
+    assert route(Ticket(id="A6", subject="s", error_code="e4012", locale="de-AT")) == "payments-oncall"
+    assert route(Ticket(id="A7", subject="s", tier="enterprise", error_code="E4013")) == "payments-oncall"

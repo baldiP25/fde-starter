@@ -1,0 +1,10 @@
+[project]
+name = "acme-ticket-router"
+version = "0.3.0"
+description = "Route Acme support tickets to queues (synthetic training fixture)"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"

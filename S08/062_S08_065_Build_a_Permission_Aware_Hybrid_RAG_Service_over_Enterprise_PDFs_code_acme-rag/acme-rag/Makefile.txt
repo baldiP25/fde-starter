@@ -1,0 +1,48 @@
+# acme-rag: permission-aware hybrid RAG over enterprise PDFs.
+# Windows without make: see README ("Windows PowerShell") for the equivalent commands.
+PYTHON ?= python3
+PY := $(if $(wildcard .venv/bin/python),.venv/bin/python,python)
+Q ?= How many weeks of parental leave do I get in Germany?
+CHUNK ?= q3-report\#p3\#c1
+
+.PHONY: help setup check corpus ingest inspect serve token ask audit test eval clean
+
+help:
+	@echo "make setup | check | corpus | ingest | inspect | serve | token USER=bob | ask USER=bob Q='...' | audit | test | eval | clean"
+
+setup:                     ## virtualenv + pinned dependencies
+	$(PYTHON) -m venv .venv
+	.venv/bin/pip install -r requirements.txt
+
+check:                     ## .env present, key masked, one chat + one embedding call
+	$(PY) scripts/check_env.py
+
+corpus:                    ## regenerate the synthetic Acme PDFs (deterministic)
+	$(PY) scripts/make_corpus.py
+
+ingest:                    ## parse, chunk, attach ACLs, embed, upsert (idempotent)
+	$(PY) -m app.ingest.pipeline
+
+inspect:                   ## show one chunk's payload: make inspect CHUNK='q3-report#p3#c1'
+	$(PY) scripts/inspect_chunk.py "$(CHUNK)"
+
+serve:                     ## API + web page on http://127.0.0.1:8000
+	$(PY) -m app.api.main
+
+token:                     ## dev token for a test user: make token USER=bob
+	@$(PY) scripts/dev_token.py $(USER)
+
+ask:                       ## make ask USER=bob Q="What was Q3 operating margin?"
+	@$(PY) scripts/ask.py $(USER) "$(Q)"
+
+audit:                     ## last requests: who asked, what was retrieved and cited
+	@$(PY) scripts/audit.py
+
+test:                      ## offline tests: permissions, ingest, citations, auth
+	$(PY) -m pytest
+
+eval:                      ## golden set -> scorecard -> release gate (stop `make serve` first)
+	$(PY) -m eval.run_eval
+
+clean:                     ## drop the index, audit log and eval results (keeps the PDFs)
+	rm -rf data/qdrant data/audit.jsonl eval/results

@@ -1,0 +1,15 @@
+[project]
+name = "acme-prompt-kit"
+version = "0.1.0"
+description = "Acme's versioned prompts, output contracts and regression suite (Generative AI FDE Program, Section 7)"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["acme_prompt_kit", "regress"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

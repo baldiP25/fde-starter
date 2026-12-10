@@ -1,0 +1,85 @@
+"""Lab tests grade ONE workspace, chosen by LAB_TARGET (default: starter).
+
+    LAB_TARGET=starter            python -m pytest -q     # your work (default)
+    LAB_TARGET=solution           python -m pytest -q     # the reference
+    LAB_TARGET=broken             python -m pytest -q     # router ignores ambiguity
+    LAB_TARGET=broken-permissions python -m pytest -q     # validator accepts permission claims
+    LAB_TARGET=/abs/path/to/ws    python -m pytest -q
+
+The `skillkit` package is imported from <workspace>/skillkit/ and nowhere else: a test session fails at
+start-up if the import resolves to any other folder (so a starter run can never silently use solution/).
+Everything the tests write goes to pytest's tmp_path (a fake host), never to a real ~/.claude.
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+LAB = Path(__file__).resolve().parents[1]
+FIX = LAB / "fixtures"
+
+
+def workspace() -> Path:
+    target = os.environ.get("LAB_TARGET", "starter")
+    p = Path(target)
+    return p.resolve() if p.is_absolute() else (LAB / target).resolve()
+
+
+WS = workspace()
+if not (WS / "skillkit" / "__init__.py").is_file():
+    raise pytest.UsageError(f"LAB_TARGET workspace {WS} has no skillkit/ package")
+for m in [m for m in sys.modules if m == "skillkit" or m.startswith("skillkit.")]:
+    del sys.modules[m]
+sys.path.insert(0, str(WS))
+skillkit = importlib.import_module("skillkit")
+if Path(skillkit.__file__).resolve().parent != WS / "skillkit":
+    raise pytest.UsageError(f"skillkit imported from {skillkit.__file__}, expected {WS / 'skillkit'}")
+
+
+def pytest_report_header(config):
+    return f"LAB_TARGET workspace: {WS}"
+
+
+def mod(name: str):
+    return importlib.import_module(f"skillkit.{name}")
+
+
+@pytest.fixture
+def make_skill(tmp_path):
+    """make_skill('name', frontmatter_text, body, files={'references/x.md': '...'}, dir_name=None) -> folder."""
+    def make(name: str, front: str, body: str = "# Body\n", files: dict | None = None, dir_name: str | None = None) -> Path:
+        d = tmp_path / "skills" / (dir_name or name)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\n{front.strip()}\n---\n{body}")
+        for rel, text in (files or {}).items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(text)
+        return d
+    return make
+
+
+GOOD_DESC = ("Triage an incoming Acme support ticket and pick the queue and priority. "
+             "Use when a support ticket or an error code needs a queue.")
+
+
+@pytest.fixture
+def host(tmp_path):
+    h = tmp_path / "host"
+    h.mkdir()
+    return h
+
+
+@pytest.fixture
+def skill_copy(tmp_path):
+    """A writable copy of a fixture skill: skill_copy('skills/ticket-triage')."""
+    def copy(rel: str) -> Path:
+        dest = tmp_path / "src" / Path(rel).name
+        shutil.copytree(FIX / rel, dest)
+        return dest
+    return copy

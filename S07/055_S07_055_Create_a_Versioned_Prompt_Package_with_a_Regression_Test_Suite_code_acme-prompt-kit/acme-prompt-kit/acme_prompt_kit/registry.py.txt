@@ -1,0 +1,99 @@
+"""Prompt registry (Section 7 Video 7): load `task@version`, refuse unreleased or edited versions.
+
+A version is a folder prompts/<task>/<version>/ (prompt.yaml + templates + CHANGELOG.md).
+Releasing a version records a content hash in prompts/RELEASES.json; after that the folder is
+immutable: if a released file changes, load() refuses it. Fix = a new version, never an edit.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .render import PROMPTS, call_params, render_spec
+
+RELEASES = PROMPTS / "RELEASES.json"
+
+
+class PromptNotReleased(Exception):
+    pass
+
+
+class PromptModified(Exception):
+    pass
+
+
+@dataclass
+class Prompt:
+    task: str
+    version: str
+    model: str
+    params: dict
+    spec: dict
+    folder: Path
+    digest: str
+    released: bool
+
+    @property
+    def ref(self) -> str:
+        return f"{self.task}@{self.version}"
+
+
+def digest(folder: Path) -> str:
+    """sha256 over every file of the version except the changelog (history may grow)."""
+    h = hashlib.sha256()
+    for p in sorted(folder.iterdir()):
+        if p.is_file() and p.name != "CHANGELOG.md":
+            h.update(p.name.encode() + b"\0" + p.read_bytes() + b"\0")
+    return "sha256:" + h.hexdigest()[:16]
+
+
+def releases() -> dict:
+    return json.loads(RELEASES.read_text()) if RELEASES.exists() else {}
+
+
+def load(ref: str, allow_draft: bool = False) -> Prompt:
+    task, version = ref.split("@")
+    folder = PROMPTS / task / version
+    if not (folder / "prompt.yaml").exists():
+        raise FileNotFoundError(f"{ref}: no folder {folder.relative_to(PROMPTS.parent)}")
+    spec = yaml.safe_load((folder / "prompt.yaml").read_text())
+    d, released = digest(folder), releases().get(ref)
+    if released is None and not allow_draft:
+        raise PromptNotReleased(f"{ref} is not released (draft); run the regression suite and release it first")
+    if released is not None and released != d:
+        raise PromptModified(f"{ref} was edited after release ({released} -> {d}); make a new version instead")
+    return Prompt(task, version, spec["model"], call_params(spec), spec, folder, d, released is not None)
+
+
+def release(ref: str) -> str:
+    rel, folder = releases(), PROMPTS / ref.replace("@", "/")
+    d = digest(folder)
+    if ref in rel and rel[ref] != d:
+        raise PromptModified(f"{ref} is already released with a different hash")
+    rel[ref] = d
+    RELEASES.write_text(json.dumps(rel, indent=2, sort_keys=True) + "\n")
+    return d
+
+
+def render(p: Prompt, **values) -> list[dict]:
+    return render_spec(p.spec, p.folder, **values)
+
+
+def versions(task: str) -> list[str]:
+    def key(v):
+        return tuple(int(x) for x in v.split("."))
+    return sorted((f.name for f in (PROMPTS / task).iterdir() if (f / "prompt.yaml").exists()), key=key)
+
+
+def latest_release(task: str, before: str | None = None) -> str | None:
+    """The newest released version of a task (optionally: older than `before`)."""
+    rel = releases()
+    vs = [v for v in versions(task) if f"{task}@{v}" in rel]
+    if before is not None:
+        b = tuple(int(x) for x in before.split("."))
+        vs = [v for v in vs if tuple(int(x) for x in v.split(".")) < b]
+    return vs[-1] if vs else None

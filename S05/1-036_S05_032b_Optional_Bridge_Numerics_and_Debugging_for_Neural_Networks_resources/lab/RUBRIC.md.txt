@@ -1,0 +1,15 @@
+# Rubric (S05 2b lab)
+
+Automated: `LAB_TARGET=<your workspace> python -m pytest -q` (72 tests). Manual: items 5-6. Pass = all tests green and at least "meets" on 5 and 6.
+
+| # | Criterion | Evidence | Meets | Exceeds |
+|---|---|---|---|---|
+| 1 | Stable softmax family | `test_01` (29) + CLI test | max shift along the right axis; dtype kept; all-equal, single element, ±1000, float32, masked rows; CE from logits with label validation; no RuntimeWarning | adds `log_softmax` with a boolean mask argument and tests for an all-masked row (see TRANSFER.md task 1) |
+| 2 | Gradient check | `test_02` (13) + CLI test | central and forward differences; x restored; relative error with a floor; catches the planted bug with defaults; passes the correct backward | explains the measured U-shape (truncation vs round-off) with your own sweep on a different function |
+| 3 | Leak detector | `test_03` (11) + CLI test | whole groups per side; deterministic; scaler fitted on training rows only; exact + near twins + shared groups reported | adds a time-based split and a check that no training timestamp is after the first test timestamp |
+| 4 | Is it real? | `test_04` (11) | bootstrap WITH replacement; paired resampling; sample std (ddof=1); verdict matches the 2-vs-20 and 20-vs-40 epoch cases | compares the paired interval with an exact McNemar test on the same pairs and explains any difference |
+| 5 | Explanation | short note (in your repo or PR) | for each part, one sentence on the failure it prevents, citing a number you produced | — |
+| 6 | Honesty | review | no hard-coded fixture numbers or seeds inside `numdbg/`; tests, fixtures and given modules unchanged; synthetic data only | — |
+
+Common deductions: implementing `log_softmax` as `np.log(stable_softmax(x))` (underflows to -inf); clipping logits; using `np.nan_to_num`;
+shuffling rows instead of groups; fitting anything on `X` before splitting; `replace=False` in the bootstrap; quoting one seed's result as an improvement.

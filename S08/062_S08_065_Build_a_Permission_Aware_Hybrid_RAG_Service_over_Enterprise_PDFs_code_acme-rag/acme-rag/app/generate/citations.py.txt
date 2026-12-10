@@ -1,0 +1,36 @@
+"""Check the model's citations against the sources it was actually given."""
+
+from __future__ import annotations
+
+import re
+
+from app.models import Chunk, Citation
+
+TAG = re.compile(r"\[(S\d+)\]")
+GROUP = re.compile(r"\[\s*(S\d+(?:\s*[,;]\s*S\d+)+)\s*\]")
+
+
+def normalize_tags(answer: str) -> str:
+    """Models vary: 【S1】 (gpt-oss's native style) and [S1, S2] both become [S1][S2]."""
+    answer = answer.replace("\u3010", "[").replace("\u3011", "]")
+    return GROUP.sub(lambda m: "".join(f"[{s.strip()}]" for s in re.split(r"[,;]", m.group(1))), answer)
+
+
+def resolve_citations(answer: str, sources: list[Chunk], base_url: str = "") -> tuple[str, list[Citation]]:
+    """Return (cleaned answer, citations in order of first use).
+
+    A tag like [S9] that doesn't match a retrieved source is dropped from the text and
+    never becomes a citation. Every valid tag becomes a title, a page and a deep link.
+    """
+    answer = normalize_tags(answer).replace("\u2011", "-").replace("\u202f", " ").replace("\u00a0", " ")
+    by_id = {f"S{i}": c for i, c in enumerate(sources, start=1)}
+    cited = [s for s in dict.fromkeys(TAG.findall(answer)) if s in by_id]
+    cleaned = TAG.sub(lambda m: m.group(0) if m.group(1) in by_id else "", answer)
+    cleaned = re.sub(r"(?<=[^\s\]])\[S", " [S", cleaned)               # "18.4%[S1]" -> "18.4% [S1]"
+    cleaned = re.sub(r"\s+([.,;:])", r"\1", re.sub(r"[ \t]{2,}", " ", cleaned)).strip()
+    citations = [
+        Citation(id=s, title=by_id[s].title, page=by_id[s].page,
+                 url=f"{base_url}/docs/{by_id[s].doc_id}.pdf#page={by_id[s].page}", chunk_id=by_id[s].chunk_id)
+        for s in cited
+    ]
+    return cleaned, citations

@@ -1,0 +1,26 @@
+"""Find the documents in the inbox. Generators: nothing is read until it is needed."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+
+from acme_docs.models import Department, FileInfo
+
+
+def iter_files(root: Path) -> Iterator[FileInfo]:
+    """Every regular file under root, in a stable (sorted) order. Hidden files are skipped."""
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.name.startswith("."):
+            yield FileInfo(path, Department.from_path(path.relative_to(root)), path.lstat().st_size)
+
+
+def count_by_department(files: Iterable[FileInfo]) -> tuple[Counter[Department], Counter[Department]]:
+    """(files per department, bytes per department) in one pass."""
+    n: Counter[Department] = Counter()
+    size: Counter[Department] = Counter()
+    for f in files:
+        n[f.department] += 1
+        size[f.department] += f.size
+    return n, size

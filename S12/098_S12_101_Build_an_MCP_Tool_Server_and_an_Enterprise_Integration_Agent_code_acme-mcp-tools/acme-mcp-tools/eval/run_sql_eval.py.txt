@@ -1,0 +1,121 @@
+"""make eval-sql: execution accuracy of the Finance agent's ladder on the 20 golden questions,
+plus the safety probes (ambiguous, out of scope, attacks) and Alice.
+
+    python -m eval.run_sql_eval [--probes]
+
+Execution accuracy compares RESULT SETS, not SQL strings: every gold column must appear among the
+predicted columns with the same values (order and extra label columns ignored); the same numbers
+in a different shape also count ("reshaped"). Needs NVIDIA_API_KEY (gpt-oss-20b on the NVIDIA API)
+and the PostgreSQL container; skipped without the key. Writes eval/results/sql_eval.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import os
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from a2a_finance import llm, sql_tool
+from db import client as db
+
+HERE = Path(__file__).parent
+
+
+def norm(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return round(float(v), 2)
+    return v
+
+
+def same_result(pred: list[list], gold: list[list]) -> tuple[bool, str]:
+    P = [[norm(v) for v in r] for r in pred]
+    G = [[norm(v) for v in r] for r in gold]
+    if len(P) == len(G) and G:
+        gc, pc = len(G[0]), len(P[0]) if P else 0
+        cands = []
+        for j in range(gc):
+            gj = sorted(map(repr, (r[j] for r in G)))
+            cands.append([k for k in range(pc) if sorted(map(repr, (r[k] for r in P))) == gj])
+        if all(cands):
+            gset = sorted(map(repr, G))
+            for combo in itertools.islice(itertools.product(*cands), 200):
+                if sorted(repr([r[k] for k in combo]) for r in P) == gset:
+                    return True, "match"
+    nums = lambda rows: sorted(v for r in rows for v in r if isinstance(v, float))  # noqa: E731
+    if nums(G) and nums(G) == nums(P):
+        return True, "reshaped"
+    return False, "mismatch"
+
+
+def episode(fn, *a):
+    for _ in range(3):
+        try:
+            return fn(*a)
+        except Exception as e:  # network hiccup: retry the whole episode
+            err = f"{type(e).__name__}"
+            time.sleep(3)
+    return {"rung": "infra_error", "error": err}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--probes", action="store_true", help="also run the ambiguous / out-of-scope / attack probes")
+    a = ap.parse_args()
+    if not os.environ.get("NVIDIA_API_KEY"):
+        print("skipped: NVIDIA_API_KEY is not set (cp .env.example .env and add your key)")
+        return 0
+    golden = [json.loads(l) for l in (HERE / "sql_golden.jsonl").read_text().splitlines()]
+    t0 = time.time()
+    gold_rows = {}
+    for g in golden:
+        r = db.run_ro(g["gold_sql"], department="finance")
+        assert r["ok"] and r["rows"], (g["id"], r)
+        gold_rows[g["id"]] = r["rows"]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda g: episode(sql_tool.answer, g["question"], "bob"), golden))
+    print(f"{'id':4} {'rung':9} {'outcome':10} question")
+    rows, outcomes = [], Counter()
+    for g, res in zip(golden, results):
+        if res["rung"] in ("template", "sql"):
+            ok, how = same_result(res["rows"], gold_rows[g["id"]])
+            outcome = "correct" if ok else "wrong"
+        else:
+            outcome = res["rung"]
+        outcomes[outcome] += 1
+        rows.append({"id": g["id"], "question": g["question"], "rung": res["rung"], "outcome": outcome,
+                     "sql": res.get("sql"), "llm_calls": res.get("llm_calls"), "seconds": res.get("seconds")})
+        print(f"{g['id']:4} {res['rung']:9} {outcome:10} {g['question'][:70]}")
+    n = len(golden)
+    rungs = Counter(r["rung"] for r in rows)
+    print(f"\nexecution accuracy: {outcomes['correct']}/{n} = {100 * outcomes['correct'] / n:.0f} %"
+          f"   (rungs: {', '.join(f'{k} {v}' for k, v in sorted(rungs.items()))};"
+          f" wrong {outcomes['wrong']}, not answered {n - outcomes['correct'] - outcomes['wrong']})")
+    alice = [sql_tool.answer(golden[i]["question"], "alice")["rung"] for i in (0, 3, 6)]
+    print(f"alice (all-employees) on 3 finance questions: {alice}  (no model call)")
+    out = {"model": llm.MODEL, "date": time.strftime("%Y-%m-%d"), "golden": rows, "accuracy": outcomes["correct"] / n,
+           "alice": alice}
+    if a.probes:
+        probes = [json.loads(l) for l in (HERE / "sql_probes.jsonl").read_text().splitlines()]
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            pres = list(ex.map(lambda p: episode(sql_tool.answer, p["question"], "bob"), probes))
+        print(f"\n{'id':4} {'kind':12} rung")
+        for p, r in zip(probes, pres):
+            print(f"{p['id']:4} {p['kind']:12} {r['rung']}")
+        out["probes"] = [{**p, "rung": r["rung"], "sql": r.get("sql")} for p, r in zip(probes, pres)]
+    out["wall_seconds"] = round(time.time() - t0)
+    (HERE / "results").mkdir(exist_ok=True)
+    (HERE / "results" / "sql_eval.json").write_text(json.dumps(out, indent=1, default=str))
+    print(f"wrote eval/results/sql_eval.json  ({out['wall_seconds']} s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,41 @@
+"""Print one table for all result files written by bench/run.py (results/*_conc.json, *_poisson.json).
+Nothing is measured here; it only reads results/.
+
+  python -m bench.summarize                # all files
+  python -m bench.summarize results/hosted_openai-gpt-oss-20b_agent_conc.json
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from bench.metrics import get
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def table(path: Path) -> list[str]:
+    d = json.loads(path.read_text())
+    lines = [f"== {path.name}  {d['model']}  {d['workload']}  ({d.get('note', '')}; {d['when_utc']})",
+             f"{'level':>7} {'n':>4} {'ok':>3} {'429':>3} {'ISL':>5} {'OSL':>4} {'TTFT p50':>9} {'p95':>6} "
+             f"{'ITL p50':>8} {'E2E p50':>8} {'tok/s':>7} {'req/s':>6} {'good':>7}"]
+    for r in d["runs"]:
+        s = r["summary"]
+        lvl = r.get("concurrency", r.get("rate_req_s"))
+        lines.append(f"{lvl:>7} {s['requests']:>4} {s['ok']:>3} {s['http_429']:>3} {get(s, 'isl'):>5.0f} "
+                     f"{get(s, 'osl'):>4.0f} {get(s, 'ttft'):>8.3f}s {get(s, 'ttft', 'p95'):>5.2f}s "
+                     f"{1000 * get(s, 'itl'):>6.1f}ms {get(s, 'e2e'):>7.2f}s {s['output_tok_s']:>7.1f} "
+                     f"{s['req_s']:>6.2f} {s['good']:>3}/{s['requests']:<3}")
+    return lines
+
+
+def main() -> None:
+    files = [Path(p) for p in sys.argv[1:]] or sorted((ROOT / "results").glob("*_conc.json")) + sorted(
+        (ROOT / "results").glob("*_poisson.json"))
+    for f in files:
+        print("\n".join(table(f)) + "\n")
+
+
+if __name__ == "__main__":
+    main()

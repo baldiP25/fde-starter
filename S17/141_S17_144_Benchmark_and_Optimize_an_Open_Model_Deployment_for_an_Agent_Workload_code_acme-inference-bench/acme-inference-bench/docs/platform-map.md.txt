@@ -1,0 +1,14 @@
+# Platform map: NVIDIA components vs what this repo uses (Section 17, Video 8)
+
+Adopt a platform component when a measurement says you need it, not before.
+
+| Box | NVIDIA component | Our alternative in this course | Status here | The measurement that would trigger adopting it |
+|---|---|---|---|---|
+| Agent framework, per-step timing and evals | NeMo Agent Toolkit (`nvidia-nat`) | hand-written loops (Section 11) | **run** (`make nat-run`, `make nat-eval`, hosted model) | per-step timing or evals are missing, or every team builds its own harness |
+| Sandboxed tool execution | OpenShell | hand-built sandbox scripts (Section 14) | reference | sandbox scripts multiply, or egress and credential policy must be audited |
+| Retrieval: embeddings, reranking | NeMo Retriever (hosted embedding models; reranker NIMs) | LLM relevance scorer (Section 8) | embeddings probe only (`bench/retriever_probe.py`) | a rerank quality gap on the acme-rag eval |
+| Distributed serving, KV-aware routing, disaggregation | Dynamo | one aggregated pool (`docs/serving-architecture.md`) | reference | aggregated serving misses the SLO at target load (Video 6's triggers) |
+| Model containers on customer GPUs | NIM (`deploy/nim-compose.yaml`) | hosted API catalog endpoints; `mlx_lm.server` locally | reference (hosted endpoints are run) | supported, versioned containers are needed on customer GPUs |
+| Serving engines | TensorRT-LLM, plus vLLM / SGLang | `mlx_lm.server` on Apple silicon | reference (`deploy/`) | a GPU deployment exists; benchmark each engine on the same workload (`make bench-hosted`, `bench/sweep.py`) |
+
+"Run" means executed in this course on the course laptop or against the shared hosted NVIDIA endpoint (results include the network). "Reference" means shown, not executed: it needs an NVIDIA GPU or an account we don't have.

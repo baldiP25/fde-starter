@@ -1,0 +1,11 @@
+"""Every MCP tool and A2A skill in code has a row in docs/integration-boundaries.md."""
+
+import subprocess
+import sys
+
+from conftest import ROOT
+
+
+def test_every_integration_is_documented():
+    r = subprocess.run([sys.executable, "scripts/check_boundaries.py"], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout

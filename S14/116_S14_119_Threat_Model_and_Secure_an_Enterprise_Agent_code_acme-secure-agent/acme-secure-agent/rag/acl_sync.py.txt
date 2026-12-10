@@ -1,0 +1,23 @@
+"""ACL sync: copy permission changes from the source system into the index, without re-embedding.
+
+The index holds a COPY of each document's ACL. Until the copy is updated, a revoked reader still
+retrieves the document: that window is the ACL lag. `sync()` compares the source ACLs with the
+index payloads, updates only the changed documents (payload update, no embeddings) and evicts
+cache entries built from them. It returns what changed and how long it took.
+"""
+from __future__ import annotations
+
+import time
+
+from cache.semantic_cache import SemanticCache
+from rag.retrieve import Index
+
+
+def sync(index: Index, source_acl: dict[str, list[str]], cache: SemanticCache | None = None) -> dict:
+    t0 = time.perf_counter()
+    current = {c.doc: sorted(c.acl) for c in index.chunks}
+    changed = [d for d, acl in source_acl.items() if d in current and sorted(acl) != current[d]]
+    chunks = sum(index.set_acl(d, source_acl[d]) for d in changed)
+    evicted = sum(cache.evict_by_source(d) for d in changed) if cache else 0
+    return {"changed_docs": changed, "chunks_updated": chunks, "cache_evicted": evicted, "embeddings": 0,
+            "ms": round(1000 * (time.perf_counter() - t0), 2)}

@@ -1,0 +1,10 @@
+[project]
+name = "acme-agent-patterns"
+version = "0.11.0"
+description = "Section 11: workflows, agents, LangGraph and multi-agent systems on the Acme Incident Desk"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["live: needs NVIDIA_API_KEY (skipped without it)"]

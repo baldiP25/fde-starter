@@ -1,0 +1,54 @@
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, HttpUrl, model_validator
+
+from app.models.common import Department
+
+Visibility = Literal["all-employees", "finance", "hr"]
+
+
+class DocumentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    department: Department
+    visibility: Visibility
+    owner_email: EmailStr
+    source_url: HttpUrl
+    effective_from: date
+    expires: date | None = None
+    summary: str = Field("", max_length=2000)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")  # of the file's bytes, as in Section 2
+
+    @model_validator(mode="after")
+    def dates_in_order(self) -> "DocumentCreate":
+        if self.expires and self.expires <= self.effective_from:
+            raise ValueError("expires must be after effective_from")
+        return self
+
+
+class DocumentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(None, min_length=1, max_length=200)
+    visibility: Visibility | None = None
+    expires: date | None = None
+    summary: str | None = Field(None, max_length=2000)
+
+
+class DocumentOut(BaseModel):
+    id: str  # server-owned
+    title: str
+    department: Department
+    visibility: str
+    summary: str
+    version: int  # server-owned; the ETag is "v<version>"
+    created_at: datetime  # server-owned
+    owner_email: str | None = None
+    source_url: str | None = None
+
+
+class DocumentPage(BaseModel):
+    items: list[DocumentOut]
+    next_cursor: str | None  # pass it back as ?cursor= for the next page; null on the last page

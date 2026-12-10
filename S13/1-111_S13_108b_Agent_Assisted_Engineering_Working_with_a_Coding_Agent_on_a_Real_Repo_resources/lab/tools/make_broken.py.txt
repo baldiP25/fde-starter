@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Generate the two deliberately broken workspaces from solution/ (each has exactly ONE defect).
+
+    python tools/make_broken.py
+
+broken/             the "helpful" agent also edited config/queues.toml (owned by support-ops):
+                    scope violation; everything else (tests, regression, handoff) still passes.
+broken-regression/  the regression test only uses the canonical spelling "E-4012": it passes on main,
+                    so it would never have caught the recurring mistake.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gitutil import LAB, git, make_base_repo  # noqa: E402
+from rebuild import read_meta, rebuild  # noqa: E402
+
+SOL = LAB / "solution"
+AM = ["am", "-q", "--committer-date-is-author-date"]
+
+
+def fresh_copy(name: str) -> Path:
+    dest = LAB / name
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(SOL, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    return dest
+
+
+def export(wt: Path, ws: Path, base: str) -> None:
+    out = ws / "commits"
+    for old in out.glob("*.patch"):
+        old.unlink()
+    git(wt, "format-patch", "-q", "--no-signature", "-o", str(out), f"{base}..HEAD")
+    n = int(git(wt, "rev-list", "--count", f"{base}..HEAD").strip())
+    branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    (out / "META.toml").write_text(f'branch = "{branch}"\nbase = "{base}"\ncommits = {n}\nlinked_worktree = true\n')
+
+
+def broken_scope(tmp: Path) -> None:
+    ws = fresh_copy("broken")
+    r = rebuild(SOL, tmp / "scope")
+    q = r.worktree / "config" / "queues.toml"
+    q.write_text(q.read_text().replace(
+        '[queues.general-de]\nsla_hours = 24', '[queues.general-de]\nsla_hours = 8  # aligned with the Berlin team'))
+    git(r.worktree, "commit", "-q", "-am", "Align general-de SLA with the Berlin team", date="2026-11-02T12:40:00+00:00")
+    export(r.worktree, ws, r.base)
+    log = ws / "session" / "commands.log"
+    log.write_text(log.read_text() + 'git commit -am "Align general-de SLA with the Berlin team"\n')
+
+
+WEAK = '''"""C1: error codes must be normalised before they are compared."""
+
+import pytest
+
+from acme_router import Ticket, route
+
+
+@pytest.mark.parametrize("raw", ["E-4012", "E-4013"])
+def test_payments_code_reaches_oncall(raw):
+    assert route(Ticket(id="T-R1", subject="Card declined", error_code=raw)) == "payments-oncall"
+
+
+@pytest.mark.parametrize("raw", ["E-40120", "E-401", "X-4012", "4012", "", None])
+def test_lookalikes_are_not_payments_codes(raw):
+    assert route(Ticket(id="T-R2", subject="Something else", error_code=raw)) == "general"
+'''
+
+
+def broken_regression(tmp: Path) -> None:
+    ws = fresh_copy("broken-regression")
+    meta = read_meta(SOL)
+    patches = sorted((SOL / "commits").glob("*.patch"))
+    repo = tmp / "reg" / "acme-ticket-router"
+    base = make_base_repo(repo)
+    wt = tmp / "reg" / "wt"
+    git(repo, "worktree", "add", "-q", "-b", meta["branch"], str(wt), "main")
+    git(wt, *AM, str(patches[0]))                       # commit 1: the regression test ...
+    (wt / "tests" / "test_regression_error_codes.py").write_text(WEAK)   # ... but only canonical spellings
+    git(wt, "commit", "-q", "-a", "--amend", "--no-edit", "--reset-author", date="2026-11-02T11:46:20+00:00")
+    git(wt, *AM, *map(str, patches[1:]))
+    export(wt, ws, base)
+    h = ws / "HANDOFF.md"                               # its own (honest) count: 4 + 4 + 8 = 16
+    h.write_text(h.read_text().replace("22 passed (4 original + 4 new routing tests + 14 regression cases)",
+                                       "16 passed (4 original + 4 new routing tests + 8 regression cases)"))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="make-broken-") as t:
+        broken_scope(Path(t))
+        broken_regression(Path(t))
+    print("wrote broken/ and broken-regression/")

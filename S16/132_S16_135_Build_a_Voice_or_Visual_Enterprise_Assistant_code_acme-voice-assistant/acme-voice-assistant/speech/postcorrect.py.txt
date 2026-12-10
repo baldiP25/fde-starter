@@ -1,0 +1,123 @@
+"""Entity post-correction for ASR transcripts: snap what was heard onto what Acme knows.
+
+1. Error codes: "E 40 12", "E4012", "e forty twelve", "E-40-12" -> "E-4012", then checked
+   against the known-code catalogue. Unknown codes are kept but flagged for confirmation.
+2. Priority / quarter slots: "P one", "pee one", "P-1" -> "P1"; "Q three", "Q 3" -> "Q3".
+3. Names and domain words: a word (or two adjacent words) that is close to a catalogue
+   term (difflib ratio >= 0.8) is replaced by the term: "Pria" -> "Priya", "Elternzeit".
+Returns the corrected text and a list of what changed, so the change can be logged.
+"""
+from __future__ import annotations
+
+import difflib
+import re
+
+
+from acme.catalog import KNOWN_CODES  # noqa: E402  (one catalogue for vision and speech)
+TERMS = ["Priya", "Marco", "Lena", "Elternzeit", "runbook", "Frankfurt"]
+STOP = {"the", "to", "in", "for", "my", "and", "of", "on", "is", "these", "this", "at", "with", "your"}
+SMALL = {"zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+         "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+         "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19}
+TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+NUMW = "|".join(sorted([*SMALL, *TENS], key=len, reverse=True))
+
+
+def _digits(run: str) -> str | None:
+    """'40 12' -> 4012, 'forty twelve' -> 4012, '4 0 12' -> 4012, 'forty seven' -> 47, 'oh one' -> 01."""
+    ws = run.lower().replace("-", " ").replace(".", " ").split()
+    out, i = "", 0
+    while i < len(ws):
+        w = ws[i]
+        if w.isdigit():
+            out += w
+        elif w in TENS:
+            nxt = ws[i + 1] if i + 1 < len(ws) else ""
+            if nxt in SMALL and 0 < SMALL[nxt] < 10:
+                out += str(TENS[w] + SMALL[nxt])
+                i += 1
+            else:
+                out += str(TENS[w])
+        elif w in SMALL:
+            out += str(SMALL[w])
+        else:
+            return None
+        i += 1
+    return out
+
+
+CODE = re.compile(rf"\b[Ee]((?:[\s.-]*(?:\d+|(?:{NUMW})\b))+)")
+
+
+def fix_codes(text: str, log: list) -> str:
+    def repl(m):
+        digits = _digits(m.group(1))
+        if digits is None or len(digits) != 4:
+            return m.group(0)
+        code = f"E-{digits}"
+        if code != m.group(0).strip():
+            log.append((m.group(0).strip(), code, "known" if code in KNOWN_CODES else "UNKNOWN: confirm"))
+        return code
+    return CODE.sub(repl, text)
+
+
+def fix_slots(text: str, log: list) -> str:
+    def slot(letter, pattern):
+        nonlocal text
+        rx = re.compile(rf"\b(?:{pattern})[\s-]*(one|two|three|four|[1-4])\b", re.I)
+
+        def r(m):
+            n = m.group(1).lower()
+            v = f"{letter}{SMALL.get(n, n)}"
+            if v != m.group(0):
+                log.append((m.group(0), v, "slot"))
+            return v
+        text = rx.sub(r, text)
+    slot("P", "p|pee")
+    slot("Q", "q|queue|cue")
+    return text
+
+
+def fix_terms(text: str, log: list) -> str:
+    words = text.split(" ")
+    out, i = [], 0
+    low = {t.lower(): t for t in TERMS}
+    while i < len(words):
+        done = False
+        for n in (2, 1):
+            if i + n > len(words):
+                continue
+            parts = [re.sub(r"[^\w]", "", w).lower() for w in words[i:i + n]]
+            if n == 2 and any(p in low or p in STOP or len(p) < 3 for p in parts):
+                continue  # only merge two unknown content words ("Eltern seit"), never "the runbook"
+            chunk = " ".join(words[i:i + n])
+            core = re.sub(r"[^\w]", "", chunk).lower()
+            bare = re.sub(r"[^\w\s]", "", chunk)
+            tail = re.match(r"^.*?([^\w]*)$", words[i + n - 1]).group(1)
+            best = difflib.get_close_matches(core, low, n=1, cutoff=0.8)
+            if best and bare != low[best[0]] and len(core) >= 4:
+                log.append((chunk, low[best[0]], "term"))
+                out.append(low[best[0]] + tail)
+                i += n
+                done = True
+                break
+            if best and bare == low[best[0]]:
+                break
+        if not done:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
+
+
+def postcorrect(text: str) -> tuple[str, list]:
+    log: list = []
+    text = fix_codes(text, log)
+    text = fix_slots(text, log)
+    text = fix_terms(text, log)
+    return text, log
+
+
+if __name__ == "__main__":
+    for s in ["Open a pee one for E4 0 12.", "Open a P one for E forty twelve.", "Is E 40 17 related to E-4012?",
+              "Notify Pria.", "Can I take my Eltern Zeit in two blocks?", "What was the Q three margin?"]:
+        print(s, "->", *postcorrect(s))

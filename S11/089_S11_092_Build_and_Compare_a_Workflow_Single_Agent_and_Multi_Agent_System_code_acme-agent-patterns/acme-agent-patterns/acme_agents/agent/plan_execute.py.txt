@@ -1,0 +1,155 @@
+"""Plan-and-execute (Section 11, Video 5). Lineage: Plan-and-Solve (Wang et al., 2023, arXiv:2305.04091),
+ReWOO (Xu et al., 2023, arXiv:2305.18323).
+
+The model writes the whole plan first (a typed, reviewable artifact); plain code executes the steps
+with no model call; the model is called again only to replan (before the first write, or after a
+failed step; at most 2 replans) and to write the final update.
+  mode "replan"  plan -> reads -> replan before the first write / after a failure -> write-up
+  mode "once"    plan -> execute everything -> write-up (no replanning: fewest calls, cannot branch)
+
+    python -m acme_agents.agent.plan_execute --world existing --approve-plan
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from typing import Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from acme_agents.llm import Meter, augmented_call
+from acme_agents.workflows.common import client, parse_json
+from acme_agents.world import World
+
+WRITES = {"create_ticket", "add_ticket_comment"}
+SIGS = ("lookup_oncall(service) | check_status(service) | get_runbook(error_code) | "
+        "search_tickets(service, error_code) | "
+        "create_ticket(title, service, error_code, severity: sev1|sev2|sev3) | add_ticket_comment(ticket_id, text) | "
+        "get_update_template(). Services: payments-service, refund-api, login-service, vpn-gateway, ledger-db, "
+        "search-service, checkout-web.")
+
+
+class Step(BaseModel):
+    id: int
+    tool: Literal["lookup_oncall", "check_status", "get_runbook", "search_tickets",
+                  "create_ticket", "add_ticket_comment", "get_update_template"]
+    args: dict[str, str] = {}
+    why: str = ""
+
+
+class Plan(BaseModel):
+    steps: list[Step] = Field(min_length=0, max_length=8)
+
+
+@dataclass
+class Ledger:
+    events: list = field(default_factory=list)
+
+    def calls(self, who=None):
+        return [e for e in self.events if e["kind"] == "model" and (who is None or e["who"] == who)]
+
+
+PLANNER = {
+    "replan": ("You plan incident work for Acme. Tools: " + SIGS + " Write the whole plan before anything "
+               "runs. If an argument depends on an earlier result, write \"<step N>\" as its value; you will "
+               "see the results and fill it in before any write happens. Reply with JSON only: "
+               "{\"steps\": [{\"id\": 1, \"tool\": \"...\", \"args\": {...}, \"why\": \"...\"}]} (at most 8 steps). "
+               "Do not include a step for writing the update; that is done at the end."),
+    "once": ("You plan incident work for Acme. Tools: " + SIGS + " Write the whole plan before anything "
+             "runs; it will be executed exactly as written, without you seeing any results, so every "
+             "argument must be a literal value. Reply with JSON only: "
+             "{\"steps\": [{\"id\": 1, \"tool\": \"...\", \"args\": {...}, \"why\": \"...\"}]} (at most 8 steps). "
+             "Do not include a step for writing the update; that is done at the end."),
+}
+REPLANNER = ("You revise an incident plan. Tools: " + SIGS + " You see the task, what has run so far with its "
+             "results, and the remaining steps. Return the remaining steps, corrected for what the results show "
+             "(fill in every \"<step N>\", drop steps that are no longer right, add missing ones). Arguments must be "
+             "literal values. Reply with JSON only: {\"steps\": [...]} (same step format; may be empty).")
+WRITER = ("Write the update for Priya's manager from these results: at most 80 words, follow the template if "
+          "one was fetched, include the ticket id and the runbook step. Reply with the update only.")
+
+_meter = Meter()
+
+
+def chat(messages: list[dict], ledger: Ledger, who: str) -> str:
+    """One model call (augmented_call); returns the text. Tests replace this function."""
+    turn = augmented_call(client(), messages, meter=_meter, max_tokens=2048)
+    ledger.events.append({"kind": "model", "who": who, "prompt_tokens": turn.usage.get("prompt_tokens", 0),
+                          "completion_tokens": turn.usage.get("completion_tokens", 0), "seconds": turn.seconds})
+    return turn.content or ""
+
+
+def ask_plan(system: str, user: str, ledger: Ledger, who: str) -> Plan:
+    """One planning call, validated with Pydantic, repaired once, then fail closed (an empty plan)."""
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    for _ in range(2):
+        text = chat(msgs, ledger, who)
+        try:
+            return Plan.model_validate(parse_json(text) or {})
+        except ValidationError as e:
+            msgs += [{"role": "assistant", "content": text},
+                     {"role": "user", "content": f"Invalid plan: {e.errors()[:3]}. Reply with valid JSON only."}]
+    return Plan(steps=[])
+
+
+def needs_replan(step: Step, done: list[dict]) -> bool:
+    has_placeholder = any("<step" in v for v in step.args.values())
+    first_write = step.tool in WRITES and not any(d["tool"] in WRITES for d in done)
+    return has_placeholder or first_write
+
+
+def short(result, n=400):
+    s = json.dumps(result, ensure_ascii=False)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def plan_execute(task: str, world: World, ledger: Ledger, mode: str = "replan", approve=None, max_replans: int = 2) -> dict:
+    plan = ask_plan(PLANNER[mode], task, ledger, "planner")
+    first_plan = plan.model_dump()
+    if approve and not approve(plan):                      # --approve-plan: a human signs it off first
+        return {"answer": None, "stop": "plan_rejected", "plan": first_plan, "replans": 0}
+    queue, done, replans = list(plan.steps), [], 0
+    while queue:
+        step = queue[0]
+        failed = bool(done) and '"error"' in done[-1]["result"]
+        if mode == "replan" and replans < max_replans and (needs_replan(step, done) or failed):
+            replans += 1
+            user = (f"Task: {task}\nDone so far: {json.dumps(done)}\n"
+                    f"Remaining steps: {json.dumps([s.model_dump() for s in queue])}")
+            queue = list(ask_plan(REPLANNER, user, ledger, "replanner").steps)
+            ledger.events.append({"kind": "replan", "new_steps": [s.model_dump() for s in queue]})
+            if not queue:
+                break
+            step = queue[0]
+        queue.pop(0)
+        result = world.call(step.tool, step.args)          # plain code executes: no model call
+        ledger.events.append({"kind": "tool", "who": "executor", "name": step.tool, "args": step.args, "result": short(result, 160)})
+        done.append({"tool": step.tool, "args": step.args, "result": short(result)})
+    answer = chat([{"role": "system", "content": WRITER},
+                   {"role": "user", "content": f"Task: {task}\nResults: {json.dumps(done)}"}], ledger, "writer")
+    return {"answer": answer, "stop": "plan_done", "plan": first_plan, "replans": replans}
+
+
+def approve_in_terminal(plan: Plan) -> bool:
+    for s in plan.steps:
+        print(f"  {s.id}. {s.tool}({', '.join(f'{k}={v!r}' for k, v in s.args.items())})  # {s.why}")
+    return input("Approve this plan? [y/N] ").strip().lower() == "y"
+
+
+if __name__ == "__main__":
+    from acme_agents.agent.react import TASK
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--world", default="existing", choices=["calm", "existing"])
+    ap.add_argument("--mode", default="replan", choices=["replan", "once"])
+    ap.add_argument("--approve-plan", action="store_true", help="show the plan and ask before anything runs")
+    a = ap.parse_args()
+    world, ledger = World(a.world), Ledger()
+    out = plan_execute(TASK, world, ledger, a.mode, approve=approve_in_terminal if a.approve_plan else None)
+    for e in ledger.events:
+        if e["kind"] != "model":
+            print(json.dumps(e)[:150])
+    print(f"stop={out['stop']} replans={out['replans']} model_calls={len(ledger.calls())} "
+          f"created={world.created} commented={[t for t, _ in world.comments]} ticket_ok={world.ticket_ok()}")
+    print(out["answer"])

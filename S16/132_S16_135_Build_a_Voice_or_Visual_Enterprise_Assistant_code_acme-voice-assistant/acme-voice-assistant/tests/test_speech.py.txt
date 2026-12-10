@@ -1,0 +1,61 @@
+"""Offline speech tests: WER, post-correction, normalisation for speech, utterance set."""
+import json
+
+from acme import config
+from eval.eval_asr import ticket_ready
+from eval.wer import wer
+from speech.asr import load_wav
+from speech.postcorrect import postcorrect
+from speech.tts import normalize_for_speech, say_error_code
+
+
+def test_wer_four_of_five():
+    r = wer("Open a P1 for E-4012.", "Open at P134012.")      # Priya's real transcript in Video 3
+    assert (r["N"], r["S"], r["D"], r["I"]) == (5, 2, 2, 0) and round(r["wer"], 2) == 0.8
+
+
+def test_wer_ignores_number_words_and_case():
+    assert wer("Parental leave is 16 weeks.", "parental leave is sixteen weeks")["wer"] == 0
+
+
+def test_postcorrect_examples():
+    assert postcorrect("Open a pee one for E4 0 12.")[0] == "Open a P1 for E-4012."
+    assert postcorrect("Open a P one for E forty twelve.")[0] == "Open a P1 for E-4012."
+    assert postcorrect("Is E 40 17 related to E-4012?")[0] == "Is E-4017 related to E-4012?"
+    assert postcorrect("Notify Pria.")[0] == "Notify Priya."
+    assert postcorrect("Can I take my Eltern Zeit in two blocks?")[0] == "Can I take my Elternzeit in two blocks?"
+    assert postcorrect("What was the Q three margin?")[0] == "What was the Q3 margin?"
+
+
+def test_postcorrect_logs_and_flags_unknown_codes():
+    text, log = postcorrect("Check E 99 99 now.")
+    assert text == "Check E-9999 now." and log[0][2] == "UNKNOWN: confirm"
+    _, log = postcorrect("Open a P one for E forty twelve.")
+    assert ("E forty twelve", "E-4012", "known") in log
+
+
+def test_no_merge_with_stop_words():
+    assert postcorrect("Show me the runbook.")[0] == "Show me the runbook."
+
+
+def test_normalize_for_speech_table():
+    assert say_error_code("E-4012") == "E forty twelve"
+    assert say_error_code("E-5001") == "E fifty oh one"
+    t = normalize_for_speech("Open a P1 for E-4012 before 08:00; Q3 2026 margin.")
+    assert t == "Open a P one for E forty twelve before eight A M; Q three twenty twenty-six margin."
+    assert "03:12:44" in normalize_for_speech("at 03:12:44 UTC")   # a clock with seconds is left alone
+
+
+def test_ticket_ready():
+    assert ticket_ready("Open a P1 for E-4012.", "Open a P1 for E-4012.") is True
+    assert ticket_ready("Open a P1 for E-4012.", "Open a P14012.") is False
+    assert ticket_ready("Where is the travel policy?", "anything") is None
+
+
+def test_utterance_set_is_complete():
+    utts = [json.loads(l) for l in (config.ROOT / "eval/utterances.jsonl").read_text().splitlines() if l.strip()]
+    assert len(utts) == 20
+    assert {u["cond"] for u in utts} == {"clean", "codes", "names", "german", "accent", "noise"}
+    for u in utts:
+        x = load_wav(config.DATA / "utterances" / f"{u['id']}.wav")
+        assert 0.5 < len(x) / 16000 < 15

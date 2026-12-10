@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Regenerate fixtures/router_features.npz (synthetic, seeded) from solution/numdbg/data.py.
+
+    PYTHONPATH=solution python fixtures/make_fixture.py
+"""
+from pathlib import Path
+
+import numpy as np
+
+from numdbg.data import make_router_data
+
+X, y, g = make_router_data()
+out = Path(__file__).resolve().parent / "router_features.npz"
+np.savez_compressed(out, X=X, y=y, groups=g)
+print(f"{out.name}: X {X.shape}, y {y.shape}, {len(np.unique(g))} templates, class counts {np.bincount(y).tolist()}")

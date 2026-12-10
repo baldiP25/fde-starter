@@ -1,0 +1,23 @@
+# TASK: TODO short title
+
+Frame ONE bounded task on acme-ticket-router: fix the error-code bug (fixtures/review-notes.md) and
+route German-language tickets to `general-de`. A colleague or a fresh agent session should be able to
+execute it from this file alone, and a reviewer should be able to check it.
+
+## Goal
+TODO one or two sentences: what changes, for whom, observable how.
+
+## Non-goals
+- TODO what this task will NOT do (config? dependencies? refactors?)
+
+## Acceptance tests
+- TODO at least one bullet with a runnable `command` and its expected result
+
+## Allowed files
+- TODO one `path` or `glob` per bullet; must be exactly the allow list in scope.toml
+
+## Forbidden actions
+- TODO files you must not touch and commands you must not run
+
+## Branch
+TODO `task/<slug>`, created in its own worktree

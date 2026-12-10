@@ -1,0 +1,28 @@
+"""The CLI the video replays: it runs on YOUR workspace, so it only works once your TODOs do."""
+
+from conftest import LAB, mod
+
+CLI = mod("cli")
+
+
+def run(capsys, monkeypatch, *args):
+    monkeypatch.chdir(LAB)
+    CLI.main(list(args))
+    return capsys.readouterr().out
+
+
+def test_cli_softmax_stable_lines_have_no_nan(capsys, monkeypatch):
+    out = run(capsys, monkeypatch, "softmax")
+    stable = [ln for ln in out.splitlines() if "stable softmax" in ln or "cross_entropy_from_logits" in ln]
+    assert len(stable) == 4 and not any("nan" in ln or "inf" in ln for ln in stable)
+
+
+def test_cli_gradcheck_catches_the_planted_bug_only_with_the_new_checker(capsys, monkeypatch):
+    lines = run(capsys, monkeypatch, "gradcheck").splitlines()
+    verdicts = [ln.split()[-1] if "worst" not in ln else "FAIL" for ln in lines[2:]]
+    assert verdicts == ["PASS", "PASS", "PASS", "FAIL"]
+
+
+def test_cli_leak_shows_the_inflated_and_the_honest_score(capsys, monkeypatch):
+    out = run(capsys, monkeypatch, "leak")
+    assert "random" in out and "1.000" in out and "group" in out

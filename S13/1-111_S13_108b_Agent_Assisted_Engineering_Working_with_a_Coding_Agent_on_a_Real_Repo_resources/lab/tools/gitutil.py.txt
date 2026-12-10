@@ -1,0 +1,48 @@
+"""Shared git helpers for the lab: deterministic identity and dates, no global config touched."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parents[1]
+FIXTURE = LAB / "fixtures" / "acme-ticket-router"
+BASE_DATE = "2026-11-01T09:00:00+00:00"
+IDENTITY = {"name": "Acme Learner", "email": "learner@example.com"}
+
+
+def git_env(date: str | None = None) -> dict[str, str]:
+    """A git environment that ignores the user's global/system config and fixes identity (and dates)."""
+    env = dict(os.environ)
+    env.update({
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": IDENTITY["name"], "GIT_AUTHOR_EMAIL": IDENTITY["email"],
+        "GIT_COMMITTER_NAME": IDENTITY["name"], "GIT_COMMITTER_EMAIL": IDENTITY["email"],
+        "GIT_PAGER": "cat", "LC_ALL": "C",
+    })
+    if date:
+        env["GIT_AUTHOR_DATE"] = date
+        env["GIT_COMMITTER_DATE"] = date
+    return env
+
+
+def git(repo: Path, *args: str, date: str | None = None, check: bool = True) -> str:
+    res = subprocess.run(["git", "-C", str(repo), *args], env=git_env(date), capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({res.returncode}): {res.stderr.strip()}")
+    return res.stdout
+
+
+def make_base_repo(dest: Path) -> str:
+    """Copy the fixture into dest, make it a git repo on main with one deterministic commit. Returns its sha."""
+    if dest.exists():
+        raise FileExistsError(dest)
+    shutil.copytree(FIXTURE, dest, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    subprocess.run(["git", "init", "-q", "-b", "main", str(dest)], env=git_env(), check=True)
+    git(dest, "config", "user.name", IDENTITY["name"])        # repo-local identity only
+    git(dest, "config", "user.email", IDENTITY["email"])
+    git(dest, "add", "-A")
+    git(dest, "commit", "-q", "-m", "acme-ticket-router 0.3.0", date=BASE_DATE)
+    return git(dest, "rev-parse", "HEAD").strip()

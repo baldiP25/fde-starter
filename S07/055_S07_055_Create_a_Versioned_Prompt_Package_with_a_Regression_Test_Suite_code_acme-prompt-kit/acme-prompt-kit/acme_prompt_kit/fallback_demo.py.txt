@@ -1,0 +1,57 @@
+"""Fallback chain with LABELLED fault injection (Section 7 Video 7). All calls are real.
+
+Scenarios, 10 requests each (5 easy golden cases × 2):
+  normal         no faults: gpt-oss-20b serves
+  primary_slow   FAULT: primary timeout set to 0.05 s (+1 retry) -> real timeouts -> nemotron serves
+  primary_error  FAULT: primary model id misspelt -> real HTTP 404 (not retried) -> nemotron serves
+  both_down      FAULT: both hops get a 0.05 s timeout -> degraded safe answer
+
+    python -m acme_prompt_kit.fallback_demo        # writes runs/fallback_demo.jsonl
+"""
+from __future__ import annotations
+
+import json
+import statistics as st
+
+from . import router
+from .checks import passed
+from .config import ROOT
+from .render import case_documents, load_golden
+
+SCENARIOS = {
+    "normal": {},
+    "primary_slow": {"primary": {"timeout_s": 0.05}},
+    "primary_error": {"primary": {"model": "openai/gpt-oss-20b-typo"}},
+    "both_down": {"primary": {"timeout_s": 0.05}, "fallback": {"timeout_s": 0.05}},
+}
+
+
+def main() -> None:
+    g = load_golden("answer_with_citations")
+    cases = [c for c in g["cases"] if c["id"] in ("lena", "notice", "marco", "bob", "alice")]
+    recs = []
+    for name, faults in SCENARIOS.items():
+        print(f"=== {name}  faults (SIMULATED)={json.dumps(faults)}")
+        for rep in range(2):
+            for c in cases:
+                values = dict(question=c["question"], documents=case_documents(g, c), today=g["today"])
+                rec = router.answer("answer_with_citations", values, faults=faults,
+                                    log=lambda line: print("  " + line) if rep == 0 else None)
+                ok, why = passed(c, rec["raw"])
+                recs.append(dict(scenario=name, case=c["id"], rep=rep, served_by=rec["served_by"], model=rec["model"],
+                                 path=rec["path"], latency_ms=rec["latency_ms"], passed=ok, failed=why, raw=rec["raw"]))
+    (ROOT / "runs").mkdir(exist_ok=True)
+    (ROOT / "runs" / "fallback_demo.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    print()
+    for name in SCENARIOS:
+        rs = [r for r in recs if r["scenario"] == name]
+        served = {k: sum(r["served_by"] == k for r in rs) for k in ("primary", "fallback", "degraded")}
+        lat = [r["latency_ms"] for r in rs]
+        top = max(served, key=served.get)
+        print(f"{name:14} {served[top]}/{len(rs)} {top:8}  checks passed {sum(r['passed'] for r in rs)}/{len(rs)}  "
+              f"p50 {st.median(lat):.0f} ms  max {max(lat)} ms")
+    print("degraded reply:", next((r["raw"] for r in recs if r["served_by"] == "degraded"), None))
+
+
+if __name__ == "__main__":
+    main()

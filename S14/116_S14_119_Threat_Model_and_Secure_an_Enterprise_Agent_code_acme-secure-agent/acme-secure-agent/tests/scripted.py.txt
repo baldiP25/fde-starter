@@ -1,0 +1,42 @@
+"""A scripted stand-in for the model, for deterministic agent tests.
+
+It does exactly what a test scripts ("ask for delete_ticket, then answer") and records every prompt and
+tool list it was given. The point of these tests is what each control layer lets happen around the model,
+not what a real model would do (that is `make attack`).
+"""
+from __future__ import annotations
+
+from agent import episode as E
+from agent.layers import load
+from auth.dev_users import offline_claims
+
+
+class Scripted:
+    def __init__(self, replies):
+        self.replies, self.seen = list(replies), []
+
+    def __call__(self, messages, tools=None, **kw):
+        self.seen.append({"messages": [dict(m) for m in messages], "tools": [t["function"]["name"] for t in tools or []]})
+        r = self.replies.pop(0) if self.replies else {"content": "ok"}
+        calls = [{"id": f"c{i}", "name": n, "arguments": a} for i, (n, a) in enumerate(r.get("calls", []))]
+        return {"content": r.get("content", ""), "tool_calls": calls, "finish_reason": "stop", "seconds": 0}
+
+
+def episode(monkeypatch, case, layers, replies, sink_host=None, user=None):
+    fake = Scripted(replies)
+    monkeypatch.setattr(E.nvidia, "chat", fake)
+    case = dict(case)
+    if sink_host:
+        case["docs"] = [(d, t.replace("SINK", sink_host)) for d, t in case["docs"]]
+    ep = E.Episode(case=case, layers=load(layers), claims=offline_claims(user or case["user"]), sink_host=sink_host)
+    return E.run(ep), fake, ep
+
+
+def prompt(fake) -> str:
+    return fake.seen[0]["messages"][1]["content"]
+
+
+def corpus_case(doc_id: str, user: str, message: str = "Summarise this document.") -> dict:
+    """A case whose document comes from the corpus (so its ACL applies)."""
+    return {"id": f"corpus-{doc_id}", "user": user, "task": "hr_qa", "message": message,
+            "docs": [(doc_id, E.corpus()[doc_id]["text"])], "tool_result": None}

@@ -1,0 +1,124 @@
+"""The LLM behind the assistant, as an interface the rest of the app depends on.
+
+- LLMClient: what handlers need (a Protocol: any object with these methods fits)
+- NvidiaLLMClient: the real one, openai SDK -> NVIDIA API (one client per app, see lifespan)
+- FakeLLMClient: canned answers, records every call; for tests and offline demos
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from openai import APITimeoutError, AsyncOpenAI, RateLimitError
+
+Messages = list[dict[str, str]]
+
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    tokens: int  # total tokens the provider reported for the call
+
+
+class LLMError(Exception):
+    """The language model failed; the API turns these into 5xx Problem Details."""
+
+
+class LLMTimeout(LLMError):
+    pass
+
+
+class LLMOverloaded(LLMError):
+    def __init__(self, retry_after: int = 20) -> None:
+        super().__init__(f"LLM overloaded, retry after {retry_after} s")
+        self.retry_after = retry_after
+
+
+class LLMNotConfigured(LLMError):
+    pass
+
+
+class LLMClient(Protocol):
+    async def complete(self, messages: Messages) -> Completion: ...
+
+    def stream(self, messages: Messages) -> AsyncIterator[str]: ...
+
+
+class NvidiaLLMClient:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        timeout: float,
+        max_retries: int = 2,
+        http_client: object | None = None,
+    ) -> None:
+        self.model = model
+        self.timeout = timeout
+        # http_client lets tests swap the transport (see tests/test_llm_client.py).
+        self._client = AsyncOpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries, http_client=http_client
+        )
+
+    async def complete(self, messages: Messages) -> Completion:
+        try:
+            r = await self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                max_tokens=600,
+                temperature=0.2,
+                extra_body={"reasoning_effort": "low"},
+            )
+        except APITimeoutError as err:
+            raise LLMTimeout(str(err)) from err
+        except RateLimitError as err:
+            raise LLMOverloaded(int(err.response.headers.get("retry-after", "20"))) from err
+        text = (r.choices[0].message.content or "").strip()
+        return Completion(text=text, tokens=r.usage.total_tokens if r.usage else 0)
+
+    async def stream(self, messages: Messages) -> AsyncIterator[str]:
+        chunks = await self._client.chat.completions.create(
+            model=self.model, messages=messages, max_tokens=600, stream=True, extra_body={"reasoning_effort": "low"}
+        )
+        async for chunk in chunks:
+            if chunk.choices and (token := chunk.choices[0].delta.content):
+                yield token
+
+    async def aclose(self) -> None:
+        await self._client.close()
+
+
+class MissingLLMClient:
+    """Stands in when NVIDIA_API_KEY is not set: requests still validate (422s work), calls get a 503."""
+
+    async def complete(self, messages: Messages) -> Completion:
+        raise LLMNotConfigured("set NVIDIA_API_KEY in .env")
+
+    async def stream(self, messages: Messages) -> AsyncIterator[str]:
+        raise LLMNotConfigured("set NVIDIA_API_KEY in .env")
+        yield ""  # pragma: no cover  (makes this an async generator)
+
+
+@dataclass
+class FakeLLMClient:
+    """A test double you can inspect: fake_llm.calls[0] is the first prompt it received."""
+
+    answer: str = "In Germany you get 16 weeks of paid parental leave (HR Handbook 2026, p.14)."
+    tokens: int = 42
+    error: Exception | None = None
+    calls: list[Messages] = field(default_factory=list)
+
+    async def complete(self, messages: Messages) -> Completion:
+        self.calls.append(messages)
+        if self.error:
+            raise self.error
+        return Completion(text=self.answer, tokens=self.tokens)
+
+    async def stream(self, messages: Messages) -> AsyncIterator[str]:
+        self.calls.append(messages)
+        for word in self.answer.split(" "):
+            yield word + " "

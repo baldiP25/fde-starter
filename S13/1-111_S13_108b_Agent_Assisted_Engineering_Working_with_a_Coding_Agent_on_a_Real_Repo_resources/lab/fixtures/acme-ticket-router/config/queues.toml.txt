@@ -1,0 +1,19 @@
+# Owned by support-ops. Changes go through the ops change process, never through a feature branch.
+# Synthetic training data.
+
+[queues.payments-oncall]
+sla_hours = 1
+owner = "payments"
+
+[queues.priority]
+sla_hours = 4
+owner = "support-tier2"
+
+[queues.general]
+sla_hours = 24
+owner = "support-tier1"
+
+# Provisioned by ops on 2026-10-20 for the Berlin team; no routing uses it yet.
+[queues.general-de]
+sla_hours = 24
+owner = "support-tier1-berlin"

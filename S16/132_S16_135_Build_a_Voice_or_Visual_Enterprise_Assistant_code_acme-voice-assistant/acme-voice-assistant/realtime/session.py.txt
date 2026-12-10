@@ -1,0 +1,412 @@
+"""A realtime voice session: one long-lived WebSocket per session, JSON text frames both ways.
+Audio is 16 kHz 16-bit mono PCM, base64, ~20 ms per audio.append (from a microphone, or from a file).
+
+client -> server
+  session.start   {session_id, config: {vad, silence_ms, mode, tts}}    (same id again = resume)
+  audio.append    {audio}
+  turn.end        {}            push-to-talk: the user released the button
+  response.cancel {played_s}   stop: the client stopped playback after played_s seconds of this reply
+server -> client
+  session.created | session.resumed {session_id, history_turns}
+  vad.speech_started {audio_t}
+  transcript.partial {text}            Whisper on the audio so far, every ~0.8 s of speech
+  turn.end {audio_t}                   silence endpointing fired
+  transcript.final {text, asr_ms}
+  response.text.delta {text}
+  response.sentence {index, text}      a sentence handed to TTS
+  response.audio {index, audio}        PCM chunks, <= 100 ms each
+  response.done {timings_ms, text}
+  barge_in {audio_t}                   the user started talking over the reply: stop playback now
+  error {message}
+
+Per turn: VAD endpoint -> ASR final -> LLM tokens (streamed) -> sentence chunker -> TTS per sentence -> audio.
+mode "batch" waits for each stage to finish (whole reply, then one TTS call) for comparison.
+A later turn.end cancels a reply that is still in flight.
+
+Barge-in (realtime/bargein.py): while a reply is being played, every incoming 20 ms frame goes to a detector
+(webrtcvad + energy floor, 3 of the last 4 frames). When it fires: barge_in to the client (which stops playback
+at once and answers response.cancel {played_s}), the LLM stream is closed and queued TTS sentences are dropped.
+The assistant's history message becomes the words that were actually played plus "[interrupted by the user]".
+Logged: speech_onset, detected, llm_cancelled, playback_stopped.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from realtime.bargein import Detector, estimate_word_times, truncated_message
+from realtime.chunker import SentenceChunker
+from realtime.latency import TurnClock, line
+from realtime.vad import SR, Endpointer, make_vad
+
+SESSIONS: dict[str, dict] = {}       # session_id -> {"history": [...]}; survives a dropped connection
+_ASR_LOCKS: dict = {}                # one local Whisper at a time (one lock per event loop)
+
+
+def asr_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if loop not in _ASR_LOCKS:
+        _ASR_LOCKS[loop] = asyncio.Lock()
+    return _ASR_LOCKS[loop]
+AUDIO_CHUNK = SR // 10               # 100 ms
+
+
+@dataclass
+class Deps:
+    """What a session needs; tests pass fakes."""
+    transcribe: Callable[[np.ndarray], dict]               # -> {"text", "seconds"}
+    respond: Callable[[str, list], object]                 # -> iterator of ("content" | "reasoning", text)
+    tts: Callable[[], object]                              # -> engine with synthesize_stream(text)
+    log: Callable[[str], None] = print
+    on_turn: Callable[[dict], None] = lambda rec: None     # finished-turn record (latency log)
+    extra: dict = field(default_factory=dict)
+
+
+def b64(x: np.ndarray) -> str:
+    return base64.b64encode(np.asarray(x, dtype=np.int16).tobytes()).decode()
+
+
+class Session:
+    def __init__(self, send: Callable[[dict], Awaitable[None]], sid: str, cfg: dict, deps: Deps):
+        self._send, self.sid, self.cfg, self.deps = send, sid, cfg, deps
+        self.state = SESSIONS.setdefault(sid, {"history": [], "turns": 0})
+        kind = cfg.get("vad", "silero")
+        vkw = {"aggressiveness": 2} if kind == "webrtcvad" else {"threshold": 0.5}
+        self.ep = Endpointer(make_vad(kind, **vkw), silence_ms=int(cfg.get("silence_ms", 800)))
+        self.audio: list[np.ndarray] = []
+        self.samples = 0
+        self.turn_from: int | None = None
+        self.next_partial: float | None = None
+        self.partial_busy = False
+        self.task: asyncio.Task | None = None
+        self.detector = Detector(**cfg.get("bargein", {}))
+        self.det_buf = np.zeros(0, np.int16)
+        self.playing: dict | None = None      # the reply being played: timeline of sentences, samples sent
+        self.barge: dict | None = None
+
+    async def send(self, typ: str, **kw) -> None:
+        await self._send({"type": typ, **kw})
+
+    def turn_audio(self) -> np.ndarray:
+        x = np.concatenate(self.audio) if self.audio else np.zeros(0, np.int16)
+        return x[self.turn_from or 0:]
+
+    # -------------------------------------------------------------- audio in
+    async def on_audio(self, pcm: np.ndarray) -> None:
+        self.audio.append(pcm)
+        self.samples += len(pcm)
+        if self.is_playing() and self.cfg.get("barge_in", True):
+            self.det_buf = np.concatenate([self.det_buf, pcm])
+            while len(self.det_buf) >= 320:
+                fr, self.det_buf = self.det_buf[:320], self.det_buf[320:]
+                if self.detector.push(fr.astype(np.float32) / 32768) and self.playing:
+                    await self.barge_in(self.ep.t + (len(pcm) - len(self.det_buf)) / SR - 0.08)
+                    break
+        for ev, t in self.ep.feed(pcm):
+            if ev == "speech_started":
+                self.turn_from = max(0, int((t - self.ep.min_speech_ms / 1000 - 0.3) * SR))   # 300 ms pre-roll
+                self.next_partial = t + 0.8
+                await self.send("vad.speech_started", audio_t=round(t, 3))
+                await self.on_speech_started(t)
+            elif ev == "turn_end":
+                await self.end_turn(t, endpoint_ms=(t - (self.ep.last_speech_t or t)) * 1000)
+        if self.ep.in_turn and self.next_partial and self.ep.t >= self.next_partial and not self.partial_busy:
+            self.next_partial = self.ep.t + 0.8
+            self.partial_busy = True
+            asyncio.create_task(self.partial(self.turn_audio()))
+
+    async def on_speech_started(self, t: float) -> None:
+        """Hook: barge-in detection lives here in later versions."""
+
+    async def end_turn(self, t: float, endpoint_ms: float) -> None:
+        await self.send("turn.end", audio_t=round(t, 3))
+        audio = self.turn_audio()
+        if self.task and not self.task.done():
+            self.task.cancel()
+        self.state["turns"] += 1
+        clock = TurnClock(self.state["turns"], endpoint_ms)
+        self.task = asyncio.create_task(self.respond(audio, clock))
+
+    async def push_to_talk_end(self) -> None:
+        if self.turn_from is None:
+            return
+        self.ep.in_turn = False
+        await self.end_turn(self.ep.t, endpoint_ms=0.0)
+
+    async def partial(self, audio: np.ndarray) -> None:
+        try:
+            async with asr_lock():
+                r = await asyncio.to_thread(self.deps.transcribe, audio)
+            if self.ep.in_turn and r["text"]:
+                await self.send("transcript.partial", text=r["text"])
+        finally:
+            self.partial_busy = False
+
+    # -------------------------------------------------------------- one turn
+    async def respond(self, audio: np.ndarray, clock: TurnClock) -> None:
+        reply = ""
+        try:
+            timeout = float(self.deps.extra.get("asr_timeout_s", 10.0))
+            async def final_asr():
+                async with asr_lock():
+                    return await asyncio.to_thread(self.deps.transcribe, audio)
+
+            try:
+                r = await asyncio.wait_for(final_asr(), timeout)      # waiting for the ASR counts too
+            except asyncio.TimeoutError:
+                clock.mark("asr")
+                await self.send("transcript.final", text="", asr_ms=round(timeout * 1000), timeout=True)
+                self.deps.log(f"turn {clock.turn} ASR timed out after {timeout:.1f} s: asking again instead of guessing")
+                self.playing = {"timeline": [], "sent": 0, "t_first": None, "user_text": ""}
+                reply = await self.speak_reply(iter([("content", "Sorry, I didn't catch that. Could you say it again?")]),
+                                               clock)
+                clock.mark("done")
+                await self.send("response.done", timings_ms=clock.as_dict(), text=reply, note="asr timeout")
+                self.deps.on_turn({"session": self.sid, "transcript": None, "reply": reply, "asr_timeout": True,
+                                   **clock.as_dict(), "tts_engine": getattr(self.tts_engine, "name", "?"),
+                                   "ts": round(time.time(), 3), **self.turn_extra()})
+                return
+            clock.mark("asr")
+            text = r["text"].strip()
+            await self.send("transcript.final", text=text, asr_ms=round(r.get("seconds", 0) * 1000))
+            self.deps.log(f"turn {clock.turn} transcript.final {self.loggable(text)!r} (asr {r.get('seconds', 0) * 1000:.0f} ms)")
+            if len(text) < 2:
+                await self.send("response.done", timings_ms=clock.as_dict(), text="", note="empty transcript")
+                return
+            self.playing = {"timeline": [], "sent": 0, "t_first": None, "user_text": text}
+            self.barge = None
+            reply = await self.speak_reply(self.deps.respond(text, self.state["history"][-8:]), clock)
+            self.state["history"] += [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+            if self.playing:
+                self.playing["in_history"] = True     # still playing on the client: barge-in stays armed
+            clock.mark("done")
+            await self.send("response.done", timings_ms=clock.as_dict(), text=reply, transcript=text)
+            self.deps.log(line(clock.marks, clock.turn))
+            self.deps.on_turn({"session": self.sid, "transcript": self.loggable(text), "reply": self.loggable(reply),
+                               **clock.as_dict(), "tts_engine": getattr(self.tts_engine, "name", "?"),
+                               "ts": round(time.time(), 3), **self.turn_extra()})
+        except asyncio.CancelledError:
+            self.deps.log(f"turn {clock.turn} cancelled")
+            try:
+                await self.send("response.done", timings_ms=clock.as_dict(), text=reply, note="cancelled")
+            except Exception:  # noqa: BLE001  (the socket may already be gone)
+                pass
+            raise
+
+    def loggable(self, text: str) -> str:
+        """Hook: what may be written to logs (the app redacts PII here)."""
+        return text
+
+    def turn_extra(self) -> dict:
+        return {}
+
+    async def speak_reply(self, stream, clock: TurnClock) -> str:
+        """LLM stream (worker thread) -> sentences -> TTS -> response.audio. Returns the reply text."""
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+
+        def pump():
+            try:
+                for kind, tok in stream:
+                    loop.call_soon_threadsafe(q.put_nowait, (kind, tok))
+            except Exception as e:  # noqa: BLE001 (sent to the client, not swallowed)
+                loop.call_soon_threadsafe(q.put_nowait, ("error", f"{type(e).__name__}: {e}"))
+            loop.call_soon_threadsafe(q.put_nowait, ("done", ""))
+
+        pump_task = asyncio.create_task(asyncio.to_thread(pump))
+        sentences: asyncio.Queue = asyncio.Queue()
+        self.tts_engine = self.deps.tts()
+        tts_task = asyncio.create_task(self.tts_worker(sentences, clock))
+        streaming = self.cfg.get("mode", "stream") == "stream"
+        chunker, reply, idx = SentenceChunker(), "", 0
+        try:
+            while True:
+                kind, tok = await q.get()
+                if kind == "content":
+                    clock.mark("llm")
+                    reply += tok
+                    await self.send("response.text.delta", text=tok)
+                    if streaming:
+                        for s in chunker.push(tok):
+                            clock.mark("sentence")
+                            await self.send("response.sentence", index=idx, text=s)
+                            sentences.put_nowait((idx, s))
+                            idx += 1
+                elif kind == "error":
+                    await self.send("error", message="LLM: " + tok[:200])
+                elif kind == "event":                 # tool calls, cards, confirmations from the agent
+                    await self._send(tok)
+                elif kind == "mark":
+                    clock.mark(tok)
+                elif kind == "hold":                  # a holding phrase: played now, before the answer
+                    sentences.put_nowait((-1, tok))
+                elif kind == "done":
+                    break
+            for s in (chunker.flush() if streaming else [reply.strip()]):
+                if s:
+                    clock.mark("sentence")
+                    await self.send("response.sentence", index=idx, text=s)
+                    sentences.put_nowait((idx, s))
+                    idx += 1
+            sentences.put_nowait(None)
+            await tts_task
+            return reply
+        finally:
+            for t in (tts_task, pump_task):
+                if not t.done():
+                    t.cancel()
+
+    async def tts_worker(self, sentences: asyncio.Queue, clock: TurnClock) -> None:
+        while (item := await sentences.get()) is not None:
+            idx, text = item
+            for _attempt in range(2):
+                err = await self.speak_sentence(idx, text, clock)
+                if err is None:
+                    break
+                fb = self.deps.extra.get("tts_fallback")
+                if fb is None or getattr(self.tts_engine, "name", "") == "fallback-none":
+                    await self.send("error", message=f"TTS: {err}")
+                    break
+                old = getattr(self.tts_engine, "name", "?")
+                self.tts_engine = fb()
+                await self.send("tts.fallback", **{"from": old, "to": self.tts_engine.name, "reason": str(err)[:160]})
+                self.deps.log(f"TTS {old} failed ({str(err)[:80]}): falling back to {self.tts_engine.name}; captions continue")
+
+    async def speak_sentence(self, idx: int, text: str, clock: TurnClock) -> Exception | None:
+        """Synthesise one sentence and send it. Returns the engine's exception if it failed before any audio."""
+        from speech.tts import normalize_for_speech
+
+        loop = asyncio.get_running_loop()
+        aq: asyncio.Queue = asyncio.Queue()
+        eng = self.tts_engine
+        holding = self.deps.extra.get("holding")
+
+        def pull():
+            try:
+                if idx == -1 and holding is not None:
+                    loop.call_soon_threadsafe(aq.put_nowait, holding.get(eng, text))
+                else:
+                    for ch in eng.synthesize_stream(normalize_for_speech(text, eng.name)):
+                        loop.call_soon_threadsafe(aq.put_nowait, ch)
+            except Exception as e:  # noqa: BLE001
+                loop.call_soon_threadsafe(aq.put_nowait, e)
+            loop.call_soon_threadsafe(aq.put_nowait, None)
+
+        th = asyncio.create_task(asyncio.to_thread(pull))
+        play = self.playing
+        seg, err = None, None
+        while (ch := await aq.get()) is not None:
+            if isinstance(ch, Exception):
+                err = ch
+                continue
+            for i in range(0, len(ch), AUDIO_CHUNK):
+                part = ch[i:i + AUDIO_CHUNK]
+                clock.mark("tts" if idx >= 0 else "hold")
+                if play is not None:
+                    if seg is None:
+                        seg = {"text": text, "start": play["sent"] / SR, "end": play["sent"] / SR}
+                        play["timeline"].append(seg)
+                        play["t_first"] = play["t_first"] or time.perf_counter()
+                    play["sent"] += len(part)
+                    seg["end"] = play["sent"] / SR
+                await self.send("response.audio", index=idx, audio=b64(part))
+        await th
+        return err if (err is not None and seg is None) else None
+
+    async def cancel(self, played_s: float | None = None) -> None:
+        """response.cancel from the client (after barge_in, or a stop button): stop the reply, truncate history."""
+        now = time.perf_counter()
+        if self.barge and played_s is not None and "playback_stopped_ms" not in self.barge:
+            self.barge["playback_stopped_ms"] = round((now - self.barge["t_detect"]) * 1000)
+        if self.task and not self.task.done():
+            self.task.cancel()
+        if played_s is not None:
+            self.truncate(played_s)
+
+    def is_playing(self) -> bool:
+        p = self.playing
+        if not p or p["sent"] == 0 or not p.get("t_first"):
+            return False
+        if p.get("in_history") and time.perf_counter() > p["t_first"] + p["sent"] / SR + 0.3:
+            self.playing = None                  # the client has finished playing this reply
+            return False
+        return True
+
+    async def barge_in(self, onset_audio_t: float) -> None:
+        t = time.perf_counter()
+        play = self.playing
+        self.playing = None
+        self.detector.hist.clear()
+        self.barge = {"speech_onset_audio_t": round(onset_audio_t, 2), "t_detect": t,
+                      "detected_after_onset_ms": round((self.ep.t - onset_audio_t) * 1000), "play": play}
+        await self.send("barge_in", audio_t=round(onset_audio_t, 3))
+        if self.task and not self.task.done():
+            self.task.cancel()                  # closes the LLM stream and drops queued TTS sentences
+        self.barge["llm_cancelled_ms"] = round((time.perf_counter() - t) * 1000)
+        self.deps.log(f"barge-in: speech onset at audio {onset_audio_t:.2f} s, detected "
+                      f"+{self.barge['detected_after_onset_ms']} ms, LLM + TTS cancelled +{self.barge['llm_cancelled_ms']} ms")
+        asyncio.get_running_loop().call_later(1.0, self._truncate_fallback)
+
+    def _truncate_fallback(self) -> None:
+        """No playback report from the client within 1 s: estimate what was played from the server's side."""
+        b = self.barge
+        if b and "heard" not in b and b.get("play"):
+            p = b["play"]
+            est = min(p["sent"] / SR, time.perf_counter() - p["t_first"]) if p.get("t_first") else 0.0
+            self.truncate(est, source="server estimate")
+
+    def truncate(self, played_s: float, source: str = "client") -> None:
+        b = self.barge or {}
+        p = b.get("play") or self.playing
+        if not p or "heard" in b:
+            return
+        words = estimate_word_times([(x["text"], x["start"], x["end"]) for x in p["timeline"]])
+        msg = truncated_message(words, played_s)
+        b.update({"heard": msg, "played_s": round(played_s, 2), "words_total": len(words), "played_source": source})
+        self.barge = b
+        hist = self.state["history"]
+        if p.get("in_history") and hist and hist[-1]["role"] == "assistant":
+            hist[-1] = {"role": "assistant", "content": msg}
+        elif p.get("user_text"):
+            hist += [{"role": "user", "content": p["user_text"]}, {"role": "assistant", "content": msg}]
+        heard_n = len(msg.split()) - 4
+        self.deps.log(f"truncate-to-played: {played_s:.2f} s played ({source}); history keeps {max(0, heard_n)} of "
+                      f"{len(words)} words + [interrupted by the user]")
+        self.deps.on_turn({"session": self.sid, "event": "barge_in", **{k: v for k, v in b.items()
+                                                                       if k not in ("play", "t_detect")}})
+
+
+async def run(ws_recv: Callable[[], Awaitable[str]], ws_send: Callable[[dict], Awaitable[None]], deps: Deps,
+              session_factory=Session) -> None:
+    """Drive one connection: ws_recv returns the next text frame; raises when the socket closes."""
+    sess: Session | None = None
+    try:
+        while True:
+            msg = json.loads(await ws_recv())
+            typ = msg.get("type")
+            if typ == "session.start":
+                sid = msg["session_id"]
+                resumed = sid in SESSIONS
+                sess = session_factory(ws_send, sid, msg.get("config", {}), deps)
+                await sess.send("session.resumed" if resumed else "session.created", session_id=sid,
+                                history_turns=len(sess.state["history"]) // 2)
+                deps.log(f"session {'resumed' if resumed else 'created'} {sid}")
+            elif sess is None:
+                await ws_send({"type": "error", "message": "send session.start first"})
+            elif typ == "audio.append":
+                await sess.on_audio(np.frombuffer(base64.b64decode(msg["audio"]), dtype=np.int16))
+            elif typ == "turn.end":
+                await sess.push_to_talk_end()
+            elif typ == "response.cancel":
+                await sess.cancel(msg.get("played_s"))
+            else:
+                await sess.handle(msg) if hasattr(sess, "handle") else None
+    finally:
+        if sess:
+            await sess.cancel()

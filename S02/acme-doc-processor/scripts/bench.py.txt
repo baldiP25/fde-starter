@@ -1,0 +1,92 @@
+"""Benchmark the CPU stage (hash_and_extract) four ways, on THIS machine.
+
+    python scripts/bench.py                 # 40 files x 32 repeats, 4 workers
+    python scripts/bench.py --repeat 4 --workers 8
+
+sequential        one call after another
+threads           ThreadPoolExecutor: the GIL lets one thread run Python at a time
+processes         ProcessPoolExecutor: separate interpreters, real parallelism
+async+processes   what the pipeline does: the event loop awaits run_in_executor(process pool)
+
+Pool start-up is included in the times (you pay it in real runs too). No network calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import platform
+import sys
+import time
+from collections.abc import Callable
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from acme_docs.cpu import hash_and_extract  # noqa: E402
+from acme_docs.errors import DocumentError  # noqa: E402
+from acme_docs.loader import iter_files  # noqa: E402
+from acme_docs.models import Department  # noqa: E402
+
+Job = tuple[Path, Path, Department]
+
+
+def work(job: Job) -> int:
+    """One CPU-stage call; returns bytes processed (0 for a quarantined file)."""
+    try:
+        return hash_and_extract(*job).size
+    except DocumentError:
+        return 0
+
+
+def sequential(jobs: list[Job], workers: int) -> int:
+    return sum(work(j) for j in jobs)
+
+
+def pooled(kind: type[Executor]) -> Callable[[list[Job], int], int]:
+    def run(jobs: list[Job], workers: int) -> int:
+        with kind(max_workers=workers) as pool:
+            return sum(pool.map(work, jobs, chunksize=4) if kind is ProcessPoolExecutor else pool.map(work, jobs))
+    return run
+
+
+def async_processes(jobs: list[Job], workers: int) -> int:
+    async def main() -> int:
+        loop = asyncio.get_running_loop()
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            sizes = await asyncio.gather(*(loop.run_in_executor(pool, work, j) for j in jobs))
+        return sum(sizes)
+    return asyncio.run(main())
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--input", type=Path, default=ROOT / "data" / "inbox")
+    ap.add_argument("--repeat", type=int, default=32)
+    ap.add_argument("--workers", type=int, default=4)
+    args = ap.parse_args()
+    files = list(iter_files(args.input))
+    if not files:
+        sys.exit(f"no files in {args.input}: run `make corpus` first")
+    jobs: list[Job] = [(args.input, f.path, f.department) for f in files] * args.repeat
+    mb = sum(f.size for f in files) * args.repeat / 1e6
+    print(f"CPU stage: hash_and_extract on {len(files)} files x {args.repeat} = {len(jobs)} calls ({mb:.0f} MB)")
+    print(f"Python {platform.python_version()} · {platform.system()} {platform.machine()} · "
+          f"{os.cpu_count()} CPUs · {args.workers} workers · measured on this machine\n")
+    modes = [("sequential", sequential), ("threads", pooled(ThreadPoolExecutor)),
+             ("processes", pooled(ProcessPoolExecutor)), ("async+processes", async_processes)]
+    print(f"{'mode':<17}{'wall':>9}{'speed-up':>10}")
+    base = None
+    for name, fn in modes:
+        t0 = time.perf_counter()
+        fn(jobs, args.workers)
+        wall = time.perf_counter() - t0
+        base = base or wall
+        print(f"{name:<17}{wall:>8.2f}s{base / wall:>9.1f}x", flush=True)
+
+
+if __name__ == "__main__":
+    main()

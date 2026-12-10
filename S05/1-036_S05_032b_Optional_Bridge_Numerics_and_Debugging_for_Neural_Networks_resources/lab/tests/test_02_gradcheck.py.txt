@@ -1,0 +1,108 @@
+"""TODO 5-7: numerical_grad, rel_error, grad_check, and the planted backward bug."""
+
+import numpy as np
+import pytest
+
+from conftest import mod
+
+G, M, L = mod("gradcheck"), mod("model"), mod("leakage")
+LAM, K = 1e-3, 4
+
+
+@pytest.fixture(scope="module")
+def batch(router):
+    X, y, g = router
+    tr, _ = L.group_split(g, 0.25, 0)
+    Xtr = L.Standardizer().fit(X[tr]).transform(X[tr])
+    return Xtr[:64], y[tr][:64]
+
+
+def cube(x):
+    return float(np.sum(x ** 3))
+
+
+# ---------------------------------------------------------------- numerical_grad (TODO 5)
+def test_central_difference_is_second_order_accurate():
+    x = np.array([0.5, -1.2, 2.0])
+    num = G.numerical_grad(cube, x.copy(), eps=1e-4, method="central")
+    assert np.allclose(num, 3 * x ** 2, rtol=0, atol=1e-7)          # error ~ h^2 = 1e-8
+
+
+def test_forward_difference_is_only_first_order():
+    x = np.array([0.5, -1.2, 2.0])
+    fwd = G.numerical_grad(cube, x.copy(), eps=1e-4, method="forward")
+    cen = G.numerical_grad(cube, x.copy(), eps=1e-4, method="central")
+    assert np.max(np.abs(fwd - 3 * x ** 2)) > 100 * np.max(np.abs(cen - 3 * x ** 2))
+
+
+def test_numerical_grad_leaves_x_unchanged():
+    x = np.array([0.1, 0.2, 0.3])
+    G.numerical_grad(cube, x, eps=1e-3)
+    assert x.tolist() == [0.1, 0.2, 0.3]
+
+
+def test_numerical_grad_rejects_unknown_method():
+    with pytest.raises(ValueError):
+        G.numerical_grad(cube, np.ones(2), method="backward-ish")
+
+
+# ---------------------------------------------------------------- rel_error (TODO 6)
+def test_rel_error_basics():
+    assert G.rel_error(0.0, 0.0) == 0.0
+    assert G.rel_error(1.0, 1.01) == pytest.approx(0.01 / 1.01)
+
+
+def test_rel_error_is_scale_free():
+    assert G.rel_error(1e-5, 1.01e-5) == pytest.approx(G.rel_error(1e3, 1.01e3))
+
+
+def test_rel_error_floor_keeps_two_tiny_numbers_from_looking_wrong():
+    assert G.rel_error(1e-13, 0.0) < 1e-4
+
+
+def test_rel_error_is_elementwise():
+    assert G.rel_error(np.array([1.0, 2.0]), np.array([1.0, 1.0])).shape == (2,)
+
+
+# ---------------------------------------------------------------- grad_check (TODO 7) on the router model
+def _check(batch, backward, theta=None, **kw):
+    Xb, yb = batch
+    theta = M.init_params(Xb.shape[1], K, seed=0) if theta is None else theta
+    _, g = backward(theta, Xb, yb, K, LAM)
+    return G.grad_check(lambda t: M.loss(t, Xb, yb, K, LAM), theta.copy(), g, **kw)
+
+
+def test_correct_backward_passes_with_the_defaults(batch):
+    r = _check(batch, M.loss_and_grad)
+    assert r.passed and r.max_rel_error < 1e-6 and r.n_checked == 16 * 4 + 4
+
+
+def test_planted_bug_is_caught_with_the_defaults(batch):
+    r = _check(batch, M.loss_and_grad_planted_bug)
+    assert not r.passed and r.max_rel_error > 1e-4
+    assert r.worst_index < 16 * 4                          # the bug lives in W, not in b
+
+
+def test_planted_bug_is_caught_at_a_trained_point_too(batch):
+    Xb, yb = batch
+    theta = M.init_params(Xb.shape[1], K, seed=3, scale=0.5)
+    assert not _check(batch, M.loss_and_grad_planted_bug, theta=theta).passed
+    assert _check(batch, M.loss_and_grad, theta=theta).passed
+
+
+def test_tiny_gradients_need_relative_error():
+    # f = 1e-6 * sum(x^2): true gradient 2e-6 * x. A backward that forgets the 2 is off by 100 %,
+    # but only by ~1e-6 in absolute terms: an absolute tolerance of 1e-4 would wave it through.
+    f = lambda x: 1e-6 * float(np.sum(x ** 2))
+    x = np.array([0.3, -0.7, 1.1])
+    assert G.grad_check(f, x.copy(), 2e-6 * x).passed
+    assert not G.grad_check(f, x.copy(), 1e-6 * x).passed
+
+
+def test_grad_check_reports_the_worst_parameter():
+    f = lambda x: float(np.sum(x ** 2))
+    x = np.array([1.0, 2.0, 3.0])
+    wrong = 2 * x
+    wrong[1] *= 1.05
+    r = G.grad_check(f, x.copy(), wrong)
+    assert r.worst_index == 1 and not r.passed

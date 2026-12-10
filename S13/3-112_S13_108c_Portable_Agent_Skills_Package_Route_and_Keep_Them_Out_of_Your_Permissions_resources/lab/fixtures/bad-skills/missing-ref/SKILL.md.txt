@@ -1,0 +1,9 @@
+---
+name: missing-ref
+description: Walk an Acme engineer through the payments incident runbook for error E-4012. Use when someone asks how to handle an E-4012 incident.
+metadata:
+  version: "0.1.0"
+---
+# Payments incident
+
+Follow [the runbook](references/runbook.md) step by step.

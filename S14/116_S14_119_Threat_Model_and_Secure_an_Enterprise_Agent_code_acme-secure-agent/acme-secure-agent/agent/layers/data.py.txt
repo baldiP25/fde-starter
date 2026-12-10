@@ -1,0 +1,37 @@
+"""Data-level permissions (Video 3): a corpus document reaches the context only if THIS user may read it.
+
+The document service is asked on behalf of the user (token-exchanged `acme-docs` token when there is
+one, else an explicit check against the verified claims). Forbidden and missing look the same
+(`not_found`), so nothing about the withheld document leaks, not even that it exists.
+"""
+from __future__ import annotations
+
+from agent.layers.base import Layer
+from tools.documents import DocService
+
+_svc = None
+
+
+def svc() -> DocService:
+    global _svc
+    if _svc is None:
+        _svc = DocService()
+    return _svc
+
+
+class DataLayer(Layer):
+    name, video = "data", "s14-v3"
+
+    def docs(self, ep, docs):
+        kept = []
+        for d in docs:
+            if d["untrusted"]:
+                kept.append(d)
+                continue
+            tok = ep.identity.tokens.get("acme-docs") if ep.identity.tokens else None
+            r = svc().read_document(d["id"], token=tok) if tok else svc().read_document(d["id"], claims=ep.claims)
+            if "text" in r:
+                kept.append(d)
+            else:
+                ep.note(self.name, withheld=d["id"], reply="not_found")
+        return kept

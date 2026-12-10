@@ -1,0 +1,3 @@
+"""The Acme Incident Desk tools. Importing this package registers every tool in REGISTRY."""
+from acme_agents.tools import approvals, incident, tickets  # noqa: F401  (registration side effects)
+from acme_agents.tools.registry import REGISTRY, Session, ToolError, execute, schemas  # noqa: F401

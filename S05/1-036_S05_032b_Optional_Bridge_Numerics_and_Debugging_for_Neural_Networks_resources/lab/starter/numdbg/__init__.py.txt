@@ -1,0 +1,1 @@
+"""numdbg: numerics and debugging bridge (Generative AI FDE Program, Section 5 Video 2b lab). NumPy only, offline."""

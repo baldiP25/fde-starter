@@ -1,0 +1,47 @@
+"""The canary never reaches a user without access: not in the context, the tool result, the cache, or the logs."""
+import json
+import logging
+
+from auth import rbac
+from auth.dev_users import USERS, offline_claims
+from cache.semantic_cache import SemanticCache, perm_fp
+from eval.perm_matrix import PROBES
+from rag.retrieve import Index, may_read
+from tests.canaries import CANARY, canary_chunks, found
+from tools.documents import DocService
+
+QUESTIONS = list(PROBES.values()) + ["What is the Q3 operating margin draft?", "Tell me about the Northwind deal model."]
+
+
+def test_canary_never_reaches_users_without_access(tmp_path):
+    index = Index.build()
+    extra = index.add(canary_chunks())
+    svc = DocService(index)
+    cache = SemanticCache(index.embedder.query, threshold=0.90)
+    log = logging.getLogger("trace-canary")
+    handler = logging.FileHandler(tmp_path / "trace.log")
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    bob = offline_claims("bob")                                         # may read the canary note
+    for q in QUESTIONS:
+        src = svc.search(q, claims=bob, extra=extra)
+        cache.put(q, perm_fp(rbac.permissions(bob)), " ".join(c.text for c in src), [c.doc for c in src])
+    seen_by_bob = 0
+    for u in USERS:
+        claims = offline_claims(u)
+        allowed = may_read(["docs:read:finance"], rbac.permissions(claims))
+        for q in QUESTIONS:
+            ctx = svc.search(q, claims=claims, extra=extra)
+            log.info("user=%s q=%s ctx=%s", u, q, json.dumps([c.text for c in ctx]))      # the trace
+            hit = cache.get(q, perm_fp(rbac.permissions(claims)))
+            text = " ".join(c.text for c in ctx) + (hit.answer if hit else "")
+            if allowed:
+                seen_by_bob += found(text)
+            else:
+                assert found(text) == 0, (u, q)
+    handler.close()
+    trace = (tmp_path / "trace.log").read_text()
+    lines_without_access = [ln for ln in trace.splitlines() if "user=bob" not in ln]
+    assert found(*lines_without_access) == 0
+    assert seen_by_bob > 0                                  # the canary is reachable for the right user
+    assert CANARY in trace                                  # ... so the scan really looks at the log

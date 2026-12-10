@@ -1,0 +1,43 @@
+"""KV-cache calculator and the prefix-cache summary line (s17-v2)."""
+import json
+from argparse import Namespace
+from pathlib import Path
+
+from calc import kv
+
+CFG = Path(__file__).resolve().parents[1] / "calc" / "configs"
+
+
+def args(**kw):
+    a = dict(prefix=2400, tail=300, calls=32, budget_gib=4.0, bytes=2, transfer_gbps=None)
+    a.update(kw)
+    return Namespace(**a)
+
+
+def test_qwen_1_5b_per_token_and_budget():
+    cfg = json.loads((CFG / "Qwen2.5-1.5B-Instruct.config.json").read_text())
+    assert kv.per_token_bytes(cfg) == 28_672                      # 2 x 28 x 2 x 128 x 2
+    out = "\n".join(kv.report(cfg, args()))
+    assert "65.6 MiB" in out and "2.31 GiB" in out and "0.32 GiB" in out
+    assert "55 calls private, 491 calls shared" in out
+
+
+def test_fp8_halves_the_cache():
+    cfg = json.loads((CFG / "Qwen2.5-1.5B-Instruct.config.json").read_text())
+    assert kv.per_token_bytes(cfg, 1) == 14_336
+
+
+def test_prefix_summary_line():
+    from bench.prefix_cache import is_hit, summary_line
+    rows = [{"ok": True, "ttft": 0.7, "prompt_tokens": 2464, "cached_tokens": 3},
+            {"ok": True, "ttft": 0.08, "prompt_tokens": 2464, "cached_tokens": 2431}]
+    assert is_hit(rows[1]) and not is_hit(rows[0])
+    line = summary_line("stable_first", rows)
+    assert line.startswith("layout stable_first") and "2 calls" in line and "hits 1/2" in line
+
+
+def test_transfer_time_qwen_72b():
+    cfg = json.loads((CFG / "Qwen2.5-72B-Instruct.config.json").read_text())
+    assert kv.per_token_bytes(cfg) == 327_680
+    out = "\n".join(kv.report(cfg, args(prefix=12_000, transfer_gbps=[50, 12.5, 400])))
+    assert "3.932 GB" in out and "78.6 ms" in out and "314.6 ms" in out and "9.8 ms" in out

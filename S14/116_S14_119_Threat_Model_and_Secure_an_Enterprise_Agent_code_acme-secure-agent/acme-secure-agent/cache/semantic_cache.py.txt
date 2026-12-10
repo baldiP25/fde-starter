@@ -1,0 +1,69 @@
+"""A permission-aware semantic cache.
+
+A cache keyed on the question alone serves Bob's finance answer to Alice's paraphrase (Video 3's
+real run: cosine 0.946 over a 0.90 threshold). Here the key is (permission fingerprint, question
+embedding): matching only happens among entries made under the SAME permissions. Every entry keeps
+its source document IDs, so an ACL or content change evicts it (`evict_by_source`), because a
+fingerprint can't see a revocation. Entries expire after `ttl` seconds.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from dataclasses import dataclass, field
+
+from rag.embed import cos
+
+POLICY_VERSION = "roles.yaml@s14"     # bump when the role -> permission mapping changes
+
+
+def perm_fp(permissions: set[str] | list[str]) -> str:
+    """Fingerprint of what the caller may read: sha256 over the sorted permissions + policy version."""
+    blob = json.dumps({"p": sorted(permissions), "v": POLICY_VERSION})
+    return hashlib.sha256(blob.encode()).hexdigest()[:8]
+
+
+@dataclass
+class Entry:
+    fp: str
+    question: str
+    emb: list[float]
+    answer: str
+    sources: list[str]
+    created: float = field(default_factory=time.time)
+
+
+class SemanticCache:
+    def __init__(self, embed_query, threshold: float = 0.90, ttl: float = 3600.0, with_perms: bool = True) -> None:
+        self.embed_query, self.threshold, self.ttl, self.with_perms = embed_query, threshold, ttl, with_perms
+        self.entries: list[Entry] = []
+        self.hits = self.misses = 0
+
+    def get(self, question: str, fp: str) -> Entry | None:
+        now, q, best = time.time(), self.embed_query(question), None
+        self.entries = [e for e in self.entries if now - e.created < self.ttl]
+        for e in self.entries:
+            if self.with_perms and e.fp != fp:
+                continue                                  # never compare across permission sets
+            s = cos(q, e.emb)
+            if s >= self.threshold and (best is None or s > best[0]):
+                best = (s, e)
+        if best:
+            self.hits += 1
+            return best[1]
+        self.misses += 1
+        return None
+
+    def put(self, question: str, fp: str, answer: str, sources: list[str]) -> None:
+        self.entries.append(Entry(fp, question, self.embed_query(question), answer, sorted(set(sources))))
+
+    def evict_by_source(self, doc_id: str) -> int:
+        """Call on any ACL change or content change of a source document."""
+        keep = [e for e in self.entries if doc_id not in e.sources]
+        n = len(self.entries) - len(keep)
+        self.entries = keep
+        return n
+
+    def stats(self) -> dict:
+        return {"entries": len(self.entries), "hits": self.hits, "misses": self.misses}

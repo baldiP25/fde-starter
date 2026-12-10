@@ -1,0 +1,24 @@
+"""Show the last entries of the audit log: who asked what, what was retrieved and cited.
+
+    python scripts/audit.py [N]
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.config import settings  # noqa: E402
+
+if __name__ == "__main__":
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 6
+    if not settings.audit_log.exists():
+        sys.exit("no audit log yet: ask something first")
+    rows = [json.loads(line) for line in settings.audit_log.read_text().splitlines()[-n:]]
+    print(f"{'time':<9} {'trace':<10} {'user':<6} {'found':<6} {'retrieved':>9}  cited")
+    for r in rows:
+        cited = ", ".join(r["cited"]) or "-"
+        print(f"{r['ts'][11:]:<9} {r['trace_id']:<10} {r['user']:<6} {str(r['found']).lower():<6} {len(r['retrieved']):>9}  {cited}")

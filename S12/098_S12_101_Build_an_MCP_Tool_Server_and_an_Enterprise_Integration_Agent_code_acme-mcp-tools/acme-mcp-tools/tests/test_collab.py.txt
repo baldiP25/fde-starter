@@ -1,0 +1,142 @@
+"""Slack signing, payload builders, idempotent Jira tickets, Slack 429 back-off and the bot's
+signature check, against the LOCAL MOCKS on free ports (no network beyond localhost, no keys)."""
+import json
+import threading
+import time
+import unittest
+
+from mocks import acme_bot, jira_mock, slack_mock, teams_mock
+from server.integrations.clients import Jira, Slack, Teams
+from server.integrations.httpkit import serve
+from server.integrations.messages import IncidentUpdate, slack_escape, to_adf, to_block_kit
+from server.integrations.signing import sign, verify
+
+SECRET = b"test-signing-secret"
+U = IncidentUpdate("E-4012", "payments-service", "investigating", "Priya", "U0PRIYA", "checkout failing")
+
+
+class Signing(unittest.TestCase):
+    def test_good(self):
+        ts = str(int(time.time()))
+        self.assertEqual(verify(SECRET, ts, sign(SECRET, ts, b"{}"), b"{}"), (True, "ok"))
+
+    def test_tampered_body(self):
+        ts = str(int(time.time()))
+        self.assertFalse(verify(SECRET, ts, sign(SECRET, ts, b'{"a":1}'), b'{"a":2}')[0])
+
+    def test_stale(self):
+        ts = str(int(time.time()) - 301)
+        ok, why = verify(SECRET, ts, sign(SECRET, ts, b"{}"), b"{}")
+        self.assertFalse(ok)
+        self.assertIn("stale", why)
+
+    def test_missing_headers(self):
+        self.assertFalse(verify(SECRET, None, None, b"{}")[0])
+
+
+class Payloads(unittest.TestCase):
+    def test_escape(self):
+        self.assertEqual(slack_escape("<!channel> & co"), "&lt;!channel&gt; &amp; co")
+
+    def test_block_kit_has_fallback_text_and_button(self):
+        bk = to_block_kit(U)
+        self.assertTrue(bk["text"])
+        self.assertEqual(bk["blocks"][-1]["elements"][0]["action_id"], "approve_failover")
+
+    def test_unknown_status_rejected(self):
+        with self.assertRaises(ValueError):
+            to_block_kit(IncidentUpdate("E-4012", "p", "fixed-probably", "Priya", "U0PRIYA", "x"))
+
+    def test_adf(self):
+        self.assertTrue(jira_mock.is_adf(to_adf(U)))
+
+
+class Integrations(unittest.TestCase):
+    def setUp(self):
+        self.jira_srv, url = serve(jira_mock.JiraAPI, **jira_mock.make_state())
+        self.jira = Jira(url, "acme-bot@example.com", "mock-api-token-not-real", lambda m: None)
+        self.slack_srv, surl = serve(slack_mock.SlackAPI, **slack_mock.make_state())
+        self.slack = Slack(surl, "xoxb-mock-acme-incident-bot", lambda m: None)
+
+    def tearDown(self):
+        for s in (self.jira_srv, self.slack_srv):
+            s.shutdown()
+            s.server_close()
+
+    def test_idempotent_ticket(self):
+        a = self.jira.create_or_update_ticket(U, "2026-10-04")
+        b = self.jira.create_or_update_ticket(U, "2026-10-04")
+        self.assertEqual((a["action"], b["action"]), ("created", "commented"))
+        self.assertEqual(len(self.jira_srv.issues), 1)
+
+    def test_concurrent_reports_one_ticket(self):
+        ts = [threading.Thread(target=self.jira.create_or_update_ticket, args=(U, "2026-10-04")) for _ in range(5)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(self.jira_srv.issues), 1)
+        self.assertEqual(len(self.jira_srv.issues["OPS-1"]["comments"]), 4)
+
+    def test_slack_backs_off_on_429(self):
+        self.assertTrue(self.slack.post("C0PAYINC", U)["ok"])
+        self.assertTrue(self.slack.post("C0PAYINC", U)["ok"])
+        self.assertEqual([e["status"] for e in self.slack_srv.log], [200, 429, 200])
+
+
+class BotEndpoint(unittest.TestCase):
+    """The bot verifies the raw body BEFORE parsing: a tampered or stale event never reaches the queue."""
+
+    def setUp(self):
+        self.logs = []
+        self.jira_srv, jurl = serve(jira_mock.JiraAPI, **jira_mock.make_state())
+        self.slack_srv, surl = serve(slack_mock.SlackAPI, **slack_mock.make_state())
+        self.teams_srv, turl = serve(teams_mock.TeamsAPI, **teams_mock.make_state())
+        log = self.logs.append
+        st = acme_bot.make_state(SECRET, Slack(surl, "xoxb-mock-acme-incident-bot", log),
+                                 Jira(jurl, "acme-bot@example.com", "mock-api-token-not-real", log),
+                                 Teams(turl, teams_mock.DEV_BEARER, log), log)
+        self.bot_srv, self.bot = serve(acme_bot.BotHandler, **st)
+
+    def tearDown(self):
+        for s in (self.jira_srv, self.slack_srv, self.teams_srv, self.bot_srv):
+            s.shutdown()
+            s.server_close()
+
+    def test_signed_event_acked_tampered_and_stale_rejected(self):
+        ev = {"type": "app_mention", "user": "U0PRIYA", "text": "<@U0BOT> E-4012 on checkout", "channel": "C0PAYINC", "ts": "1.0"}
+        body = slack_mock.event_body("Ev1", ev)
+        url = self.bot + "/slack/events"
+        self.assertEqual(slack_mock.deliver(url, SECRET, body, "application/json")["status"], 200)
+        self.assertEqual(slack_mock.deliver(url, SECRET, body, "application/json", tamper=body + b" ")["status"], 401)
+        self.assertEqual(slack_mock.deliver(url, SECRET, body, "application/json", ts=int(time.time()) - 600)["status"], 401)
+        self.assertEqual(slack_mock.deliver(url, b"wrong-secret", body, "application/json")["status"], 401)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------------------------------------------------------------- through the MCP server (pytest style)
+def test_mcp_tools_reach_the_mocks(keydir):
+    import dev_tokens
+    from conftest import mcp_server
+    from test_mcp_auth import TICKET, rpc
+
+    jira_srv, jurl = serve(jira_mock.JiraAPI, **jira_mock.make_state())
+    slack_srv, surl = serve(slack_mock.SlackAPI, **slack_mock.make_state())
+    try:
+        with mcp_server(keydir, extra_env={"JIRA_BASE": jurl, "SLACK_API_BASE": surl, "ACME_TODAY": "2026-10-04"}) as url:
+            tok = dev_tokens.mint("priya", None, aud=url, d=keydir)
+            call = lambda name, args: rpc(url, "tools/call", {"name": name, "arguments": args}, token=tok, name=name).json()["result"]
+            first, second = call("create_or_update_ticket", TICKET), call("create_or_update_ticket", TICKET)
+            assert (first["structuredContent"]["action"], second["structuredContent"]["action"]) == ("created", "commented")
+            assert first["structuredContent"]["dedupe_label"] == "inc-e-4012-2026-10-04"
+            posted = call("post_incident_update", TICKET | {"channel": "payments-incidents", "ticket_key": "OPS-1"})
+            assert posted["structuredContent"]["ok"] is True
+            bad = call("post_incident_update", TICKET | {"channel": "general"})
+            assert bad["isError"] is True
+        assert len(jira_srv.issues) == 1 and len(slack_srv.messages) == 1
+        assert "untrusted text" in json.dumps(slack_srv.messages[0]["blocks"])
+    finally:
+        for s in (jira_srv, slack_srv):
+            s.shutdown()
+            s.server_close()

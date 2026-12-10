@@ -1,0 +1,9 @@
+# Correction log
+
+Every time a reviewer corrects the same kind of mistake twice, it becomes a test.
+
+## C1: TODO
+- Seen in: TODO which sessions
+- What happened: TODO
+- Rule: TODO
+- Regression test: `TODO tests/test_regression_<name>.py`

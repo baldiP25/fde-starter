@@ -1,0 +1,62 @@
+# Acme triage: fine-tune a small open model and compare it with prompt and RAG baselines.
+# macOS (Apple silicon) uses MLX. Linux/Windows with an NVIDIA GPU: see README (TRL + PEFT).
+# Windows without make: the README lists every step as a PowerShell command.
+PY      ?= .venv/bin/python
+PORT    ?= 8000
+T       ?= my laptop wont connect to vpn since update, urgent demo at 3
+RAG     ?= 1
+BASE    := $(shell grep -s '^BASE_MODEL=' .env | cut -d= -f2)
+BASE    := $(if $(BASE),$(BASE),Qwen/Qwen2.5-1.5B-Instruct)
+export MPLCONFIGDIR ?= $(CURDIR)/.cache/mpl
+
+.PHONY: setup check model data baselines train eval report fuse serve serve-openai ask anchors test clean
+
+setup:          ## venv + pinned dependencies
+	python3.12 -m venv .venv
+	$(PY) -m pip install -q --upgrade pip
+	$(PY) -m pip install -r requirements.txt
+
+check:          ## key present (masked), hosted models answer, MLX sees the GPU
+	$(PY) -m scripts.check_env
+
+model:          ## download the base model (about 3 GB for 1.5B) into the Hugging Face cache
+	$(PY) -m scripts.get_model
+
+data:           ## seeds -> synthetic tickets (NVIDIA API) -> validate -> dedup -> split -> data/sft
+	$(PY) -m data.build_dataset
+
+baselines:      ## the small model with prompts, then with RAG; the hosted reference
+	$(PY) -m eval.run_eval prompt-0shot prompt-4shot rag-4shot hosted
+
+train:          ## LoRA SFT with MLX-LM (train/lora_config.yaml) -> adapters/acme-triage-lora
+	$(PY) -m train.run_mlx
+
+eval:           ## the adapter, without and with RAG, then the full scorecard
+	$(PY) -m eval.run_eval ft ft-rag
+	$(PY) -m eval.report
+
+report:         ## the scorecard table + chart from eval/results
+	$(PY) -m eval.report
+
+fuse:           ## merge the adapter into the base weights -> models/acme-triage-fused, then check it
+	$(PY) -m mlx_lm fuse --model $(BASE) --adapter-path adapters/acme-triage-lora --save-path models/acme-triage-fused
+	$(PY) -m scripts.check_fused
+
+serve:          ## FastAPI + web page on http://127.0.0.1:$(PORT), the fused model
+	$(PY) -m uvicorn serve.app:app --host 127.0.0.1 --port $(PORT)
+
+serve-openai:   ## alternative: an OpenAI-compatible server (mlx_lm.server) for the fused model
+	$(PY) -m mlx_lm server --model models/acme-triage-fused --port 8080
+
+ask:            ## make ask T="E-4012 again on checkout, customers complaining"   (RAG=0: no retrieval)
+	@$(PY) -m scripts.ask --url http://127.0.0.1:$(PORT) $(if $(filter 0,$(RAG)),--no-rag) "$(T)"
+
+anchors:        ## the four anchor tickets against the running server
+	@$(PY) -c "import json; [print(json.loads(l)['ticket']) for l in open('eval/anchors.jsonl')]" | \
+	  while read -r t; do $(PY) -m scripts.ask --url http://127.0.0.1:$(PORT) "$$t"; echo; done
+
+test:           ## schema, parser and dataset leakage tests
+	$(PY) -m pytest -q
+
+clean:          ## remove generated data, results, adapters and fused models (keeps the model download)
+	rm -rf data/generated data/sft eval/results reports adapters models .cache/*.npy .cache/query_embeddings.json

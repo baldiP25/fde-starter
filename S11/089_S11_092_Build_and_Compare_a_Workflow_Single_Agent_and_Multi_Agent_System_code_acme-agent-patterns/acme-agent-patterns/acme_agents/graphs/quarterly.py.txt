@@ -1,0 +1,179 @@
+"""Marco's incident summary as a LangGraph map-reduce (Section 11, Video 8).
+
+    find_incidents --Send x N--> summarise_incident (a subgraph per incident) --> synthesise
+
+* The number of branches is decided at runtime by the data: a conditional edge returns one Send per
+  incident. Fan-out is capped (MAX_FANOUT); incidents over the cap are reported, never dropped silently.
+* summarise_incident wraps a compiled subgraph with its OWN state (draft -> check -> one redraft).
+* Results merge through a reducer (operator.add) on `summaries`, then are sorted by incident ID.
+* A data error in one branch becomes an error record; transient API errors are retried by the
+  node's RetryPolicy. Concurrency is a run-time setting: config={"max_concurrency": k}.
+
+    python -m acme_agents.graphs.quarterly [year-all|q3-payments] [--max-concurrency K]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import operator
+import re
+import time
+from typing import Annotated, TypedDict
+
+import openai
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy, Send
+
+from acme_agents.llm import Meter, augmented_call
+from acme_agents.workflows.orchestrator import find_incidents as find_rows, postmortems
+
+MAX_FANOUT = 20
+HYPHENS = re.compile("[‐-―]")
+SCOPES = {"year-all": {"service": None, "quarter": None},
+          "q3-payments": {"service": "payments-service", "quarter": "2026-Q3"}}
+METER = Meter()
+EVENTS: list[dict] = []
+
+
+def chat(who: str, system: str, user: str) -> tuple[str, str]:
+    """One model call through augmented_call (no client retries: retrying is the graph's job)."""
+    from acme_agents.workflows.common import client
+    turn = augmented_call(client(), [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                          retries=0, meter=METER, max_tokens=1000)
+    return (turn.content or "").strip(), turn.finish_reason
+
+
+def load_postmortem(incident_id: str) -> str:
+    pms = postmortems()
+    if incident_id not in pms:
+        raise LookupError(f"no post-mortem for {incident_id}")
+    return pms[incident_id]
+
+
+# ---------- the incident subgraph (its own schema) ----------------------------------------
+class IncidentState(TypedDict):
+    incident: dict
+    postmortem: str
+    draft: str
+    finish: str
+    attempts: int
+
+
+SUMMARY_SYSTEM = ("You summarise one incident post-mortem for an engineering manager. One paragraph, at most "
+                  "70 words: what happened, the cause, the fix and the follow-up actions. Start with the "
+                  "incident ID exactly as given. Use only facts from the post-mortem.")
+
+
+def draft(s: IncidentState) -> dict:
+    inc = s["incident"]
+    text, finish = chat(inc["id"], SUMMARY_SYSTEM, f"Incident {inc['id']}: {inc['title']}\n\n{s['postmortem']}")
+    return {"draft": text, "finish": finish, "attempts": s.get("attempts", 0) + 1}
+
+
+def check(s: IncidentState) -> str:
+    ok = s["incident"]["id"] in HYPHENS.sub("-", s["draft"]) and s["finish"] == "stop"
+    return END if ok or s["attempts"] >= 2 else "draft"
+
+
+def build_incident_subgraph():
+    sub = StateGraph(IncidentState)
+    sub.add_node("draft", draft)
+    sub.add_edge(START, "draft")
+    sub.add_conditional_edges("draft", check, ["draft", END])
+    return sub.compile()
+
+
+incident_summary = build_incident_subgraph()
+
+
+# ---------- the parent graph ---------------------------------------------------------------
+class Summary(TypedDict):
+    id: str
+    ok: bool
+    text: str
+    error: str | None
+
+
+class DeskState(TypedDict, total=False):
+    scope: dict
+    incidents: list[dict]
+    over_cap: list[str]
+    summaries: Annotated[list[Summary], operator.add]   # many branches write this key
+    report: str
+
+
+def find_incidents(state: DeskState) -> dict:
+    rows = find_rows(**state["scope"])
+    return {"incidents": rows[:MAX_FANOUT], "over_cap": [r["id"] for r in rows[MAX_FANOUT:]]}
+
+
+def fan_out(state: DeskState):
+    if not state["incidents"]:
+        return "synthesise"
+    return [Send("summarise_incident", {"incident": i}) for i in state["incidents"]]
+
+
+TRANSIENT = (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)
+
+
+def summarise_incident(payload: dict) -> dict:
+    """Wrapper: parent payload in -> subgraph -> one Summary out. Data errors become records."""
+    inc = payload["incident"]
+    try:
+        out = incident_summary.invoke({"incident": inc, "postmortem": load_postmortem(inc["id"]), "attempts": 0})
+    except TRANSIENT as e:
+        EVENTS.append({"kind": "transient_error", "id": inc["id"], "error": type(e).__name__})
+        raise                                   # the RetryPolicy on this node retries it
+    except LookupError as e:
+        return {"summaries": [{"id": inc["id"], "ok": False, "text": "", "error": str(e)}]}
+    ok = inc["id"] in HYPHENS.sub("-", out["draft"]) and out["finish"] == "stop"
+    return {"summaries": [{"id": inc["id"], "ok": ok, "text": out["draft"],
+                           "error": None if ok else "draft failed the check twice"}]}
+
+
+THEMES_SYSTEM = ("You write the themes section of a post-incident review. Given one-paragraph incident "
+                 "summaries, write 2 to 4 short themes. Each theme cites the incident IDs it is based on in "
+                 "square brackets, e.g. [INC-2026-0714]. Use only the summaries.")
+
+
+def synthesise(state: DeskState) -> dict:
+    rows = sorted(state.get("summaries", []), key=lambda r: r["id"])   # reduce order != input order
+    good = [r for r in rows if r["ok"]]
+    failed = [r for r in rows if not r["ok"]]
+    lines = [f"Summarised {len(good)} of {len(state['incidents']) + len(state['over_cap'])} incidents."]
+    if failed:
+        lines.append("NOT summarised: " + ", ".join(f"{r['id']} ({r['error']})" for r in failed))
+    if state["over_cap"]:
+        lines.append(f"Over the fan-out cap of {MAX_FANOUT}: " + ", ".join(state["over_cap"]))
+    if good:
+        themes, _ = chat("synthesise", THEMES_SYSTEM, "\n\n".join(r["text"] for r in good))
+        known = {r["id"] for r in good}
+        cited = set(re.findall(r"INC-\d{4}-\d{4}", HYPHENS.sub("-", themes)))
+        if not cited or not cited <= known:
+            lines.append(f"THEMES CHECK FAILED: cited {sorted(cited)}")
+        lines += ["", *(r["text"] for r in good), "", "Themes:", themes]
+    return {"report": "\n".join(lines)}
+
+
+def build(summarise=summarise_incident):
+    g = StateGraph(DeskState)
+    g.add_node("find_incidents", find_incidents)
+    g.add_node("summarise_incident", summarise, retry_policy=RetryPolicy(max_attempts=3, retry_on=TRANSIENT))
+    g.add_node("synthesise", synthesise)
+    g.add_edge(START, "find_incidents")
+    g.add_conditional_edges("find_incidents", fan_out, ["summarise_incident", "synthesise"])
+    g.add_edge("summarise_incident", "synthesise")
+    g.add_edge("synthesise", END)
+    return g.compile()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("scope", nargs="?", default="q3-payments", choices=list(SCOPES))
+    ap.add_argument("--max-concurrency", type=int, default=None)
+    a = ap.parse_args()
+    t0 = time.perf_counter()
+    out = build().invoke({"scope": SCOPES[a.scope]}, {"max_concurrency": a.max_concurrency} if a.max_concurrency else None)
+    print(out["report"])
+    print(json.dumps({"wall_s": round(time.perf_counter() - t0, 1), "model_calls": METER.calls,
+                      "input_tokens": METER.prompt_tokens, "output_tokens": METER.completion_tokens}))

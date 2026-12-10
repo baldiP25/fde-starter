@@ -1,0 +1,170 @@
+"""Generate Acme Corp's document inbox: a small, deterministic fixture corpus.
+
+    python scripts/make_corpus.py            # writes data/inbox/ (deletes the old one first)
+    python scripts/make_corpus.py --out DIR
+
+Everything here is FICTIONAL test data for the course. Acme Corp, its people and every
+figure (including the Q3 operating margin) are invented by this script.
+
+The inbox has 40 files in five folders, including five deliberately awkward ones:
+    hr/old/handbook-2026.md       an exact duplicate of the handbook (an old upload)
+    hr/salary-bands-2026.md       chmod 000: unreadable (skipped on Windows)
+    misc/kundenbrief-mueller.txt  Latin-1, not UTF-8 ("Müller")
+    misc/empty.txt                zero bytes
+    misc/payments-gateway.log     about 5 MB of log lines
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import shutil
+from pathlib import Path
+
+SEED = 2026
+ROOT = Path(__file__).resolve().parents[1]
+
+# The one "statistic" in the corpus. Fictional, defined here, never a real company's figure.
+Q3_REVENUE_M = 412.0
+Q3_OPERATING_INCOME_M = 75.8
+Q3_OPERATING_MARGIN = Q3_OPERATING_INCOME_M / Q3_REVENUE_M  # 18.4 %
+
+LEAVE = [  # (country, weeks) for handbook page 14 -- fictional Acme policy
+    ("Germany", 16), ("France", 16), ("India", 26), ("United Kingdom", 20),
+    ("United States", 12), ("Japan", 14), ("Brazil", 17), ("Singapore", 16),
+]
+
+
+def handbook() -> str:
+    pages = {
+        1: "# Acme Corp HR Handbook 2026\n\nThis handbook applies to all Acme employees worldwide. Local law always wins where it is more generous.",
+        2: "## Contents\n\n1 Welcome · 3 Working hours · 5 Leave overview · 9 Sick leave · 12 Family leave · 14 Parental leave by country · 17 Benefits · 19 Leaving Acme",
+        3: "## Working hours\n\nThe standard week is 40 hours. Core hours are 10:00-15:00 local time. Overtime must be approved by your manager in the HR portal.",
+        5: "## Leave overview\n\nAnnual leave: 28 days plus public holidays. Unused days (max 5) carry over to March 31 of the next year.",
+        9: "## Sick leave\n\nTell your manager on the first day. From day 4 a doctor's note is required. Sick leave does not reduce annual leave.",
+        12: "## Family leave\n\nUp to 5 paid days per year to care for a family member. Bereavement leave: 5 days.",
+        14: "## Parental leave by country (page 14)\n\nAll parents are eligible after their probation period. Leave is fully paid for the weeks below:\n\n"
+            + "| Country | Paid parental leave |\n|---|---|\n"
+            + "\n".join(f"| {c} | {w} weeks |" for c, w in LEAVE)
+            + "\n\nApply in the HR portal at least 8 weeks before the expected start date. Questions: hr-leave@acme.example.",
+        17: "## Benefits\n\nPension contribution 5 %, health insurance per country, a learning budget of EUR 1,500 per year.",
+        19: "## Leaving Acme\n\nNotice periods follow your contract. Return your laptop and badge on your last day.",
+    }
+    out = []
+    for p in range(1, 21):
+        out.append(f"<!-- page {p} -->")
+        out.append(pages.get(p, f"## Page {p}\n\n(Reserved for local addenda.)"))
+        out.append("")
+    return "\n".join(out)
+
+
+def files() -> dict[str, str]:
+    m = Q3_OPERATING_MARGIN * 100
+    f: dict[str, str] = {}
+    f["hr/handbook-2026.md"] = handbook()
+    f["hr/old/handbook-2026.md"] = f["hr/handbook-2026.md"]          # exact duplicate
+    f["hr/benefits-faq.md"] = "# Benefits FAQ\n\n**Is the gym subsidy taxable?** In Germany, no, up to EUR 50 per month.\n\n**When does health cover start?** On your first day.\n"
+    f["hr/travel-policy.md"] = "# Travel policy\n\nBook through the travel portal. Economy class for flights under 6 hours. Hotel cap: EUR 180 per night in Berlin, USD 250 in New York.\n"
+    f["hr/remote-work-policy.md"] = "# Remote work\n\nUp to 3 days a week from home. Working from another country: max 20 days per year, approved by HR.\n"
+    f["hr/onboarding-checklist.md"] = "# Onboarding checklist\n\n- Laptop and badge\n- HR portal account\n- Security training within 7 days\n- Meet your buddy\n"
+    f["hr/code-of-conduct.md"] = "# Code of conduct\n\nBe respectful. Report concerns to ethics@acme.example or anonymously via the hotline.\n"
+    f["hr/holiday-calendar-2026.csv"] = "country,date,holiday\nGermany,2026-10-03,Day of German Unity\nIndia,2026-10-02,Gandhi Jayanti\nUnited States,2026-11-26,Thanksgiving\n"
+    f["hr/new-joiners-2026-09.csv"] = "name,team,start_date,location\nLena Fischer,Platform,2026-09-01,Berlin\nArjun Rao,Payments,2026-09-15,Bengaluru\n"
+    f["hr/salary-bands-2026.md"] = "# Salary bands 2026 (restricted)\n\nBand L3: EUR 62,000-78,000. Band L4: EUR 76,000-95,000.\n"
+
+    f["eng/runbook-payments.md"] = (
+        "# Runbook: payments service\n\nOwner: Payments team. On-call rotation: see eng/oncall.csv.\n\n"
+        "## E-4012: card-network timeout\n\nThe card network did not answer within 8 seconds.\n"
+        "1. Retry the request with the SAME idempotency key (never a new one: that risks a double charge).\n"
+        "2. If more than 2 % of payments fail with E-4012 for 5 minutes, page Payments on-call.\n"
+        "3. Check the card network status page before escalating.\n\n"
+        "## E-4013: duplicate idempotency key\n\nThe request was already processed. Return the stored result.\n")
+    f["eng/oncall.csv"] = "service,primary,secondary,manager\npayments,Priya,Jonas,Marco\nsearch,Wei,Lena,Marco\nidentity,Sam,Priya,Aisha\n"
+    f["eng/runbook-search.md"] = "# Runbook: search\n\nIf p95 latency > 800 ms, check the index refresh job first. Restart only one replica at a time.\n"
+    f["eng/incident-2026-08-14.md"] = "# Postmortem: 2026-08-14 payments degradation\n\nDuration 37 minutes. Cause: a card-network timeout storm (E-4012) and retries without idempotency keys. Fix: keys on every retry.\n"
+    f["eng/adr-007-idempotency-keys.md"] = "# ADR 007: idempotency keys for payment retries\n\nStatus: accepted. Every payment request carries a client-generated key; retries reuse it.\n"
+    f["eng/deploy-checklist.md"] = "# Deploy checklist\n\n- Green CI\n- Feature flag default off\n- Dashboards open\n- Roll back if error rate doubles\n"
+    f["eng/service-catalog.csv"] = "service,team,tier,repo\npayments,Payments,1,acme/payments\nsearch,Platform,2,acme/search\nidentity,Security,1,acme/identity\n"
+    f["eng/api-error-codes.md"] = "# API error codes\n\n| Code | Meaning |\n|---|---|\n| E-4012 | card-network timeout |\n| E-4013 | duplicate idempotency key |\n| E-5001 | internal error |\n"
+    f["eng/postmortem-template.md"] = "# Postmortem template\n\nSummary · Impact · Timeline · Root cause · What went well · Action items (owner, date). Blameless.\n"
+    f["eng/release-notes-2026-09.md"] = "# Release notes September 2026\n\n- Payments: retries reuse idempotency keys\n- Search: 20 % faster index refresh\n"
+
+    f["finance/q3-report.md"] = (
+        "# Q3 2026 financial report (FICTIONAL test data)\n\nAudience: Finance only.\n\n"
+        f"Revenue: EUR {Q3_REVENUE_M:.1f} million. Operating income: EUR {Q3_OPERATING_INCOME_M:.1f} million.\n\n"
+        f"## Operating margin\n\nQ3 operating margin was {m:.1f} %, up from 16.9 % in Q2, driven by lower cloud costs.\n")
+    f["finance/q2-report.md"] = "# Q2 2026 financial report (FICTIONAL test data)\n\nRevenue: EUR 398.5 million. Operating margin 16.9 %.\n"
+    f["finance/expense-policy.md"] = "# Expense policy\n\nSubmit receipts within 30 days. Meals up to EUR 60 per day when travelling.\n"
+    f["finance/budget-2027-draft.md"] = "# Budget 2027 (draft, FICTIONAL)\n\nPlanned headcount growth 6 %. Cloud spend capped at 11 % of revenue.\n"
+    f["finance/vendor-list.csv"] = "vendor,category,owner\nCloudCo,infrastructure,Platform\nPayNet,card network,Payments\n"
+    f["finance/procurement-faq.md"] = "# Procurement FAQ\n\nPurchases over EUR 10,000 need two quotes and a finance approver.\n"
+    f["finance/fx-rates-q3.csv"] = "currency,rate_to_eur\nUSD,0.92\nINR,0.011\nGBP,1.17\n"
+
+    f["comms/all-hands-2026-07.md"] = "# All-hands, July 2026\n\nAudience: all employees. Q2 results shared; the Berlin office moves in October.\n"
+    f["comms/all-hands-2026-08.md"] = "# All-hands, August 2026\n\nAudience: all employees. New parental-leave policy: see HR Handbook page 14.\n"
+    f["comms/all-hands-2026-09.md"] = "# All-hands, September 2026\n\nAudience: all employees. Payments reliability work after the August incident. Hackathon in November.\n"
+    f["comms/newsletter-2026-09.md"] = "# Acme newsletter, September 2026\n\nWelcome to our new joiners in Berlin and Bengaluru!\n"
+    f["comms/office-move-berlin.md"] = "# Berlin office move\n\nFrom October 12 the Berlin team works from Torstrasse 1. Badges are updated automatically.\n"
+    f["comms/it-security-reminder.md"] = "# IT security reminder\n\nNever paste API keys or passwords into chat. Report phishing to security@acme.example.\n"
+    f["comms/hackathon-2026.md"] = "# Hackathon 2026\n\nNovember 18-19, Berlin and Bengaluru. Theme: AI assistants for internal documents. Sign up by November 1.\n"
+    f["comms/faq-intranet.md"] = "# Intranet FAQ\n\nThe intranet search covers HR, Engineering and Comms pages. Finance pages are restricted.\n"
+
+    f["misc/meeting-notes-2026-09-30.txt"] = "Platform sync, 2026-09-30\n- Lena: new doc processor demo next week\n- Priya: E-4012 alerts quiet since the fix\n"
+    f["misc/vendor-contacts.txt"] = "CloudCo support: support@cloudco.example\nPayNet escalation: +49 30 0000 0000 (fictional)\n"
+    f["misc/empty.txt"] = ""
+    return f
+
+
+LATIN1_LETTER = (
+    "Kundenbrief\n\nSehr geehrter Herr Müller,\n\nvielen Dank für Ihre Rückmeldung zur Rechnung vom 14. März. "
+    "Die Gebühr wurde erstattet. Grüße aus Berlin,\nIhr Acme-Team\n")
+
+
+def gateway_log(rng: random.Random, target_bytes: int = 5_000_000) -> str:
+    levels = ["INFO"] * 17 + ["WARN"] * 2 + ["ERROR"]
+    msgs = {
+        "INFO": ["payment authorised", "payment captured", "refund issued", "health check ok"],
+        "WARN": ["slow card-network response", "retrying with idempotency key"],
+        "ERROR": ["E-4012 card-network timeout", "E-4013 duplicate idempotency key", "E-5001 internal error"],
+    }
+    lines, size, sec = [], 0, 0
+    while size < target_bytes:
+        sec += rng.randint(0, 3)
+        lvl = rng.choice(levels)
+        line = (f"2026-09-{1 + sec // 86400 % 28:02d}T{sec // 3600 % 24:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}Z "
+                f"{lvl:<5} payments-gateway req={rng.getrandbits(48):012x} {rng.choice(msgs[lvl])} ms={rng.randint(3, 9000)}")
+        lines.append(line)
+        size += len(line) + 1
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, default=ROOT / "data" / "inbox")
+    args = ap.parse_args()
+    out: Path = args.out
+    if out.exists():
+        for p in out.rglob("*"):          # undo our own chmod 000 so the old tree can be deleted
+            if p.is_file():
+                p.chmod(0o644)
+        shutil.rmtree(out)
+    rng = random.Random(SEED)
+    for rel, body in files().items():
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8", newline="\n")
+    (out / "misc" / "kundenbrief-mueller.txt").write_bytes(LATIN1_LETTER.encode("latin-1"))
+    (out / "misc" / "payments-gateway.log").write_text(gateway_log(rng), encoding="utf-8", newline="\n")
+    locked = out / "hr" / "salary-bands-2026.md"
+    if os.name != "nt":                    # Windows has no chmod 000; the file stays readable there
+        locked.chmod(0o000)
+    paths = sorted(p for p in out.rglob("*") if p.is_file())
+    total = sum(p.lstat().st_size for p in paths)
+    print(f"wrote {len(paths)} files ({total / 1e6:.1f} MB) to {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}")
+    for d in sorted({p.relative_to(out).parts[0] for p in paths}):
+        print(f"  {d + '/':<9} {sum(1 for p in paths if p.relative_to(out).parts[0] == d):>2} files")
+
+
+if __name__ == "__main__":
+    main()

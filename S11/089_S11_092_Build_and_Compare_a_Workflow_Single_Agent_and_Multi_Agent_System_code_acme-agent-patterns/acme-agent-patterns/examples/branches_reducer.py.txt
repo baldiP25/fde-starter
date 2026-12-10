@@ -1,0 +1,75 @@
+"""Static parallel branches in LangGraph: Priya's three checks for E-4012 (Video 2's sectioning).
+
+Three edges out of `triage` -> the three checks run in the same super-step -> `draft` joins them.
+All three write the key `findings`. Without a reducer LangGraph refuses the run
+(InvalidUpdateError); with Annotated[list, operator.add] the three updates are concatenated.
+No model calls: the checks are deterministic, so this runs offline.
+
+    python examples/branches_reducer.py
+"""
+from __future__ import annotations
+
+import json
+import operator
+from pathlib import Path
+from typing import Annotated, TypedDict
+
+from langgraph.errors import InvalidUpdateError
+from langgraph.graph import END, START, StateGraph
+
+
+def check_status(s):
+    return {"findings": ["status page: payments-service degraded since 09:12"]}
+
+
+def search_runbook(s):
+    return {"findings": ["runbook RB-PAY-4012: step 3, fail over to the secondary acquirer route"]}
+
+
+def find_duplicates(s):
+    return {"findings": ["duplicate ticket: INC-331 already open"]}
+
+
+def make(state_type):
+    def triage(s):
+        return {"error_code": "E-4012"}
+
+    def draft(s):
+        return {"findings": []} if "findings" not in s else {}
+
+    g = StateGraph(state_type)
+    g.add_node("triage", triage)
+    for name, fn in [("check_status", check_status), ("search_runbook", search_runbook),
+                     ("find_duplicates", find_duplicates)]:
+        g.add_node(name, fn)
+        g.add_edge("triage", name)       # fan-out: three edges from one node
+        g.add_edge(name, "draft")        # fan-in: draft waits for all three
+    g.add_node("draft", draft)
+    g.add_edge(START, "triage")
+    g.add_edge("draft", END)
+    return g.compile()
+
+
+class NoReducer(TypedDict, total=False):
+    error_code: str
+    findings: list[str]
+
+
+class WithReducer(TypedDict, total=False):
+    error_code: str
+    findings: Annotated[list[str], operator.add]
+
+
+if __name__ == "__main__":
+    result = {}
+    try:
+        make(NoReducer).invoke({})
+    except InvalidUpdateError as e:
+        result["no_reducer_error"] = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+    steps = []
+    for chunk in make(WithReducer).stream({}, stream_mode="updates"):
+        steps.append(chunk)
+    out = make(WithReducer).invoke({})
+    result["with_reducer_findings"] = out["findings"]
+    result["updates_stream"] = steps
+    print(json.dumps(result, indent=2))

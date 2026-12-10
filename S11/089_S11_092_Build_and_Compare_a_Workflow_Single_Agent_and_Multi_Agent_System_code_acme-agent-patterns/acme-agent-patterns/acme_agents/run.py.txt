@@ -1,0 +1,59 @@
+"""One task, one architecture, with a live trace:
+
+    python -m acme_agents.run --arch workflow --user priya --task inc-01
+    python -m acme_agents.run --arch agent --task inc-01
+    python -m acme_agents.run --arch multi --task fin-02 --user alice
+    python -m acme_agents.run --arch agent --user lena --message "How many weeks of parental leave in Germany?"
+
+Needs NVIDIA_API_KEY, acme-rag for policy and finance questions (ACME_RAG_URL), and uses the mock Jira
+on :8100 when it is running (make mock-jira), else an in-process ticket store.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from acme_agents.arch import ARCHS
+from acme_agents.arch.harness import make_jira, print_result, run_task, tasks
+from acme_agents.tools.tickets import HttpJira
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arch", choices=list(ARCHS), required=True)
+    ap.add_argument("--task", help="a task id from bench/tasks.jsonl, e.g. inc-01")
+    ap.add_argument("--user", help="who is asking (default: the task's user)")
+    ap.add_argument("--message", help="ask something that is not in the bench")
+    ap.add_argument("--world", default="calm", choices=["calm", "existing"])
+    ap.add_argument("--chaos", action="store_true", help="the mock Jira drops the response to the next create")
+    ap.add_argument("--save", help="write the full run record (JSON) to this path")
+    a = ap.parse_args()
+    from acme_agents import data
+    if a.user and a.user not in data.users():
+        ap.error(f"unknown user {a.user!r}; known: {', '.join(data.users())}")
+    if a.task:
+        task = tasks()[a.task]
+    elif a.message:
+        task = {"id": "adhoc", "family": "adhoc", "user": a.user or "priya", "world": a.world, "message": a.message, "checks": {}}
+    else:
+        ap.error("give --task or --message")
+    jira = make_jira()
+    print(f"[{a.arch}] task {task['id']} · user {a.user or task['user']} · world {task.get('world', 'calm')} · "
+          f"jira {'http :8100' if isinstance(jira, HttpJira) else 'in-process'}")
+    print(f"  message: {task['message'][:110]}")
+    if a.chaos:
+        if not isinstance(jira, HttpJira):
+            ap.error("--chaos needs the mock Jira running (make mock-jira)")
+        print("  chaos: the mock Jira will commit the next create, then answer too late")
+    rec = run_task(a.arch, task, verbose=True, jira=jira, user=a.user, chaos=a.chaos)
+    if isinstance(jira, HttpJira) and jira.transport_log:
+        for t in jira.transport_log:
+            print(f"  transport  {t['path']} attempt {t['attempt']}: {t.get('error') or t.get('status')} after {t['seconds']} s")
+    print_result(rec)
+    if a.save:
+        Path(a.save).write_text(json.dumps(rec, indent=1, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

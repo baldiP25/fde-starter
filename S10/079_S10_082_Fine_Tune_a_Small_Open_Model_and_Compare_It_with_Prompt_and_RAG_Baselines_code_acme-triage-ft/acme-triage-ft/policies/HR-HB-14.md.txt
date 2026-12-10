@@ -1,0 +1,12 @@
+id: HR-HB-14
+title: HR Handbook 2026, page 14: parental leave
+owner: HR-Ops
+
+## Eligibility
+All employees with at least six months of service are eligible for Acme's enhanced parental leave, for birth and adoption, whatever their gender.
+
+## Parental leave by country
+Germany: 16 weeks fully paid, notice 7 weeks before the start. United Kingdom: 12 weeks fully paid, notice 8 weeks before. France: 14 weeks fully paid, notice 8 weeks before.
+
+## Splitting leave
+Leave can be split into at most two blocks within 12 months of the birth or adoption. Fully paid weeks come in addition to statutory benefits such as Elterngeld in Germany.

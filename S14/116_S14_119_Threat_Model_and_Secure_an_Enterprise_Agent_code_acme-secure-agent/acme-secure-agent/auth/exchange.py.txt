@@ -1,0 +1,47 @@
+"""RFC 8693 token exchange: the agent swaps the user's token for one per downstream audience.
+
+No token passthrough (Section 12): the assistant's token (aud acme-assistant) is never sent to a
+tool. The agent backend (confidential client `acme-agent`) asks the IdP for a NEW token for one
+audience (acme-docs, acme-finance or acme-tickets). The new token still names the user (`sub`,
+`roles`) and records the agent as the actor (`act`), so the downstream service authorises the
+user, not the agent.
+
+    tok = exchange(user_access_token, "acme-finance")
+"""
+from __future__ import annotations
+
+import hashlib
+import time
+
+import requests
+
+from auth.idp import AGENT_CLIENT, EXCHANGE_AUDIENCES, agent_secret
+from auth.validate import ISSUER
+
+_cache: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+class ExchangeFailed(Exception):
+    pass
+
+
+def exchange(subject_token: str, audience: str) -> str:
+    if audience not in EXCHANGE_AUDIENCES:
+        raise ExchangeFailed(f"unknown audience {audience}")
+    key = (hashlib.sha256(subject_token.encode()).hexdigest(), audience)
+    hit = _cache.get(key)
+    if hit and hit[0] - time.time() > 30:
+        return hit[1]
+    r = requests.post(f"{ISSUER}/token", data={
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "client_id": AGENT_CLIENT, "client_secret": agent_secret(),
+        "subject_token": subject_token,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "audience": audience,
+    }, timeout=10)
+    if r.status_code != 200:
+        raise ExchangeFailed(f"HTTP {r.status_code} {r.json().get('error', '') if r.content else ''}")
+    j = r.json()
+    _cache[key] = (time.time() + j.get("expires_in", 60), j["access_token"])
+    return j["access_token"]

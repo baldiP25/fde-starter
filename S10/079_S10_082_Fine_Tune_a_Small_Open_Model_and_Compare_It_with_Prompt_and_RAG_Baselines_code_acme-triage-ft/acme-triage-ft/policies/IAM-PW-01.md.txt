@@ -1,0 +1,12 @@
+id: IAM-PW-01
+title: Passwords, lockouts and MFA
+owner: IT-Access
+
+## Lockout
+Accounts lock after 5 failed sign-in attempts and unlock automatically after 30 minutes. IT-Access can unlock sooner after verifying the user by video call.
+
+## Passwords
+Passwords expire every 180 days and must be at least 14 characters. Reset through the self-service portal at id.acme.example.
+
+## MFA
+Acme uses the Acme Authenticator app. A lost or replaced phone needs MFA re-enrolment, which requires your manager's approval in the access portal.

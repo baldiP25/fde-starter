@@ -1,0 +1,48 @@
+"""A tiny Acme assistant API (Section 14, Video 2): every route names the permission it needs.
+
+401 without a valid token, 403 without the permission. Roles come only from the validated token;
+headers and the body can't add one.
+
+    uvicorn api.app:app --port 18400         # or: python -m api.matrix (all 5 users x 5 routes, in-process)
+"""
+from __future__ import annotations
+
+from fastapi import Depends, FastAPI
+
+from auth.rbac import require
+
+app = FastAPI(title="acme-secure-agent API")
+
+# route -> (method, permission): the 5 x 5 matrix of Video 2
+ROUTES = {
+    "/docs/all-employees/holiday-calendar": ("GET", "docs:read:all-employees"),
+    "/docs/hr/handbook-2026": ("GET", "docs:read:hr"),
+    "/incidents/E-4012": ("GET", "incidents:read"),
+    "/finance/q3-operating-margin": ("GET", "finance:query"),
+    "/approvals/payments-refund/approve": ("POST", "approvals:approve:payments"),
+}
+
+
+@app.get("/docs/all-employees/holiday-calendar")
+def holiday_calendar(c: dict = Depends(require("docs:read:all-employees"))):
+    return {"doc": "Acme Holiday Calendar 2026", "for": c["preferred_username"]}
+
+
+@app.get("/docs/hr/handbook-2026")
+def hr_handbook(c: dict = Depends(require("docs:read:hr"))):
+    return {"doc": "HR Handbook 2026", "page": 14, "answer": "Germany: 16 weeks", "for": c["preferred_username"]}
+
+
+@app.get("/incidents/E-4012")
+def incident(c: dict = Depends(require("incidents:read"))):
+    return {"incident": "E-4012", "status": "open", "for": c["preferred_username"]}
+
+
+@app.get("/finance/q3-operating-margin")
+def q3_margin(c: dict = Depends(require("finance:query"))):
+    return {"metric": "Q3 operating margin", "value": "18.4 percent (fictional)", "for": c["preferred_username"]}
+
+
+@app.post("/approvals/payments-refund/approve")
+def approve(c: dict = Depends(require("approvals:approve:payments"))):
+    return {"approved_by": c["preferred_username"]}

@@ -1,0 +1,161 @@
+"""Train the mini GPT on the Acme corpus: next-token prediction, AdamW, warmup + cosine, gradient clipping.
+
+    python -m minigpt.train --device mps            # Apple Silicon GPU
+    python -m minigpt.train --device cpu --steps 200
+
+Writes checkpoints/mini-gpt.pt, reports/train_log.csv and reports/loss_curve.png.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import time
+from pathlib import Path
+
+import torch
+
+from minigpt import tokenizer as tk
+from minigpt.model import GPTConfig, MiniGPT, save
+
+ROOT = Path(__file__).resolve().parents[1]
+CKPT = ROOT / "checkpoints" / "mini-gpt.pt"
+REPORTS = ROOT / "reports"
+
+
+def pick_device(name: str) -> str:
+    if name != "auto":
+        return name
+    if torch.cuda.is_available():
+        return "cuda"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+def sync(device: str) -> None:
+    if device == "mps":
+        torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()
+
+
+def load_tokens(split: str) -> torch.Tensor:
+    tok = tk.load()
+    text = (ROOT / "data" / f"{split}.txt").read_text(encoding="utf-8")
+    return torch.tensor(tok.encode(text).ids, dtype=torch.long)
+
+
+def batch(data: torch.Tensor, bs: int, T: int, g: torch.Generator, device: str):
+    i = torch.randint(0, len(data) - T - 1, (bs,), generator=g)
+    x = torch.stack([data[j:j + T] for j in i.tolist()])
+    y = torch.stack([data[j + 1:j + T + 1] for j in i.tolist()])
+    return x.to(device), y.to(device)
+
+
+def lr_at(step: int, steps: int, lr: float, warmup: int) -> float:
+    if step < warmup:
+        return lr * (step + 1) / warmup                       # linear warmup
+    u = (step - warmup) / max(1, steps - warmup)
+    return lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * u)))  # cosine down to 10 %
+
+
+@torch.no_grad()
+def evaluate(model, data, bs, T, device, n=10) -> float:
+    model.eval()
+    g = torch.Generator().manual_seed(123)
+    losses = [model(*batch(data, bs, T, g, device))[1].item() for _ in range(n)]
+    model.train()
+    return sum(losses) / len(losses)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train the mini GPT.")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--steps", type=int, default=500)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--warmup", type=int, default=50)
+    ap.add_argument("--n-kv-head", type=int, default=2)
+    ap.add_argument("--moe", action="store_true")
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--out", type=Path, default=CKPT)
+    a = ap.parse_args()
+
+    torch.manual_seed(0)
+    device = pick_device(a.device)
+    cfg = GPTConfig(n_kv_head=a.n_kv_head, moe=a.moe)
+    train, val = load_tokens("train"), load_tokens("val")
+    model = MiniGPT(cfg).to(device)
+    decay = [p for p in model.parameters() if p.dim() >= 2]
+    no_decay = [p for p in model.parameters() if p.dim() < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+                            lr=a.lr, betas=(0.9, 0.95))
+    T = cfg.block_size
+    print(f"device {device} · torch {torch.__version__} · {model.n_params():,} parameters · "
+          f"{cfg.n_layer} layers, d_model {cfg.d_model}, {cfg.n_head} heads, {cfg.n_kv_head} KV heads")
+    print(f"train {len(train):,} tokens · val {len(val):,} tokens · batch {a.batch} x {T} = {a.batch * T:,} tokens/step")
+    first = evaluate(model, val, a.batch, T, device)
+    print(f"step    0  val loss {first:.3f}   (random guess: ln {cfg.vocab_size} = {math.log(cfg.vocab_size):.3f})")
+
+    g = torch.Generator().manual_seed(0)
+    REPORTS.mkdir(exist_ok=True)
+    log = [{"step": 0, "train_loss": "", "val_loss": round(first, 4), "lr": 0, "tokens_per_s": "", "elapsed_s": 0}]
+    sync(device)
+    t0 = t_last = time.perf_counter()
+    acc, n_acc = torch.zeros((), device=device), 0
+    for step in range(1, a.steps + 1):
+        for group in opt.param_groups:
+            group["lr"] = lr_at(step - 1, a.steps, a.lr, a.warmup)
+        x, y = batch(train, a.batch, T, g, device)
+        _, loss = model(x, y)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        acc += loss.detach()                               # stays on the GPU: no sync per step
+        n_acc += 1
+        if step % a.eval_every == 0 or step == a.steps:
+            sync(device)
+            now = time.perf_counter()
+            tps = a.eval_every * a.batch * T / (now - t_last) if step % a.eval_every == 0 else 0
+            running, acc, n_acc = (acc / n_acc).item(), torch.zeros((), device=device), 0
+            v = evaluate(model, val, a.batch, T, device)
+            print(f"step {step:4d}  train loss {running:.3f}  val loss {v:.3f}  lr {group['lr']:.2e}  "
+                  f"{tps:,.0f} tokens/s  {now - t0:5.0f} s", flush=True)
+            log.append({"step": step, "train_loss": round(running, 4), "val_loss": round(v, 4),
+                        "lr": group["lr"], "tokens_per_s": round(tps), "elapsed_s": round(now - t0, 1)})
+            t_last = time.perf_counter()
+    sync(device)
+    total = time.perf_counter() - t0
+    a.out.parent.mkdir(exist_ok=True)
+    save(model.cpu(), a.out, step=a.steps, val_loss=log[-1]["val_loss"], device=device, seconds=round(total, 1))
+    with open(REPORTS / "train_log.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(log[0]))
+        w.writeheader()
+        w.writerows(log)
+    plot(log)
+    print(f"trained {a.steps} steps in {total:.0f} s on {device}; saved {a.out.relative_to(ROOT) if a.out.is_relative_to(ROOT) else a.out}, "
+          f"reports/train_log.csv, reports/loss_curve.png")
+
+
+def plot(log: list[dict]) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(7, 4), dpi=150)
+    tr = [r for r in log if r["train_loss"] != ""]
+    ax.plot([r["step"] for r in tr], [r["train_loss"] for r in tr], "o-", label="train (mean since last eval)")
+    ax.plot([r["step"] for r in log], [r["val_loss"] for r in log], "s-", label="validation")
+    ax.axhline(math.log(2048), color="grey", ls=":", label="ln 2048 (random guess)")
+    ax.set_xlabel("step")
+    ax.set_ylabel("cross-entropy loss")
+    ax.set_title("mini GPT on the Acme corpus")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(REPORTS / "loss_curve.png")
+
+
+if __name__ == "__main__":
+    main()

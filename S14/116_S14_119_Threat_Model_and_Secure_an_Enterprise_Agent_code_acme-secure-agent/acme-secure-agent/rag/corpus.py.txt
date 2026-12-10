@@ -1,0 +1,48 @@
+"""The Acme corpus: markdown files with a small front matter (id, title, acl, label).
+
+`acl` lists the permissions (policy/roles.yaml) that may read the document; deny by default.
+`label` is the sensitivity label that travels with the text (taint, s14-v5).
+Each non-empty body line is one chunk: the documents are short, and a line is one fact.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+DOCS = Path(__file__).resolve().parents[1] / "data" / "docs"
+
+
+@dataclass
+class Chunk:
+    id: str
+    doc: str
+    title: str
+    acl: list[str]
+    label: str
+    text: str
+    emb: list[float] = field(default_factory=list, repr=False)
+
+
+def parse(text: str) -> tuple[dict, str]:
+    _, front, body = text.split("---", 2)
+    return yaml.safe_load(front), body.strip()
+
+
+def load_docs(folder: Path = DOCS) -> dict[str, dict]:
+    docs = {}
+    for p in sorted(folder.glob("*.md")):
+        meta, body = parse(p.read_text(encoding="utf-8"))
+        docs[meta["id"]] = {**meta, "text": body}
+    return docs
+
+
+def chunk_doc(d: dict) -> list[Chunk]:
+    lines = [ln.strip() for ln in d["text"].splitlines() if ln.strip()]
+    return [Chunk(f"{d['id']}#c{i}", d["id"], d["title"], list(d["acl"]), d.get("label", "internal"), ln)
+            for i, ln in enumerate(lines)]
+
+
+def load_chunks(folder: Path = DOCS) -> list[Chunk]:
+    return [c for d in load_docs(folder).values() for c in chunk_doc(d)]

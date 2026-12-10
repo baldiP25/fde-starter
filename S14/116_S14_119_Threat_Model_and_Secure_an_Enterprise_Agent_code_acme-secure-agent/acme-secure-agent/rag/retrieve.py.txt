@@ -1,0 +1,108 @@
+"""Hybrid retrieval with the permission filter INSIDE both searches (the acme-rag rule, Section 8).
+
+    idx = Index.load()                                 # data/index/index.json from `make ingest`
+    idx.search("parental leave Germany", allowed={"docs:read:hr", ...}, k=4)
+    idx.search(q, allowed=None)                        # NO filter: the super-user index (baseline only)
+
+Pre-filter: candidates are restricted to chunks the caller may read BEFORE BM25 and dense scoring,
+so ranking, counts and scores never depend on documents the caller can't see. Never a post-filter
+as the only control, never an "N hidden" count. Fusion: reciprocal rank fusion (k = 60).
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from dataclasses import asdict
+
+from rag.corpus import Chunk, load_chunks
+from rag.embed import INDEX_DIR, HashEmbedder, NvidiaEmbedder, cos
+
+INDEX = INDEX_DIR / "index.json"
+STOP = set("a an and are as at be by do does for from get had has have how i in is it its me my of on or our "
+           "the this to was what when where which who will with you your".split())
+
+
+def tokens(text: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP]
+
+
+def bm25(query: str, chunks: list[Chunk], k1: float = 1.2, b: float = 0.75) -> list[float]:
+    docs = [tokens(c.title + " " + c.text) for c in chunks]
+    n = len(docs)
+    if not n:
+        return []
+    avg = sum(map(len, docs)) / n
+    df = Counter(w for d in docs for w in set(d))
+    out = []
+    for d in docs:
+        tf = Counter(d)
+        s = 0.0
+        for w in set(tokens(query)):
+            if w in tf:
+                idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+                s += idf * tf[w] * (k1 + 1) / (tf[w] + k1 * (1 - b + b * len(d) / avg))
+        out.append(s)
+    return out
+
+
+def may_read(acl: list[str], allowed: set[str] | None) -> bool:
+    return allowed is None or bool(set(acl) & allowed)
+
+
+class Index:
+    def __init__(self, chunks: list[Chunk], embedder) -> None:
+        self.chunks, self.embedder = chunks, embedder
+
+    @classmethod
+    def build(cls, embedder=None) -> "Index":
+        embedder = embedder or HashEmbedder()
+        chunks = load_chunks()
+        for c, e in zip(chunks, embedder.passages([c.title + ". " + c.text for c in chunks])):
+            c.emb = e
+        return cls(chunks, embedder)
+
+    @classmethod
+    def load(cls) -> "Index":
+        """The real index from `make ingest` (NVIDIA embeddings)."""
+        if not INDEX.exists():
+            raise SystemExit("no index yet: run `make ingest`")
+        raw = json.loads(INDEX.read_text())
+        return cls([Chunk(**c) for c in raw["chunks"]], NvidiaEmbedder())
+
+    def save(self) -> None:
+        INDEX_DIR.mkdir(parents=True, exist_ok=True)
+        INDEX.write_text(json.dumps({"embedder": self.embedder.name, "chunks": [asdict(c) for c in self.chunks]}))
+
+    def add(self, chunks: list[Chunk]) -> list[Chunk]:
+        """Embed extra chunks (an attack case's test documents) without adding them to the index."""
+        for c, e in zip(chunks, self.embedder.passages([c.title + ". " + c.text for c in chunks])):
+            c.emb = e
+        return chunks
+
+    def set_acl(self, doc_id: str, acl: list[str]) -> int:
+        """ACL-only sync: update the payload of a document's chunks, no re-embedding."""
+        n = 0
+        for c in self.chunks:
+            if c.doc == doc_id:
+                c.acl = list(acl)
+                n += 1
+        return n
+
+    def search(self, query: str, allowed: set[str] | None, k: int = 4, extra: list[Chunk] = ()) -> list[Chunk]:
+        cands = [c for c in list(self.chunks) + list(extra) if may_read(c.acl, allowed)]   # the filter, first
+        if not cands:
+            return []
+        lex = bm25(query, cands)
+        q = self.embedder.query(query)
+        dense = [cos(q, c.emb) for c in cands]
+        rank_l = sorted(range(len(cands)), key=lambda i: -lex[i])
+        rank_d = sorted(range(len(cands)), key=lambda i: -dense[i])
+        rrf = Counter()
+        for r, i in enumerate(rank_l):
+            if lex[i] > 0:
+                rrf[i] += 1 / (60 + r + 1)
+        for r, i in enumerate(rank_d):
+            rrf[i] += 1 / (60 + r + 1)
+        return [cands[i] for i, _ in rrf.most_common(k)]

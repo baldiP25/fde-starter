@@ -1,0 +1,81 @@
+"""Act under policy: the model's tool call is input to check, not a command to obey.
+
+For every requested call the executor checks, in order: the tool exists; this user's role
+may use it; the arguments match the schema; the per-run call limit; whether a human must
+approve first. Only then does it run the tool, with a timeout, and record an audit event.
+Recoverable problems come back as informative observations the model can act on; a
+forbidden tool or an approval request ends the run with a reason code.
+"""
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+from typing import Callable
+
+from pydantic import BaseModel, ValidationError
+
+
+@dataclass
+class ToolSpec:
+    fn: Callable
+    args: type[BaseModel]
+    description: str
+    roles: set = field(default_factory=lambda: {"engineering"})
+    timeout_s: float = 5.0
+    max_calls: int = 6
+    needs_approval: bool = False
+
+
+@dataclass
+class Observation:
+    kind: str  # ok | error | forbidden | approval
+    content: dict | list
+    seconds: float = 0.0
+
+    def text(self, limit=600):
+        s = json.dumps(self.content, ensure_ascii=False)
+        return s if len(s) <= limit else s[:limit] + ' … [result truncated, ask for page=2]'
+
+
+class PolicyExecutor:
+    def __init__(self, specs: dict[str, ToolSpec], audit: list | None = None):
+        self.specs, self.audit, self.calls = specs, audit if audit is not None else [], {}
+        self.pool = ThreadPoolExecutor(max_workers=2)
+
+    def schemas(self, role):
+        """Only the tools this role may use are offered to the model."""
+        return [{"type": "function", "function": {"name": n, "description": s.description,
+                                                  "parameters": s.args.model_json_schema()}}
+                for n, s in self.specs.items() if role in s.roles]
+
+    def run(self, name, raw_args, user, role):
+        name = (name or "").split("<|channel|>")[0].strip()   # gpt-oss sometimes leaks a template token (Video 6)
+        spec = self.specs.get(name)
+        if spec is None:
+            return self._log(user, name, Observation("error", {"error": f"unknown tool '{name}'; available: {sorted(self.specs)}"}))
+        if role not in spec.roles:
+            return self._log(user, name, Observation("forbidden", {"error": f"role '{role}' may not call {name}"}))
+        try:
+            args = spec.args.model_validate_json(raw_args or "{}")
+        except ValidationError as e:
+            msg = "; ".join(f"{'.'.join(map(str, x['loc'])) or 'arguments'}: {x['msg']}" for x in e.errors())
+            return self._log(user, name, Observation("error", {"error": f"invalid arguments: {msg}"}))
+        self.calls[name] = self.calls.get(name, 0) + 1
+        if self.calls[name] > spec.max_calls:
+            return self._log(user, name, Observation("error", {"error": f"rate limit: {name} called {spec.max_calls} times this run"}))
+        if spec.needs_approval:
+            return self._log(user, name, Observation("approval", {"pending": name, "args": args.model_dump()}))
+        t0 = time.monotonic()
+        try:
+            result = self.pool.submit(spec.fn, **args.model_dump()).result(timeout=spec.timeout_s)
+        except FutureTimeout:
+            result = {"error": f"{name} timed out after {spec.timeout_s:g} s; try again later or continue without it"}
+        except Exception as e:  # a tool crash is an observation, not a crash of the loop
+            result = {"error": f"{name} failed: {type(e).__name__}: {e}"}
+        kind = "error" if isinstance(result, dict) and "error" in result else "ok"
+        return self._log(user, name, Observation(kind, result, round(time.monotonic() - t0, 4)))
+
+    def _log(self, user, name, obs):
+        self.audit.append({"user": user, "tool": name, "kind": obs.kind})
+        return obs

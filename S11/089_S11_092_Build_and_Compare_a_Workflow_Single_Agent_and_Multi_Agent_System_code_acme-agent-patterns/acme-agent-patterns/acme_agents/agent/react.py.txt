@@ -1,0 +1,71 @@
+"""ReAct on native tool calls (Yao et al., 2022, arXiv:2210.03629), Section 11, Video 5.
+
+The "Thought: / Action:" text format becomes tool-call messages; the control flow is the same: one
+model call per step, every observation goes back into the context before the next decision. It
+reuses Video 4's machinery: the loop (inspect, nine stop reasons) and the policy executor (unknown or
+not-allowed tools become error observations, never a crash).
+
+    python -m acme_agents.agent.react --world existing
+"""
+from __future__ import annotations
+
+import argparse
+import json
+
+from pydantic import BaseModel, Field
+
+from acme_agents.agent.incident import CommentArgs, PageArgs, ServiceArgs, CodeArgs, SearchArgs
+from acme_agents.agent.loop import Budget, Result, run_agent
+from acme_agents.agent.policy_executor import PolicyExecutor, ToolSpec
+from acme_agents.world import World
+
+TASK = ("Pager at 02:10: payments-service error E-4012 is spiking on checkout. "
+        "Handle it: find who owns the service and who must be told, check the status page, "
+        "get the runbook step, make sure there is exactly one ticket for this incident "
+        "(open one, or update the one that exists), and draft a short update for my manager.")
+
+
+class CreateArgs(BaseModel):
+    title: str = Field(min_length=5, max_length=120)
+    service: str
+    error_code: str
+    severity: str = Field(description="sev1 | sev2 | sev3")
+
+
+class NoArgs(BaseModel):
+    pass
+
+
+def world_specs(world: World) -> dict[str, ToolSpec]:
+    return {
+        "lookup_oncall": ToolSpec(world.lookup_oncall, ServiceArgs, "Who owns a service: team, on-call engineer and their manager."),
+        "check_status": ToolSpec(world.check_status, ServiceArgs, "Current status-page entry for a service."),
+        "get_runbook": ToolSpec(world.get_runbook, CodeArgs, "Runbook section for an error code."),
+        "search_tickets": ToolSpec(world.search_tickets, SearchArgs, "Find incident tickets for a service and error code."),
+        "create_ticket": ToolSpec(world.create_ticket, CreateArgs, "Open a NEW incident ticket. Returns its id."),
+        "add_ticket_comment": ToolSpec(world.add_ticket_comment, CommentArgs, "Add a comment to an EXISTING ticket."),
+        "get_update_template": ToolSpec(world.get_update_template, NoArgs, "Acme's template for updates to a manager."),
+        "page_person": ToolSpec(world.page_person, PageArgs, "Page a person (needs human approval).", needs_approval=True),
+    }
+
+
+def react(task: str, world: World, llm, user: str = "priya", role: str = "engineering", max_steps: int = 12) -> Result:
+    """One model call per step; stop on a final answer, max_steps, or any of the loop's other reasons."""
+    return run_agent(task, user, role, llm, PolicyExecutor(world_specs(world)), Budget(max_steps=max_steps))
+
+
+if __name__ == "__main__":
+    from acme_agents.agent.turns import nvidia_llm
+    from acme_agents.llm import Meter
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--world", default="existing", choices=["calm", "existing"])
+    a = ap.parse_args()
+    world, meter = World(a.world), Meter()
+    r = react(TASK, world, nvidia_llm(meter))
+    for e in r.trace:
+        if e["phase"] in ("act", "stop"):
+            print(json.dumps(e)[:150])
+    print(f"stop={r.stop_reason} steps={r.steps} model_calls={meter.calls} tokens={r.tokens} "
+          f"created={world.created} commented={[t for t, _ in world.comments]} ticket_ok={world.ticket_ok()}")
+    print(r.answer)

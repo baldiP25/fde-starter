@@ -1,0 +1,24 @@
+"""NeMo Agent Toolkit configs are well formed (s17-v8). NAT itself is not imported (separate venv)."""
+import json
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_workflow_and_eval_configs():
+    wf = yaml.safe_load((ROOT / "nat" / "acme_workflow.yml").read_text())
+    ev = yaml.safe_load((ROOT / "nat" / "acme_eval.yml").read_text())
+    for cfg in (wf, ev):
+        assert cfg["workflow"]["_type"] == "tool_calling_agent"
+        assert set(cfg["workflow"]["tool_names"]) == set(cfg["functions"])
+        assert cfg["llms"]["nim_llm"]["model_name"] == "openai/gpt-oss-20b"
+    data = ev["eval"]["general"]["dataset"]["file_path"]
+    assert (ROOT / data).exists() and len(json.loads((ROOT / data).read_text())) == 5
+    assert ev["eval"]["general"]["output_dir"] == "./results/nat_eval"
+
+
+def test_plugin_entry_point():
+    py = (ROOT / "nat" / "acme_nat_tools" / "pyproject.toml").read_text()
+    assert '[project.entry-points."nat.components"]' in py and "acme_nat_tools.register" in py

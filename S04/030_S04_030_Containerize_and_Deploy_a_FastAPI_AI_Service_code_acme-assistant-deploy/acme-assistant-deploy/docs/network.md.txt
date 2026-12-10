@@ -1,0 +1,12 @@
+# Allowed network flows (acme-assistant, reference)
+
+Every flow the assistant's network allows. If a flow isn't on this list, it shouldn't exist.
+Reference material for Section 4 Video 2; not deployed in this course.
+
+| From | To | Port | Why |
+|---|---|---|---|
+| internet | alb-sg (ALB, public subnets) | 443 | HTTPS for users |
+| alb-sg | api-sg (Fargate tasks, app subnets) | 8000 | requests + /healthz health checks |
+| api-sg | db-sg (RDS Postgres, data subnets) | 5432 | Postgres |
+| api-sg | NAT gateway → integrate.api.nvidia.com | 443 | LLM calls |
+| api-sg | S3 gateway endpoint (acme-docs bucket) | 443 | read documents |

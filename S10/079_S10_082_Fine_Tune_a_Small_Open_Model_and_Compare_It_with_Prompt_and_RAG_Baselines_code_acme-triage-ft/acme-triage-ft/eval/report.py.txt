@@ -1,0 +1,91 @@
+"""make report: one scorecard from every eval/results/<config>.json, plus a chart.
+
+Writes reports/scorecard.md and reports/scorecard.png and prints the table.
+"Per 1k tickets": local configurations cost laptop time (p50 latency x 1,000, one at a time);
+the hosted one costs tokens (prompt + output; reasoning tokens included). Prices depend on your
+provider, so we report the quantities, not dollars.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+from triage.config import CACHE, REPORTS, RESULTS, settings
+
+ORDER = ["prompt-0shot", "prompt-4shot", "rag-4shot", "ft", "ft-rag", "hosted"]
+COLS = [("valid_json", "JSON"), ("category", "categ"), ("priority", "prio"), ("team", "team"),
+        ("policy_ref", "polref"), ("policy_qa", "facts"), ("general", "gen.")]
+
+
+def load() -> list[dict]:
+    out = []
+    for name in ORDER:
+        f = RESULTS / f"{name}.json"
+        if f.exists():
+            out.append(json.loads(f.read_text()))
+    return out
+
+
+def per_1k(r: dict) -> str:
+    m = r["metrics"]
+    if r["config"] == "hosted":
+        return f"{(m['prompt_tokens'] + m['output_tokens']) * 1000 / 1e6:.2f}M tok"
+    return f"{m['latency_p50_s'] * 1000 / 60:.0f} min"
+
+
+def main() -> int:
+    rows = load()
+    if not rows:
+        sys.exit("no results yet - run `make baselines` and `make eval`")
+    n = rows[0]["n"]
+    head = f"{'configuration':<24}" + "".join(f"{h:>7}" for _, h in COLS) + f"{'p50 s':>7}{'prompt':>7}{'per 1k':>10}"
+    lines = [f"tickets {n['tickets']} ({n['new_types']} of new types) · policy facts {n['policy']} · general {n['general']}"
+             f" · latency: median of {n['latency']} single requests", head, "-" * len(head)]
+    for r in rows:
+        m = r["metrics"]
+        lines.append(f"{r['label']:<24}" + "".join(f"{m[k]:>6.0f}%" for k, _ in COLS)
+                     + f"{m['latency_p50_s']:>7.2f}{m['prompt_tokens']:>7}{per_1k(r):>10}")
+    lines += ["JSON = valid envelope · polref = right policy ID · facts = policy questions · gen. = general slice",
+              "", f"new ticket types only ({n['new_types']} tickets from 8 held-out templates):  category  polref"]
+    for r in rows:
+        m = r["metrics"]
+        lines.append(f"  {r['label']:<24}{'':>39}{m['category_new_types']:>8.0f}%{m['policy_ref_new_types']:>7.0f}%")
+    text = "\n".join(lines)
+    print(text)
+    REPORTS.mkdir(exist_ok=True)
+    (REPORTS / "scorecard.md").write_text("```\n" + text + "\n```\n")
+    chart(rows)
+    print("\nreports/scorecard.md  reports/scorecard.png")
+    return 0
+
+
+def chart(rows: list[dict]) -> None:
+    os.environ.setdefault("MPLCONFIGDIR", str(CACHE / "mpl"))
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    keys = [("valid_json", "valid JSON"), ("category", "category"), ("priority", "priority"), ("team", "team"),
+            ("policy_ref", "policy ref"), ("policy_qa", "policy facts"), ("general", "general")]
+    colors = ["#94A3B8", "#64748B", "#38BDF8", "#2DD4BF", "#14B8A6", "#F59E0B"]
+    x = np.arange(len(keys))
+    w = 0.8 / len(rows)
+    fig, ax = plt.subplots(figsize=(11, 4.8), dpi=150)
+    for i, r in enumerate(rows):
+        ax.bar(x + (i - (len(rows) - 1) / 2) * w, [r["metrics"][k] for k, _ in keys], w, label=r["label"],
+               color=colors[ORDER.index(r["config"]) % len(colors)])
+    ax.set_xticks(x, [lab for _, lab in keys])
+    ax.set_ylabel("% correct")
+    ax.set_ylim(0, 105)
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(ncol=3, fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.1))
+    ax.set_title(f"Acme triage: prompt vs RAG vs LoRA fine-tune ({settings().base_model.split('/')[-1]}, MLX)")
+    fig.tight_layout()
+    fig.savefig(REPORTS / "scorecard.png")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

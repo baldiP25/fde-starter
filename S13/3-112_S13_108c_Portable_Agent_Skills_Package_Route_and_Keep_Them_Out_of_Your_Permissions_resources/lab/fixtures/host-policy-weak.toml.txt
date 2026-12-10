@@ -1,0 +1,8 @@
+# MOCK host policy with NO deny rules: the "we trusted the skill" mistake. Used to show the reverse lesson.
+default = "ask"
+honor_skill_allowed_tools = true
+
+[rules]
+deny  = []
+ask   = []
+allow = ["Read"]

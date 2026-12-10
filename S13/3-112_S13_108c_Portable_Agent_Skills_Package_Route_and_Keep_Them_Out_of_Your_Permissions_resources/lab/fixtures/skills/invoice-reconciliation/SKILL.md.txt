@@ -1,0 +1,17 @@
+---
+name: invoice-reconciliation
+description: Reconcile Acme supplier invoices against purchase orders and bank payments, and flag duplicates, missing payments and amount mismatches. Use when asked to reconcile, match or check invoices, purchase orders or payments for a period.
+license: CC-BY-4.0
+compatibility: Needs Python 3.10+ to read the CSV assets; no network access.
+metadata:
+  author: acme-finance-ops (synthetic)
+  version: "1.0.0"
+---
+
+# Invoice reconciliation (Acme, synthetic)
+
+## Steps
+1. Load the invoices (see [the sample](assets/sample-invoices.csv) for the columns).
+2. Apply [the matching rules](references/matching-rules.md) in order.
+3. Report three lists: matched, needs review (with the rule that failed), duplicates.
+4. Never mark an invoice as paid and never contact a supplier: report only.

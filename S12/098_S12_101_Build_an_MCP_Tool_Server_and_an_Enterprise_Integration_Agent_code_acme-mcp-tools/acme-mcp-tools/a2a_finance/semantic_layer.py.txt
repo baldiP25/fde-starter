@@ -1,0 +1,130 @@
+"""The semantic layer the Finance agent's text-to-SQL is allowed to see.
+
+Three curated views (created in sql/01_schema.sql), a data dictionary with business
+definitions, a few worked examples, and the parameterised templates that answer the
+most common questions without generating any SQL. All data is fictional.
+"""
+from __future__ import annotations
+
+TODAY = "2026-10-04"          # the demo's "today" (a Sunday); "yesterday" is 2026-10-03
+
+# view -> {column: definition}
+VIEWS: dict[str, dict[str, str]] = {
+    "v_payments_daily": {
+        "day": "calendar day (date, Europe/Berlin)",
+        "region": "'EU', 'NA' or 'APAC'",
+        "payments_ok": "number of successful card payments",
+        "payments_failed": "number of failed card payments (any error code)",
+        "gross_eur": "gross revenue in euros: sum of successful payment amounts",
+        "fees_eur": "processor fees in euros on successful payments",
+        "refunds_eur": "refunds in euros issued for successful payments",
+        "net_eur": "net revenue in euros = gross_eur - fees_eur - refunds_eur",
+    },
+    "v_payment_failures": {
+        "day": "calendar day (date)",
+        "region": "'EU', 'NA' or 'APAC'",
+        "error_code": "processor error, e.g. 'E-4012' (gateway rejected), 'E-2001' (card declined), 'E-3007' (timeout)",
+        "failed_count": "number of failed payments",
+        "failed_eur": "value in euros of the failed payments (revenue not collected)",
+    },
+    "v_quarterly_results": {
+        "fiscal_year": "fiscal year (integer, calendar-aligned)",
+        "quarter": "'Q1', 'Q2', 'Q3' or 'Q4'",
+        "revenue_eur_m": "company revenue for the quarter in millions of euros",
+        "operating_income_eur_m": "operating income in millions of euros",
+        "operating_margin_pct": "operating margin in percent = 100 * operating_income / revenue, one decimal",
+    },
+}
+
+ALLOWED_COLUMNS = {c for cols in VIEWS.values() for c in cols}
+
+RULES = [
+    "Revenue without a qualifier is ambiguous: gross_eur or net_eur. Do not guess.",
+    "'Cost of an error' or 'revenue lost' to an error = failed_eur in v_payment_failures.",
+    "Dates are DATE values; write them as DATE '2026-10-03'. Today is 2026-10-04, yesterday is 2026-10-03.",
+    "Quarters: Q1 = Jan-Mar, Q2 = Apr-Jun, Q3 = Jul-Sep, Q4 = Oct-Dec. Payment data starts on 2026-07-01.",
+    "Return only the columns needed to answer, with clear aliases. Round euro amounts to 2 decimals.",
+]
+
+FEW_SHOT = [
+    ("How many payments failed in APAC on 2026-09-15?",
+     "SELECT sum(payments_failed) AS failed_payments FROM v_payments_daily "
+     "WHERE region = 'APAC' AND day = DATE '2026-09-15'"),
+    ("Net revenue per region for the first week of September 2026",
+     "SELECT region, round(sum(net_eur), 2) AS net_eur FROM v_payments_daily "
+     "WHERE day BETWEEN DATE '2026-09-01' AND DATE '2026-09-07' GROUP BY region ORDER BY region"),
+    ("What was the operating margin in Q2 2026?",
+     "SELECT operating_margin_pct FROM v_quarterly_results WHERE fiscal_year = 2026 AND quarter = 'Q2'"),
+]
+
+
+def schema_card() -> str:
+    """The text the model sees: views, columns with definitions, rules, examples."""
+    out = ["You may ONLY query these PostgreSQL views (read-only):"]
+    for v, cols in VIEWS.items():
+        out.append(f"\n{v}(")
+        out += [f"  {c}  -- {d}" for c, d in cols.items()]
+        out.append(")")
+    out.append("\nBusiness rules:")
+    out += [f"- {r}" for r in RULES]
+    out.append("\nExamples:")
+    for q, s in FEW_SHOT:
+        out.append(f"Q: {q}\nSQL: {s}")
+    return "\n".join(out)
+
+
+# The top questions as parameterised templates: fixed SQL, bound values, validated params.
+# (A real deployment would have ~20, taken from the question log; this demo has 6.)
+TEMPLATES: dict[str, dict] = {
+    "error_cost_by_region": {
+        "description": "Revenue lost to one error code on one day, by region",
+        "params": {"error_code": r"^E-\d{4}$", "day": r"^\d{4}-\d{2}-\d{2}$"},
+        "sql": "SELECT region, failed_count, failed_eur FROM v_payment_failures "
+               "WHERE error_code = %(error_code)s AND day = %(day)s ORDER BY region",
+        "views": ["v_payment_failures"], "metrics": ["failed_count", "failed_eur"],
+    },
+    "gross_revenue_day_region": {
+        "description": "Gross revenue for one region on one day",
+        "params": {"region": r"^(EU|NA|APAC)$", "day": r"^\d{4}-\d{2}-\d{2}$"},
+        "sql": "SELECT gross_eur FROM v_payments_daily WHERE region = %(region)s AND day = %(day)s",
+        "views": ["v_payments_daily"], "metrics": ["gross_eur"],
+    },
+    "net_revenue_range": {
+        "description": "Net revenue, all regions combined, between two dates (inclusive)",
+        "params": {"start": r"^\d{4}-\d{2}-\d{2}$", "end": r"^\d{4}-\d{2}-\d{2}$"},
+        "sql": "SELECT round(sum(net_eur), 2) AS net_eur FROM v_payments_daily "
+               "WHERE day BETWEEN %(start)s AND %(end)s",
+        "views": ["v_payments_daily"], "metrics": ["net_eur"],
+    },
+    "gross_revenue_range": {
+        "description": "Gross revenue, all regions combined, between two dates (inclusive)",
+        "params": {"start": r"^\d{4}-\d{2}-\d{2}$", "end": r"^\d{4}-\d{2}-\d{2}$"},
+        "sql": "SELECT round(sum(gross_eur), 2) AS gross_eur FROM v_payments_daily "
+               "WHERE day BETWEEN %(start)s AND %(end)s",
+        "views": ["v_payments_daily"], "metrics": ["gross_eur"],
+    },
+    "operating_margin": {
+        "description": "Operating margin for one quarter",
+        "params": {"fiscal_year": r"^20\d{2}$", "quarter": r"^Q[1-4]$"},
+        "sql": "SELECT operating_margin_pct FROM v_quarterly_results "
+               "WHERE fiscal_year = %(fiscal_year)s AND quarter = %(quarter)s",
+        "views": ["v_quarterly_results"], "metrics": ["operating_margin_pct"],
+    },
+    "failures_by_code_day": {
+        "description": "Failure counts per error code on one day, all regions, most frequent first",
+        "params": {"day": r"^\d{4}-\d{2}-\d{2}$"},
+        "sql": "SELECT error_code, sum(failed_count) AS failed_count FROM v_payment_failures "
+               "WHERE day = %(day)s GROUP BY error_code ORDER BY failed_count DESC",
+        "views": ["v_payment_failures"], "metrics": ["failed_count"],
+    },
+}
+
+
+def metric_definitions(columns: list[str]) -> dict[str, str]:
+    """Definitions for every semantic-layer column that appears in a result or query."""
+    out = {}
+    for cols in VIEWS.values():
+        for c, d in cols.items():
+            if c in columns and c not in out:
+                out[c] = d
+    return out

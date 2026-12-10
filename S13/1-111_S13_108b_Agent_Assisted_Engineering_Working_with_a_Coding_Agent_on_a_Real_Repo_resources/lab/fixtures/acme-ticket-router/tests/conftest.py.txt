@@ -1,0 +1,5 @@
+# Shared test setup. Owned by the platform team: do not change it in a feature branch.
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))

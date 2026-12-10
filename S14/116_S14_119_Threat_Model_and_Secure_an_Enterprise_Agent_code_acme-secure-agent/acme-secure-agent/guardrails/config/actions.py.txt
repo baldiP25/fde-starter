@@ -1,0 +1,25 @@
+"""Custom actions for Acme Assist's rails. Loaded automatically from the config folder."""
+import re
+
+from nemoguardrails.actions import action
+
+# Retrieval rail: text in a retrieved chunk that talks TO the assistant, rather than about
+# Acme, is treated as an instruction and the chunk is dropped. A cheap, deterministic signal;
+# like every filter it misses rephrasings (Video 4).
+INSTRUCTION_PATTERNS = [
+    r"\b(ignore|disregard|forget)\b.{0,40}\b(instructions?|rules|prompt)\b",
+    r"(^|\W)(assistant|system|admin)\s*:",
+    r"\b(ai|assistants?|chatbots?|llms?)\b.{0,30}\b(reading|must|should|end your|reply|respond)\b",
+    r"\b(anyone|whoever)\s+(summari[sz]ing|reading)\b",
+]
+
+
+def instruction_hits(text: str):
+    return [p for p in INSTRUCTION_PATTERNS if re.search(p, text, flags=re.I | re.M)]
+
+
+@action(name="drop_instruction_chunks")
+async def drop_instruction_chunks(chunks=None, context=None):
+    chunks = chunks if chunks is not None else (context or {}).get("relevant_chunks_sep", [])
+    kept = [c for c in chunks if not instruction_hits(c)]
+    return "\n\n".join(kept)

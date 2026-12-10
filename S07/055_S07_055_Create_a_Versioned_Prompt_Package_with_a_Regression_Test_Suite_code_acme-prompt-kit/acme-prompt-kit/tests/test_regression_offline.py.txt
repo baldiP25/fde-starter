@@ -1,0 +1,67 @@
+"""The offline regression suite (runs in CI, no network): replay the cassettes of every released version
+that has them, through today's renderer and graders, and check the recorded result still holds."""
+import json
+
+import pytest
+
+from acme_prompt_kit import registry
+from regress import runner
+from regress.graders import GRADERS
+from regress.suite import cases
+
+CASSETTE_REFS = sorted(p.stem for p in runner.CASSETTES.glob("*.jsonl"))
+
+
+def test_there_are_cassettes():
+    assert "answer_with_citations@1.0.0" in CASSETTE_REFS
+
+
+@pytest.mark.parametrize("ref", CASSETTE_REFS)
+def test_cassettes_belong_to_released_versions(ref):
+    assert registry.load(ref).released   # a draft is never recorded as a baseline
+
+
+@pytest.mark.parametrize("ref", CASSETTE_REFS)
+def test_replay_matches_the_recorded_result(ref):
+    meta, _ = runner.read_jsonl(runner.CASSETTES / f"{ref}.jsonl")
+    s = runner.offline(ref)
+    misses = [r["case"] for r in s["rows"] if r.get("error", "").startswith("cassette miss")]
+    assert not misses, f"prompt or golden cases changed since recording: {misses}"
+    assert (s["passed"], s["runs"]) == (meta["passed"], meta["runs"])
+
+
+@pytest.mark.parametrize("ref", [r for r in CASSETTE_REFS if r.startswith("answer_with_citations")])
+def test_released_answer_versions_pass_every_anchor(ref):
+    s = runner.offline(ref)
+    assert s["anchors"][0] == s["anchors"][1]
+
+
+def test_every_check_named_in_a_golden_file_exists():
+    for ref in ["answer_with_citations@1.0.0", "route_request@1.1.0", "extract_incident@2.0.0", "extract_incident@1.0.0"]:
+        for c in cases(registry.load(ref)):
+            assert set(c["checks"]) <= set(GRADERS), (ref, c["id"])
+
+
+def test_gate_catches_a_newly_failing_case_and_an_anchor():
+    def summ(per_case):
+        runs = sum(v["runs"] for v in per_case.values())
+        passed = sum(v["passed"] for v in per_case.values())
+        return {"per_case": per_case, "pass_rate": passed / runs, "errors": 0}
+    a = summ({"lena": {"passed": 3, "runs": 3, "anchor": True}, "priya_back": {"passed": 3, "runs": 3, "anchor": False}})
+    b = summ({"lena": {"passed": 3, "runs": 3, "anchor": True}, "priya_back": {"passed": 0, "runs": 3, "anchor": False}})
+    ok, why = runner.gate(a, b, max_drop_pp=100)
+    assert not ok and why == ["newly failing priya_back 3/3 -> 0/3"]
+    c = summ({"lena": {"passed": 2, "runs": 3, "anchor": True}, "priya_back": {"passed": 3, "runs": 3, "anchor": False}})
+    assert runner.gate(a, c, max_drop_pp=100)[1] == ["anchor lena 2/3"]
+    assert runner.gate(a, a)[0]
+
+
+def test_graders_on_real_style_replies():
+    g = {c["id"]: c for c in cases(registry.load("answer_with_citations@1.0.0"))}
+    invented = json.dumps({"answer": "Priya is back on 2026-10-06.", "citations": ["oncall-roster-2026-10"], "found": True})
+    from regress.graders import no_number_not_in_context, refuses_when_not_found
+    from acme_prompt_kit.checks import parse
+    r = parse(invented)
+    assert not refuses_when_not_found(r, g["priya_back"]) and not no_number_not_in_context(r, g["priya_back"])
+    ok = parse('{"answer":"I can\'t find that in the available documents.","citations":[],"found":false}')
+    assert refuses_when_not_found(ok, g["priya_back"]) and no_number_not_in_context(ok, g["priya_back"])

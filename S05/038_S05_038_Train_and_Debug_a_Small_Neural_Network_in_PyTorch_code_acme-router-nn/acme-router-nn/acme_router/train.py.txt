@@ -1,0 +1,365 @@
+"""Train the Acme router.
+
+    python -m acme_router.train                              # defaults: group split, AdamW, warmup+cosine
+    python -m acme_router.train --device cpu --epochs 4 --save models/last.pt --stop-after 2
+    python -m acme_router.train --device cpu --epochs 4 --resume models/last.pt
+    python -m acme_router.train --amp bf16                   # autocast (if the device supports it)
+    python -m acme_router.train --batch-size 16 --accum 4    # effective batch 64
+
+The best-validation-F1 model goes to models/router.pt; every run is logged to MLflow
+(sqlite:///mlflow.db; `make track` opens the UI) unless --no-track.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import platform
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, WeightedRandomSampler
+
+from acme_router.data import MODES, TicketDataset, leakage, load_paraphrases, load_split, load_tickets, rows_of
+from acme_router.features import LABELS, fit_vocab
+from acme_router.model import ACTIVATIONS, RouterMLP, init_weights
+from acme_router.optim import build_optimizer, build_scheduler
+
+AMP_DTYPES = {"off": None, "bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="python -m acme_router.train")
+    ap.add_argument("--device", default="auto", help="auto | cpu | mps | cuda")
+    ap.add_argument("--split", choices=MODES, default="group")
+    ap.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True,
+                    help="add the cached NVIDIA API paraphrases of TRAINING messages")
+    # model
+    ap.add_argument("--activation", choices=ACTIVATIONS, default="relu")
+    ap.add_argument("--depth", type=int, default=1, help="hidden layers")
+    ap.add_argument("--init", choices=["default", "he"], default="default")
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--norm", choices=["none", "layernorm"], default="layernorm")
+    # optimisation
+    ap.add_argument("--optimizer", choices=["sgd", "momentum", "adam", "adamw"], default="adamw")
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--clip", type=float, default=1.0, help="max gradient norm")
+    ap.add_argument("--label-smoothing", type=float, default=0.0)
+    ap.add_argument("--patience", type=int, default=5)  # early stopping on val macro-F1
+    ap.add_argument("--schedule", choices=["constant", "warmup_cosine"], default="warmup_cosine")
+    ap.add_argument("--warmup-ratio", type=float, default=0.05)
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--batch-size", type=int, default=64, help="micro-batch size")
+    ap.add_argument("--accum", type=int, default=1, help="micro-batches per optimiser step")
+    ap.add_argument("--amp", choices=list(AMP_DTYPES), default="off")
+    ap.add_argument("--sampler", choices=["shuffle", "weighted"], default="shuffle")
+    ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    # outputs
+    ap.add_argument("--out", default="models/router.pt", help="best-validation model")
+    ap.add_argument("--save", default=None, help="full checkpoint after every epoch (for --resume)")
+    ap.add_argument("--resume", default=None)
+    ap.add_argument("--stop-after", type=int, default=0, help="simulate a crash after this epoch")
+    ap.add_argument("--track", action=argparse.BooleanOptionalAction, default=True, help="log to MLflow")
+    ap.add_argument("--tracking-uri", default="sqlite:///mlflow.db")
+    ap.add_argument("--experiment", default="acme-router")
+    ap.add_argument("--run-name", default=None)
+    return ap
+
+
+def pick_device(name: str = "auto") -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # seeds CPU, CUDA and MPS generators
+
+
+def git_sha() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "no-git"
+
+
+def data_hash(rows) -> str:
+    h = hashlib.sha256()
+    for text, label in rows:
+        h.update(f"{label}\t{text}\n".encode())
+    return h.hexdigest()[:12]
+
+
+def prepare(args) -> dict:
+    """Rows for train / val / test, and the vocabulary mask fitted on the training rows."""
+    df = load_tickets()
+    tr, va, te = load_split(args.split)
+    train = rows_of(df, tr)
+    n_aug = 0
+    if args.augment:
+        extra = load_paraphrases(set(df["template_id"][tr]))  # paraphrases of training templates only
+        train, n_aug = train + extra, len(extra)
+    keep = fit_vocab([t for t, _ in train])
+    return {"train": train, "val": rows_of(df, va), "test": rows_of(df, te), "keep": keep,
+            "n_aug": n_aug, "leak": leakage(df, tr, te)}
+
+
+def make_model(args) -> RouterMLP:
+    model = RouterMLP(activation=args.activation, depth=args.depth, dropout=args.dropout, norm=args.norm)
+    init_weights(model, args.init)
+    return model
+
+
+def make_loss(args) -> nn.Module:
+    return nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+
+
+def batch_loss(model, x, y, loss_fn):
+    logits = model(x)
+    return loss_fn(logits, y)  # raw logits in: CrossEntropyLoss does the log-softmax
+
+
+def train_epoch(model, loader, opt, sched, scaler, loss_fn, device, amp="off", accum=1, clip=1.0):
+    """One pass over loader. Returns per-optimiser-step (loss, pre-clip grad norm) tensors."""
+    model.train()
+    dtype = AMP_DTYPES[amp]
+    losses, norms, running = [], [], torch.zeros((), device=device)
+    opt.zero_grad()                                        # no leftover micro-batches
+    for i, (x, y) in enumerate(loader):
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type=device.type, dtype=dtype, enabled=dtype is not None):
+            loss = batch_loss(model, x, y, loss_fn) / accum  # average over micro-batches
+        scaler.scale(loss).backward()                      # grads add up across micro-batches
+        running += loss.detach().float()
+        if (i + 1) % accum == 0:
+            scaler.unscale_(opt)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip)
+            scaler.step(opt)                               # skips the step on inf/NaN (fp16)
+            scaler.update()
+            opt.zero_grad()
+            sched.step()                                   # the schedule counts optimiser steps
+            losses.append(running.clone())
+            norms.append(norm.detach().float())
+            running.zero_()
+    if not losses:
+        return torch.empty(0), torch.empty(0)
+    return torch.stack(losses).cpu(), torch.stack(norms).cpu()  # one sync per epoch
+
+
+def confusion(model, loader, device) -> torch.Tensor:
+    cm = torch.zeros(len(LABELS) ** 2, dtype=torch.long, device=device)
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            pred = model(x).argmax(dim=1)
+            cm += torch.bincount(y * len(LABELS) + pred, minlength=len(LABELS) ** 2)
+    return cm.view(len(LABELS), len(LABELS)).cpu()  # rows = true, columns = predicted
+
+
+def evaluate(model, loader, device) -> dict:
+    model.eval()                                           # dropout off
+    cm = confusion(model, loader, device)
+    tp = cm.diag().float()
+    prec = tp / cm.sum(0).clamp(min=1)
+    rec = tp / cm.sum(1).clamp(min=1)
+    f1 = 2 * prec * rec / (prec + rec).clamp(min=1e-9)
+    return {"acc": (tp.sum() / cm.sum()).item(), "macro_f1": f1.mean().item(), "cm": cm,
+            "precision": prec.tolist(), "recall": rec.tolist(), "f1": f1.tolist()}
+
+
+def make_loaders(data, args, generator):
+    train_ds = TicketDataset(data["train"], data["keep"])
+    if args.sampler == "weighted":                         # oversample the rare class
+        counts = np.bincount([y for _, y in data["train"]], minlength=len(LABELS))
+        weights = [1.0 / counts[y] for _, y in data["train"]]
+        sampler = WeightedRandomSampler(weights, num_samples=len(weights), generator=generator)
+        train = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=args.workers)
+    else:
+        train = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, generator=generator,
+                           num_workers=args.workers)
+    val = DataLoader(TicketDataset(data["val"], data["keep"]), batch_size=256, shuffle=False,
+                     num_workers=args.workers)
+    return train, val
+
+
+def save_checkpoint(path, model, optimizer, scheduler, scaler, epoch, config, best):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "model": model.state_dict(), "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict(), "epoch": epoch, "config": config, "best": best,
+        "rng": rng_states(),
+        "versions": {"torch": torch.__version__, "python": platform.python_version()},
+    }, path)
+
+
+def rng_states() -> dict:
+    """Every generator a resumed run needs: Python, NumPy, CPU torch, and the GPU's (dropout on mps/cuda)."""
+    states = {"torch": torch.get_rng_state(), "numpy": np.random.get_state(), "python": random.getstate()}
+    if torch.backends.mps.is_available():
+        states["mps"] = torch.mps.get_rng_state()
+    if torch.cuda.is_available():
+        states["cuda"] = torch.cuda.get_rng_state_all()
+    return states
+
+
+def set_rng_states(states: dict) -> None:
+    torch.set_rng_state(states["torch"])
+    np.random.set_state(states["numpy"])
+    random.setstate(states["python"])
+    if "mps" in states and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(states["mps"])
+    if "cuda" in states and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(states["cuda"])
+
+
+def save_best(path, model, keep, config, epoch, metrics):
+    """The model only (weights, vocabulary mask, config): small, and loadable with weights_only=True."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    torch.save({"model": state, "keep": keep, "labels": LABELS, "config": config, "epoch": epoch,
+                "val_macro_f1": metrics["macro_f1"], "val_acc": metrics["acc"]}, path)
+
+
+def plot_history(history, path="reports/train_curve.png"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ep = [h["epoch"] for h in history]
+    fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+    ax[0].plot(ep, [h["train_loss"] for h in history], marker="o")
+    ax[0].set(title="train loss", xlabel="epoch")
+    ax[1].plot(ep, [h["val_macro_f1"] for h in history], marker="o", color="tab:green")
+    ax[1].set(title="validation macro-F1", xlabel="epoch", ylim=(0, 1))
+    fig.tight_layout()
+    Path(path).parent.mkdir(exist_ok=True)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def run(args) -> dict:
+    """Train with these args; returns the history and the best validation metrics."""
+    config = vars(args).copy()
+    seed_everything(args.seed)
+    device = pick_device(args.device)
+    data = prepare(args)
+    g = torch.Generator().manual_seed(args.seed)          # the shuffle order is part of the state
+    train_loader, val_loader = make_loaders(data, args, g)
+    model = make_model(args).to(device)
+    opt = build_optimizer(model, args.optimizer, args.lr, args.weight_decay)
+    steps_per_epoch = len(train_loader) // args.accum      # a trailing partial group is dropped
+    sched = build_scheduler(opt, args.schedule, args.epochs * steps_per_epoch, args.warmup_ratio)
+    scaler = torch.amp.GradScaler(device.type, enabled=(args.amp == "fp16"))  # fp16 only
+    loss_fn = make_loss(args)
+    best = {"f1": -1.0, "epoch": 0, "bad": 0}
+    start, history, best_cm = 0, [], None
+    if args.resume:
+        ck = torch.load(args.resume, map_location="cpu", weights_only=False)  # RNG states must stay on CPU
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["optimizer"])
+        sched.load_state_dict(ck["scheduler"])
+        scaler.load_state_dict(ck["scaler"])
+        set_rng_states(ck["rng"])
+        start, best = ck["epoch"], ck["best"]
+        print(f"resumed from epoch {start}")
+
+    precision = "fp32" if args.amp == "off" else args.amp
+    run_name = args.run_name or f"router-{precision}-b{args.batch_size}x{args.accum}-s{args.seed}"
+    print(f"device={device} torch={torch.__version__} python={platform.python_version()}")
+    dupes, shared = data["leak"]
+    aug = f" (+{data['n_aug']} paraphrases)" if data["n_aug"] else ""
+    print(f"split={args.split}: train {len(data['train']) - data['n_aug']:,}{aug} · val {len(data['val']):,} · "
+          f"test {len(data['test']):,} · test/train overlap: {dupes} exact dupes, {shared} shared templates")
+    print(f"model {sum(p.numel() for p in model.parameters()):,} params · {args.optimizer} lr {args.lr:g} · "
+          f"{args.schedule} · batch {args.batch_size}x{args.accum} · amp {args.amp}")
+
+    tracking = contextlib.nullcontext()
+    if args.track:
+        os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+        import mlflow
+        for name in ("mlflow", "alembic"):                 # keep the console for our own numbers
+            logging.getLogger(name).setLevel(logging.WARNING)
+        mlflow.set_tracking_uri(args.tracking_uri)
+        mlflow.set_experiment(args.experiment)
+        tracking = mlflow.start_run(run_name=run_name)
+    t0 = time.perf_counter()
+    with tracking as mrun:
+        if args.track:
+            mlflow.log_params({**{k: v for k, v in config.items() if k not in ("run_name", "experiment")},
+                               "effective_batch": args.batch_size * args.accum})
+            mlflow.set_tags({"git_sha": git_sha(), "data_hash": data_hash(data["train"]),
+                             "torch": torch.__version__, "python": platform.python_version(),
+                             "machine": f"{platform.system()} {platform.machine()}", "device": str(device)})
+        step = start * steps_per_epoch
+        for epoch in range(start, args.epochs):
+            g.manual_seed(args.seed + epoch)               # epoch-keyed shuffle: identical whether resumed or not
+            losses, norms = train_epoch(model, train_loader, opt, sched, scaler, loss_fn, device,
+                                        args.amp, args.accum, args.clip)
+            val = evaluate(model, val_loader, device)
+            h = {"epoch": epoch + 1, "train_loss": losses.mean().item(), "grad_norm": norms.mean().item(),
+                 "val_acc": val["acc"], "val_macro_f1": val["macro_f1"], "lr": sched.get_last_lr()[0]}
+            history.append(h)
+            improved = val["macro_f1"] > best["f1"]
+            if improved:
+                best = {"f1": val["macro_f1"], "epoch": epoch + 1, "bad": 0}
+                save_best(args.out, model, data["keep"], config, epoch + 1, val)
+                best_cm = val["cm"]
+            else:
+                best["bad"] += 1
+            print(f"epoch {epoch + 1:2d}  loss {h['train_loss']:.4f}  grad_norm {h['grad_norm']:7.3f}  "
+                  f"val_acc {val['acc']:.3f}  val_f1 {val['macro_f1']:.3f}{'  *' if improved else ''}")
+            if args.track:
+                from mlflow.entities import Metric
+                now = int(time.time() * 1000)
+                ms = [Metric("train_loss", float(v), now, step + k + 1) for k, v in enumerate(losses.tolist())]
+                step += len(losses)
+                ms += [Metric(k, float(h[v]), now, step) for k, v in
+                       [("val_acc", "val_acc"), ("val_macro_f1", "val_macro_f1"), ("grad_norm", "grad_norm")]]
+                mlflow.tracking.MlflowClient().log_batch(mrun.info.run_id, metrics=ms)
+            if args.save:
+                save_checkpoint(args.save, model, opt, sched, scaler, epoch + 1, config, best)
+            if args.stop_after and epoch + 1 == args.stop_after:
+                print(f"stopping after epoch {epoch + 1} (simulated pre-emption)")
+                break
+            if best["bad"] >= args.patience:
+                print(f"early stop: no val_f1 gain for {args.patience} epochs")
+                break
+        secs = time.perf_counter() - t0
+        if history:
+            plot_history(history)
+            Path("reports/history.json").write_text(json.dumps(history, indent=1))
+        if args.track and best_cm is not None:
+            mlflow.log_metric("train_seconds", secs)
+            mlflow.log_metric("best_val_macro_f1", best["f1"])
+            p = Path("reports/confusion_matrix.json")
+            p.write_text(json.dumps({"labels": LABELS, "matrix": best_cm.tolist(), "split": "val"}))
+            mlflow.log_artifact(str(p))
+    if best["epoch"]:
+        print(f"best val macro-F1 {best['f1']:.3f} at epoch {best['epoch']} -> {args.out}  "
+              f"({secs:.1f} s on {device})")
+    return {"history": history, "best_f1": best["f1"], "best_epoch": best["epoch"], "seconds": secs,
+            "device": str(device), "model": model}
+
+
+def main(argv=None):
+    return run(build_parser().parse_args(argv))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

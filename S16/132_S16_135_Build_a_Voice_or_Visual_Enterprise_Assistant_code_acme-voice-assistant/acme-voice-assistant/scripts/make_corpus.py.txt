@@ -1,0 +1,492 @@
+"""Build the small, fictional, mixed Acme evidence corpus (no API calls).
+
+Writes data/evidence/corpus/ (PNGs, a 15-second MP4, units.jsonl) and data/evidence/queries/ (query images).
+Ported from Section 16, Video 2. The generated files are committed (fonts below are macOS paths).
+    python scripts/make_corpus.py
+Everything is generated here: screenshots and dashboards are drawn with Pillow, the call
+transcripts are written by hand, video frames are rendered stills with timestamps.
+Acme, its people, incidents and numbers are fictional.
+
+Evidence units (one line each in corpus/units.jsonl):
+  id, source, kind (screenshot|chart|region|frame|transcript|text), modality (image|text),
+  path (images) or text, start/end seconds (frames, transcripts), bbox [x0,y0,x1,y1] + parent
+  (regions), acl (groups), date, title.
+"""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+HERE = Path(__file__).resolve().parents[1] / "data" / "evidence"
+CORPUS = HERE / "corpus"
+QUERIES = HERE / "queries"
+for d in (CORPUS, CORPUS / "img", CORPUS / "frames", QUERIES):
+    d.mkdir(parents=True, exist_ok=True)
+
+FD = "/System/Library/Fonts/Supplemental/"
+
+
+def font(size, bold=False, mono=False):
+    name = ("Courier New Bold.ttf" if bold else "Courier New.ttf") if mono else ("Arial Bold.ttf" if bold else "Arial.ttf")
+    return ImageFont.truetype(FD + name, size)
+
+
+UNITS: list[dict] = []
+PAI = ["payments-oncall", "sre"]          # incident material
+ALL = ["all-employees"]
+
+
+def unit(**kw):
+    UNITS.append(kw)
+    return kw
+
+
+# ------------------------------------------------------------------ drawing helpers
+def browser(w, h, url, bg=(246, 247, 250)):
+    im = Image.new("RGB", (w, h), bg)
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, w, 44], fill=(222, 225, 232))
+    for i, c in enumerate([(237, 106, 94), (245, 191, 79), (98, 197, 84)]):
+        d.ellipse([14 + i * 22, 15, 28 + i * 22, 29], fill=c)
+    d.rounded_rectangle([90, 9, w - 20, 35], 8, fill=(255, 255, 255))
+    d.text((104, 14), url, font=font(15), fill=(80, 86, 100))
+    return im, d
+
+
+def acme_header(d, w, y=44, title="Acme Store"):
+    d.rectangle([0, y, w, y + 56], fill=(24, 36, 72))
+    d.text((28, y + 15), title, font=font(24, True), fill=(255, 255, 255))
+    return y + 56
+
+
+def checkout_error(code, msg, region, when, order, amount, items, *, banner=(200, 40, 48)):
+    """A checkout page with an error banner. Returns image and named regions."""
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://shop.acme.example/checkout/payment")
+    y = acme_header(d, W)
+    regions = {}
+    # region selector + clock (top right)
+    d.rounded_rectangle([880, y + 76, 1250, y + 118], 8, fill=(255, 255, 255), outline=(190, 196, 210))
+    d.text((896, y + 86), f"Region: {region}", font=font(18), fill=(30, 34, 46))
+    regions["region_selector"] = [880, y + 76, 1250, y + 118]
+    d.text((896, y + 128), f"Server time {when}", font=font(16), fill=(90, 96, 110))
+    regions["timestamp"] = [880, y + 124, 1250, y + 150]
+    # banner
+    by = y + 170
+    d.rounded_rectangle([40, by, 1240, by + 96], 10, fill=banner)
+    d.text((70, by + 16), "Payment failed", font=font(28, True), fill=(255, 255, 255))
+    d.text((70, by + 56), f"{code}: {msg}", font=font(22), fill=(255, 235, 235))
+    regions["error_banner"] = [40, by, 1240, by + 96]
+    # order summary
+    oy = by + 130
+    d.rounded_rectangle([40, oy, 620, oy + 300], 10, fill=(255, 255, 255), outline=(210, 214, 224))
+    d.text((64, oy + 18), f"Order {order}", font=font(22, True), fill=(30, 34, 46))
+    for i, (name, price) in enumerate(items):
+        d.text((64, oy + 70 + i * 40), name, font=font(19), fill=(50, 56, 70))
+        d.text((480, oy + 70 + i * 40), price, font=font(19), fill=(50, 56, 70))
+    d.line([64, oy + 236, 596, oy + 236], fill=(220, 224, 232), width=2)
+    d.text((64, oy + 252), "Total", font=font(21, True), fill=(30, 34, 46))
+    d.text((480, oy + 252), amount, font=font(21, True), fill=(30, 34, 46))
+    regions["order_summary"] = [40, oy, 620, oy + 300]
+    # card box + retry button
+    d.rounded_rectangle([660, oy, 1240, oy + 300], 10, fill=(255, 255, 255), outline=(210, 214, 224))
+    d.text((684, oy + 18), "Card", font=font(22, True), fill=(30, 34, 46))
+    d.rounded_rectangle([684, oy + 64, 1216, oy + 108], 6, outline=(190, 196, 210))
+    d.text((700, oy + 76), "VISA  •••• •••• •••• 4242", font=font(19, mono=True), fill=(60, 66, 80))
+    d.rounded_rectangle([684, oy + 220, 1216, oy + 276], 8, fill=(36, 99, 235))
+    d.text((880, oy + 234), "Try again", font=font(22, True), fill=(255, 255, 255))
+    return im, regions
+
+
+def login_error(code, msg, when):
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://sso.acme.example/login", bg=(236, 240, 246))
+    d.rounded_rectangle([390, 140, 890, 640], 16, fill=(255, 255, 255), outline=(200, 206, 220))
+    d.text((520, 180), "Acme Single Sign-On", font=font(26, True), fill=(24, 36, 72))
+    d.rounded_rectangle([430, 250, 850, 294], 6, outline=(190, 196, 210))
+    d.text((446, 262), "priya@acme.example", font=font(18), fill=(70, 76, 90))
+    d.rounded_rectangle([430, 310, 850, 354], 6, outline=(190, 196, 210))
+    d.text((446, 322), "••••••••••", font=font(18), fill=(70, 76, 90))
+    d.rounded_rectangle([430, 390, 850, 500], 8, fill=(255, 243, 205), outline=(230, 180, 60))
+    d.text((450, 404), "Sign-in failed", font=font(22, True), fill=(140, 90, 0))
+    d.text((450, 440), f"{code}: {msg}", font=font(18), fill=(120, 80, 0))
+    d.text((450, 468), f"at {when}", font=font(16), fill=(120, 80, 0))
+    d.rounded_rectangle([430, 540, 850, 590], 8, fill=(24, 36, 72))
+    d.text((600, 553), "Sign in", font=font(20, True), fill=(255, 255, 255))
+    return im, {"error_box": [430, 390, 850, 500]}
+
+
+def hr_leave():
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://hr.acme.example/leave/new")
+    y = acme_header(d, W, title="Acme HR Portal")
+    d.text((60, y + 40), "New leave request", font=font(30, True), fill=(30, 34, 46))
+    rows = [("Employee", "Lena (Berlin)"), ("Leave type", "Parental leave"), ("Country policy", "Germany"),
+            ("Entitlement", "16 weeks (HR Handbook 2026, p. 14)"), ("Start date", "2026-11-02")]
+    for i, (k, v) in enumerate(rows):
+        d.text((60, y + 110 + i * 64), k, font=font(20, True), fill=(80, 86, 100))
+        d.rounded_rectangle([320, y + 100 + i * 64, 1000, y + 146 + i * 64], 6, fill=(255, 255, 255), outline=(200, 206, 220))
+        d.text((336, y + 112 + i * 64), v, font=font(20), fill=(30, 34, 46))
+    d.rounded_rectangle([320, y + 450, 560, y + 500], 8, fill=(16, 150, 120))
+    d.text((380, y + 462), "Submit", font=font(22, True), fill=(255, 255, 255))
+    return im, {"entitlement": [60, y + 100 + 3 * 64, 1000, y + 146 + 3 * 64]}
+
+
+def three_ds(spinner=False):
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://3ds.cardnet.example/challenge")
+    d.rounded_rectangle([390, 120, 890, 660], 14, fill=(255, 255, 255), outline=(200, 206, 220))
+    d.text((470, 160), "Verify your payment", font=font(28, True), fill=(30, 34, 46))
+    d.text((430, 220), "3-D Secure · Acme Store · EUR 189.00", font=font(18), fill=(80, 86, 100))
+    if spinner:
+        cx, cy = 640, 400
+        for i in range(12):
+            a = i / 12 * 2 * math.pi
+            g = 80 + i * 14
+            d.ellipse([cx + 60 * math.cos(a) - 8, cy + 60 * math.sin(a) - 8, cx + 60 * math.cos(a) + 8, cy + 60 * math.sin(a) + 8], fill=(g, g, min(255, g + 40)))
+        d.text((540, 500), "Authorizing payment…", font=font(20), fill=(80, 86, 100))
+    else:
+        d.text((430, 290), "Enter the code sent to your phone", font=font(19), fill=(50, 56, 70))
+        d.rounded_rectangle([430, 340, 850, 390], 6, outline=(190, 196, 210))
+        d.text((446, 352), "• • • • • •", font=font(20), fill=(70, 76, 90))
+        d.rounded_rectangle([430, 560, 850, 610], 8, fill=(36, 99, 235))
+        d.text((600, 573), "Confirm", font=font(20, True), fill=(255, 255, 255))
+    return im
+
+
+def cart(step):
+    W, H = 1280, 800
+    url = "https://shop.acme.example/cart" if step == "cart" else "https://shop.acme.example/checkout/payment"
+    im, d = browser(W, H, url)
+    y = acme_header(d, W)
+    if step == "cart":
+        d.text((60, y + 40), "Your cart", font=font(30, True), fill=(30, 34, 46))
+        for i, (n, p) in enumerate([("Card reader R2", "EUR 149.00"), ("USB-C cable", "EUR 19.00"), ("Shipping", "EUR 21.00")]):
+            d.text((60, y + 120 + i * 50), n, font=font(22), fill=(50, 56, 70))
+            d.text((900, y + 120 + i * 50), p, font=font(22), fill=(50, 56, 70))
+        d.rounded_rectangle([860, y + 330, 1220, y + 390], 8, fill=(36, 99, 235))
+        d.text((960, y + 346), "Checkout", font=font(22, True), fill=(255, 255, 255))
+    else:
+        d.text((60, y + 40), "Payment details", font=font(30, True), fill=(30, 34, 46))
+        for i, (k, v) in enumerate([("Card number", "4242 4242 4242 4242"), ("Expiry", "12 / 28"), ("Name", "P. Example")]):
+            d.text((60, y + 120 + i * 80), k, font=font(19, True), fill=(80, 86, 100))
+            d.rounded_rectangle([60, y + 146 + i * 80, 700, y + 186 + i * 80], 6, fill=(255, 255, 255), outline=(200, 206, 220))
+            d.text((76, y + 154 + i * 80), v, font=font(19, mono=True), fill=(30, 34, 46))
+        d.rounded_rectangle([60, y + 400, 420, y + 456], 8, fill=(36, 99, 235))
+        d.text((150, y + 414), "Pay EUR 189.00", font=font(22, True), fill=(255, 255, 255))
+    return im
+
+
+def success():
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://shop.acme.example/checkout/done")
+    y = acme_header(d, W)
+    d.rounded_rectangle([40, y + 170, 1240, y + 266], 10, fill=(22, 150, 90))
+    d.text((70, y + 186), "Payment successful", font=font(28, True), fill=(255, 255, 255))
+    d.text((70, y + 226), "Order A-88213 is confirmed. A receipt was sent by email.", font=font(22), fill=(225, 255, 238))
+    return im
+
+
+def admin_timeouts():
+    W, H = 1280, 800
+    im, d = browser(W, H, "https://admin.payments.acme.example/config/card-processor")
+    y = acme_header(d, W, title="payments-service · config")
+    d.text((60, y + 30), "Card processor: cardnet-eu (Frankfurt)", font=font(26, True), fill=(30, 34, 46))
+    rows = [("auth_timeout_ms", "2000"), ("max_retries", "3"), ("retry_backoff_ms", "0"), ("circuit_breaker", "disabled"), ("region", "eu-central")]
+    d.rectangle([60, y + 90, 900, y + 134], fill=(230, 233, 240))
+    d.text((80, y + 100), "key", font=font(19, True), fill=(60, 66, 80))
+    d.text((520, y + 100), "value", font=font(19, True), fill=(60, 66, 80))
+    for i, (k, v) in enumerate(rows):
+        yy = y + 134 + i * 48
+        d.rectangle([60, yy, 900, yy + 48], fill=(255, 255, 255), outline=(225, 228, 236))
+        d.text((80, yy + 13), k, font=font(19, mono=True), fill=(30, 34, 46))
+        d.text((520, yy + 13), v, font=font(19, mono=True), fill=(30, 34, 46))
+    d.text((60, y + 420), "Last changed 2026-03-11 by deploy v3.17", font=font(17), fill=(110, 116, 130))
+    return im, {"config_table": [60, y + 90, 900, y + 134 + 5 * 48]}
+
+
+def chart_panel(title, subtitle, series, *, kind="line", color=(255, 170, 60), ymax=None, xlabels=(), spike=None,
+                W=1280, H=720, unit_label=""):
+    im = Image.new("RGB", (W, H), (22, 25, 34))
+    d = ImageDraw.Draw(im)
+    d.text((40, 26), title, font=font(30, True), fill=(230, 234, 245))
+    d.text((40, 70), subtitle, font=font(18), fill=(150, 158, 178))
+    x0, y0, x1, y1 = 110, 130, W - 50, H - 90
+    ymax = ymax or max(series) * 1.15
+    for i in range(5):
+        yy = y1 - (y1 - y0) * i / 4
+        d.line([x0, yy, x1, yy], fill=(48, 53, 68), width=1)
+        d.text((40, yy - 10), f"{ymax * i / 4:.0f}{unit_label}", font=font(16), fill=(140, 148, 168))
+    n = len(series)
+    if kind == "line":
+        pts = [(x0 + (x1 - x0) * i / (n - 1), y1 - (y1 - y0) * v / ymax) for i, v in enumerate(series)]
+        if spike:
+            a, b = spike
+            d.rectangle([x0 + (x1 - x0) * a / (n - 1), y0, x0 + (x1 - x0) * b / (n - 1), y1], fill=(60, 30, 36))
+        d.line(pts, fill=color, width=4)
+    else:
+        bw = (x1 - x0) / n * 0.7
+        for i, v in enumerate(series):
+            cx = x0 + (x1 - x0) * (i + 0.5) / n
+            d.rectangle([cx - bw / 2, y1 - (y1 - y0) * v / ymax, cx + bw / 2, y1], fill=color)
+    for i, lab in enumerate(xlabels):
+        if not lab:
+            continue
+        cx = x0 + (x1 - x0) * (i / (len(xlabels) - 1) if kind == "line" else (i + 0.5) / len(xlabels))
+        d.text((cx - 22, y1 + 14), lab, font=font(16), fill=(150, 158, 178))
+    return im, {"plot": [x0, y0, x1, y1], "title": [30, 20, W - 30, 100]}
+
+
+def slide(title, bullets, W=1280, H=720):
+    im = Image.new("RGB", (W, H), (250, 250, 252))
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, W, 12], fill=(24, 36, 72))
+    d.text((70, 60), title, font=font(40, True), fill=(24, 36, 72))
+    for i, b in enumerate(bullets):
+        d.text((90, 170 + i * 70), "•  " + b, font=font(28), fill=(40, 44, 56))
+    return im
+
+
+def meeting_frame(content: Image.Image, t: int, title: str, cursor=(0, 0)):
+    """A video-call frame: shared screen + participant tiles (initials only) + timestamp."""
+    W, H = 1280, 720
+    im = Image.new("RGB", (W, H), (18, 20, 26))
+    d = ImageDraw.Draw(im)
+    share = content.resize((1000, int(1000 * content.height / content.width)))
+    im.paste(share, (14, 60))
+    d.text((16, 16), f"{title}  ·  recording  {t // 60:02d}:{t % 60:02d}", font=font(20), fill=(220, 224, 236))
+    for i, (ini, col) in enumerate([("P", (16, 150, 120)), ("M", (99, 102, 241)), ("S", (217, 119, 6)), ("D", (219, 39, 119))]):
+        yy = 60 + i * 150
+        d.rounded_rectangle([1030, yy, 1266, yy + 136], 10, fill=(34, 38, 50))
+        d.ellipse([1118, yy + 28, 1178, yy + 88], fill=col)
+        d.text((1138, yy + 42), ini, font=font(28, True), fill=(255, 255, 255))
+    if cursor != (0, 0):
+        cx, cy = cursor
+        d.polygon([(cx, cy), (cx, cy + 22), (cx + 6, cy + 17), (cx + 15, cy + 17)], fill=(255, 255, 255), outline=(0, 0, 0))
+    return im
+
+
+def rec_frame(screen: Image.Image, t: float):
+    """A frame of Priya's phone screen recording: screen + a small REC badge with time."""
+    im = screen.copy().resize((1280, 800))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([1130, 54, 1270, 84], 8, fill=(0, 0, 0))
+    d.ellipse([1140, 62, 1154, 76], fill=(230, 40, 40))
+    d.text((1162, 58), f"REC 0:{int(t):02d}", font=font(17), fill=(255, 255, 255))
+    return im
+
+
+def save(im, rel):
+    p = CORPUS / rel
+    im.save(p, optimize=True)
+    return str(p.relative_to(HERE))
+
+
+def add_image(uid, source, kind, im, regions, acl, date, title, rel=None):
+    path = save(im, rel or f"img/{uid}.png")
+    unit(id=uid, source=source, kind=kind, modality="image", path=path, acl=acl, date=date, title=title,
+         size=list(im.size))
+    for name, box in regions.items():
+        crop = im.crop(box)
+        cpath = save(crop, f"img/{uid}__{name}.png")
+        unit(id=f"{uid}#{name}", source=source, kind="region", modality="image", path=cpath, parent=uid,
+             region=name, bbox=box, acl=acl, date=date, title=f"{title} [{name}]")
+
+
+# ------------------------------------------------------------------ screenshots
+ITEMS = [("Card reader R2", "EUR 149.00"), ("USB-C cable", "EUR 19.00"), ("Shipping", "EUR 21.00")]
+im, rg = checkout_error("E-4012", "card authorization timed out. Please try again.", "EU (Frankfurt)",
+                        "03:12 UTC · 2026-07-14", "A-77419", "EUR 189.00", ITEMS)
+add_image("shot-checkout-0714", "checkout-error-2026-07-14.png", "screenshot", im, rg, PAI, "2026-07-14",
+          "Checkout error screenshot, 14 July")
+im, rg = checkout_error("E-4012", "card authorization timed out. Please try again.", "US (Virginia)",
+                        "14:47 UTC · 2026-04-02", "A-61022", "USD 64.00",
+                        [("Phone case", "USD 29.00"), ("Screen protector", "USD 25.00"), ("Shipping", "USD 10.00")])
+add_image("shot-checkout-0402", "checkout-error-2026-04-02.png", "screenshot", im, rg, PAI, "2026-04-02",
+          "Checkout error screenshot, 2 April")
+im, rg = checkout_error("E-4031", "card declined by issuer. Use another card.", "EU (Frankfurt)",
+                        "19:02 UTC · 2026-08-21", "A-80114", "EUR 42.00",
+                        [("Notebook", "EUR 12.00"), ("Pen set", "EUR 9.00"), ("Shipping", "EUR 21.00")], banner=(196, 98, 20))
+add_image("shot-declined-0821", "checkout-declined-2026-08-21.png", "screenshot", im, rg, PAI, "2026-08-21",
+          "Card declined screenshot, 21 August")
+im, rg = login_error("E-2210", "SAML assertion expired", "08:31 UTC · 2026-06-03")
+add_image("shot-sso-0603", "sso-error-2026-06-03.png", "screenshot", im, rg, PAI, "2026-06-03", "SSO sign-in error screenshot")
+im, rg = hr_leave()
+add_image("shot-hr-leave", "hr-leave-request.png", "screenshot", im, rg, ["hr"], "2026-09-10", "HR portal leave request")
+add_image("shot-3ds", "checkout-3ds-challenge.png", "screenshot", three_ds(), {}, PAI, "2026-07-14", "3-D Secure challenge page")
+add_image("shot-success", "checkout-success.png", "screenshot", success(), {}, PAI, "2026-07-15", "Checkout success page")
+im, rg = admin_timeouts()
+add_image("shot-admin-config", "payments-config.png", "screenshot", im, rg, PAI, "2026-07-14", "payments-service card processor config")
+
+# ------------------------------------------------------------------ dashboards / charts
+lat = [180, 175, 182, 178, 185, 181, 179, 183, 900, 1650, 2100, 2050, 2080, 1900, 640, 220, 190, 185, 182, 180]
+xl = ["02:40", "", "", "", "02:55", "", "", "", "03:05", "", "", "", "03:25", "", "", "", "03:45", "", "", "03:55"]
+im, rg = chart_panel("payments-service · p95 authorization latency (ms)", "2026-07-14 · eu-central · source: metrics",
+                     lat, spike=(8, 14), xlabels=xl, ymax=2400)
+add_image("dash-latency-0714", "payments-latency-2026-07-14.png", "chart", im, rg, PAI, "2026-07-14", "Payments latency dashboard, 14 July")
+errs = [0, 0, 1, 0, 2, 1, 0, 96, 410, 388, 402, 377, 190, 12, 2, 1]
+im, rg = chart_panel("E-4012 errors per minute", "2026-07-14 · checkout · eu-central", errs, kind="bar", color=(230, 70, 80),
+                     xlabels=["02:58", "", "", "", "03:02", "", "", "03:05", "", "", "", "03:10", "", "", "", "03:14"], ymax=480)
+add_image("dash-errors-0714", "e4012-errors-2026-07-14.png", "chart", im, rg, PAI, "2026-07-14", "E-4012 error-rate chart, 14 July")
+lat2 = [210, 205, 215, 980, 1020, 1000, 990, 1010, 400, 220, 212, 208]
+im, rg = chart_panel("payments-service · p95 authorization latency (ms)", "2026-04-02 · us-east · source: metrics",
+                     lat2, spike=(3, 8), xlabels=["14:30", "", "", "14:45", "", "", "", "15:05", "", "", "", "15:20"], ymax=2400,
+                     color=(120, 180, 255))
+add_image("dash-latency-0402", "payments-latency-2026-04-02.png", "chart", im, rg, PAI, "2026-04-02", "Payments latency dashboard, 2 April")
+cpu = [41, 44, 39, 42, 47, 45, 43, 40, 42, 44, 46, 41, 43, 40, 42, 45, 44, 41, 43, 42]
+im, rg = chart_panel("api-gateway · CPU utilisation (%)", "2026-07-14 · eu-central · 6 nodes", cpu, xlabels=xl, ymax=100,
+                     color=(90, 210, 160), unit_label="")
+add_image("dash-cpu-0714", "gateway-cpu-2026-07-14.png", "chart", im, rg, PAI, "2026-07-14", "Gateway CPU dashboard, 14 July")
+sso = [99, 99, 98, 99, 62, 41, 38, 45, 88, 98, 99, 99]
+im, rg = chart_panel("SSO sign-in success rate (%)", "2026-06-03 · all regions", sso, xlabels=["08:00", "", "", "", "08:30", "", "", "", "09:00", "", "", "09:20"],
+                     ymax=100, color=(250, 200, 80))
+add_image("dash-sso-0603", "sso-success-2026-06-03.png", "chart", im, rg, PAI, "2026-06-03", "SSO success-rate chart, 3 June")
+im, rg = chart_panel("Operating margin by quarter (%)", "FY2026 · finance · illustrative", [14, 16, 18], kind="bar",
+                     color=(99, 102, 241), xlabels=["Q1", "Q2", "Q3"], ymax=24)
+add_image("chart-q3-margin", "q3-operating-margin.png", "chart", im, rg, ["finance"], "2026-10-02", "Operating margin chart (finance)")
+
+# ------------------------------------------------------------------ incident-review recording: transcript + keyframes
+SRC = "incident-review-2026-07.mp4"
+segs = [
+    (0, 25, "Priya", "Welcome everyone. This is the review for the 14 July payments incident, error E-4012 at checkout in the EU region."),
+    (130, 158, "Priya", "Timeline first. The first E-4012 errors appeared at 03:05 UTC, and the alert fired at 03:08."),
+    (250, 279, "Marco", "Detection was fine. The page went to on-call within 3 minutes, but the runbook pointed us at the gateway, not the card processor."),
+    (500, 528, "Sam", "Customer impact: checkouts in Frankfurt failed for about 40 minutes. Card payments in the US were not affected."),
+    (615, 642, "Marco", "Mitigation. We raised the authorization timeout to 5 seconds and capped retries at 1. Errors stopped at 03:45."),
+    (760, 785, "Priya", "Here is the latency panel. At 03:05 the card processor in Frankfurt slowed down, our 2-second authorization timeout fired, and every retry made it worse."),
+    (785, 805, "Priya", "So the root cause is a retry storm: 3 immediate retries with no backoff, against a slow processor. That is what customers saw as E-4012."),
+    (805, 830, "Dana", "And this screenshot from a customer report shows exactly that banner: card authorization timed out, region EU Frankfurt."),
+    (930, 958, "Dana", "Action items: add exponential backoff, a circuit breaker on the card processor, and an alert on processor latency, not just on errors."),
+    (1065, 1090, "Marco", "Note that we saw E-4012 once before, on 2 April in US East. That one was a bad deploy, version 3.18, not the processor."),
+    (1150, 1170, "Priya", "Last thing: this recording stays restricted to the payments on-call and SRE groups. Thanks everyone."),
+]
+for i, (s, e, who, text) in enumerate(segs):
+    unit(id=f"ir07-t{s:04d}", source=SRC, kind="transcript", modality="text", text=f"{who}: {text}", start=s, end=e,
+         acl=PAI, date="2026-07-16", title=f"Incident review (July) transcript {s // 60:02d}:{s % 60:02d}")
+
+title_slide = slide("Incident review: payments E-4012", ["14 July 2026 · checkout · eu-central", "Owner: Priya (payments on-call)", "Blameless format"])
+timeline = slide("Timeline (UTC)", ["03:05  first E-4012 errors", "03:08  alert fires, on-call paged", "03:31  timeout raised to 5 s", "03:45  errors stop"])
+impact = slide("Customer impact", ["Checkout failures in eu-central for ~40 min", "US card payments unaffected", "Support tickets: see appendix"])
+actions = slide("Action items", ["Exponential backoff on card retries", "Circuit breaker on cardnet-eu", "Alert on processor latency"])
+dash = Image.open(CORPUS / "img/dash-latency-0714.png")
+shot = Image.open(CORPUS / "img/shot-checkout-0714.png")
+frames = [(30, title_slide, (0, 0)), (140, timeline, (0, 0)), (510, impact, (0, 0)), (940, actions, (0, 0)),
+          (761, dash, (0, 0)), (764, dash, (520, 260)), (767, dash, (560, 240)), (770, dash, (600, 230)), (776, dash, (640, 236)),
+          (812, shot, (0, 0)), (818, shot, (400, 300))]
+for t, content, cur in sorted(frames, key=lambda f: f[0]):
+    fr = meeting_frame(content, t, "Incident review · payments", cur)
+    path = save(fr, f"frames/ir07_{t:04d}.png")
+    unit(id=f"ir07-f{t:04d}", source=SRC, kind="frame", modality="image", path=path, start=t, end=t, acl=PAI,
+         date="2026-07-16", title=f"Incident review (July) frame {t // 60:02d}:{t % 60:02d}")
+
+# ------------------------------------------------------------------ Priya's 15-second screen recording (1 fps keyframes + MP4)
+SRC2 = "checkout-recording-2026-07-14.mp4"
+err_im, _ = checkout_error("E-4012", "card authorization timed out. Please try again.", "EU (Frankfurt)",
+                           "03:14 UTC · 2026-07-14", "A-77502", "EUR 189.00", ITEMS)
+screens = {0: cart("cart"), 1: cart("cart"), 2: cart("cart"), 3: cart("pay"), 4: cart("pay"), 5: cart("pay"),
+           6: three_ds(), 7: three_ds(), 8: three_ds(spinner=True)}
+rec_paths = []
+for t in range(16):
+    fr = rec_frame(screens.get(t, err_im), t)
+    path = save(fr, f"frames/rec_{t:02d}.png")
+    rec_paths.append(CORPUS / f"frames/rec_{t:02d}.png")
+    unit(id=f"rec-f{t:02d}", source=SRC2, kind="frame", modality="image", path=path, start=t, end=t, acl=PAI,
+         date="2026-07-14", title=f"Checkout screen recording frame 0:{t:02d}")
+
+# ------------------------------------------------------------------ other transcripts (audio)
+for s, e, who, text in [
+    (0, 22, "Sam", "Handover for 3 June. Sign-in failures with E-2210, SAML assertion expired, starting around 08:30 UTC."),
+    (22, 47, "Sam", "Root cause was clock drift on one identity provider node. We resynced time and success rate recovered by 09:05."),
+]:
+    unit(id=f"ho06-t{s:04d}", source="oncall-handover-2026-06-03.m4a", kind="transcript", modality="text", text=f"{who}: {text}",
+         start=s, end=e, acl=PAI, date="2026-06-03", title=f"On-call handover call (June) {s // 60:02d}:{s % 60:02d}")
+for s, e, who, text in [
+    (300, 328, "Alice", "A reminder from HR: parental leave in Germany is 16 weeks, as described on page 14 of the HR Handbook 2026."),
+    (328, 352, "Alice", "Requests go through the HR portal. Your manager sees the dates, not the reason."),
+    (610, 636, "Alice", "Finance will share the third-quarter results next week. Detailed numbers go to the finance group first."),
+]:
+    unit(id=f"ah09-t{s:04d}", source="all-hands-2026-09.mp4", kind="transcript", modality="text", text=f"{who}: {text}",
+         start=s, end=e, acl=ALL, date="2026-09-18", title=f"All-hands (September) {s // 60:02d}:{s % 60:02d}")
+
+# ------------------------------------------------------------------ text documents (paragraphs)
+for uid, src, acl, date, text in [
+    ("pm07-p1", "postmortem-2026-07-14.md", PAI, "2026-07-17",
+     "Summary. On 14 July 2026 between 03:05 and 03:45 UTC, card payments at checkout in eu-central failed with E-4012 (card authorization timed out)."),
+    ("pm07-p2", "postmortem-2026-07-14.md", PAI, "2026-07-17",
+     "Root cause. The cardnet-eu processor in Frankfurt slowed down. Our 2-second authorization timeout and three immediate retries without backoff created a retry storm."),
+    ("pm07-p3", "postmortem-2026-07-14.md", PAI, "2026-07-17",
+     "Action items. Add exponential backoff, a circuit breaker on cardnet-eu, and an alert on processor latency. Owner: Priya."),
+    ("pm04-p1", "postmortem-2026-04-02.md", PAI, "2026-04-04",
+     "Summary. On 2 April 2026, checkout in us-east returned E-4012 for 35 minutes after deploy v3.18 of payments-service shipped a wrong processor endpoint. Rolled back at 15:05 UTC."),
+    ("rb-e4012", "runbook-e4012.md", PAI, "2026-05-01",
+     "Runbook E-4012. Check the card processor latency panel first, then recent payments-service deploys. Roll back if a deploy is within 30 minutes."),
+    ("rb-e2210", "runbook-e2210.md", PAI, "2026-06-05",
+     "Runbook E-2210. SAML assertion expired usually means clock drift on an identity provider node. Check NTP sync before anything else."),
+    ("hr-p14", "hr-handbook-2026.pdf#p14", ALL, "2026-01-15",
+     "HR Handbook 2026, page 14. Parental leave in Germany: 16 weeks. Requests are submitted in the HR portal."),
+    ("fin-q3", "finance-q3-note.md", ["finance"], "2026-10-02",
+     "Q3 operating margin was 18 percent (illustrative, fictional), up from 16 percent in Q2."),
+]:
+    unit(id=uid, source=src, kind="text", modality="text", text=text, acl=acl, date=date, title=src)
+
+(CORPUS / "units.jsonl").write_text("\n".join(json.dumps(u) for u in UNITS) + "\n")
+
+# ------------------------------------------------------------------ the 15-second MP4 (real file, made from the frames)
+try:
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", "1", "-i", str(CORPUS / "frames/rec_%02d.png"),
+                    "-r", "10", "-pix_fmt", "yuv420p", "-vf", "scale=1280:800", str(CORPUS / SRC2)], check=True)
+except Exception as exc:  # the MP4 is a convenience; the frames are the evidence units
+    print("mp4 skipped:", exc)
+
+
+# ------------------------------------------------------------------ query images
+def photo_of(img: Image.Image, *, angle=-3.0, blur=1.2, tint=(1.0, 0.97, 0.9), crop_frac=0.0, glare=True):
+    """Simulate a phone photo of a monitor: bezel, small rotation, blur, colour cast, glare, JPEG."""
+    w, h = img.size
+    canvas = Image.new("RGB", (w + 160, h + 160), (30, 30, 34))
+    canvas.paste(img, (80, 80))
+    canvas = canvas.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=(60, 58, 54))
+    canvas = canvas.filter(ImageFilter.GaussianBlur(blur))
+    r, g, b = canvas.split()
+    canvas = Image.merge("RGB", [c.point(lambda v, k=k: min(255, int(v * k))) for c, k in zip((r, g, b), tint)])
+    if glare:
+        ov = Image.new("L", canvas.size, 0)
+        od = ImageDraw.Draw(ov)
+        od.ellipse([canvas.width * 0.55, -canvas.height * 0.2, canvas.width * 1.2, canvas.height * 0.45], fill=70)
+        ov = ov.filter(ImageFilter.GaussianBlur(60))
+        canvas = Image.composite(Image.new("RGB", canvas.size, (255, 255, 255)), canvas, ov)
+    if crop_frac:
+        cw, ch = canvas.size
+        canvas = canvas.crop((int(cw * crop_frac), int(ch * crop_frac), int(cw * (1 - crop_frac)), int(ch * (1 - crop_frac))))
+    return canvas.resize((canvas.width * 3 // 4, canvas.height * 3 // 4))
+
+
+def save_q(im, name, jpeg=True):
+    p = QUERIES / (name + (".jpg" if jpeg else ".png"))
+    if jpeg:
+        im.save(p, quality=70)
+    else:
+        im.save(p)
+    return p
+
+
+# Priya's new screenshot tonight (a different order, a later date) photographed off a monitor
+new_err, new_rg = checkout_error("E-4012", "card authorization timed out. Please try again.", "EU (Frankfurt)",
+                                 "03:14 UTC · 2026-10-05", "A-90117", "EUR 58.00",
+                                 [("Receipt paper x10", "EUR 31.00"), ("Cleaning kit", "EUR 6.00"), ("Shipping", "EUR 21.00")])
+save_q(new_err, "q-priya-screenshot", jpeg=False)
+save_q(photo_of(new_err), "q-priya-photo")
+save_q(new_err.crop(new_rg["error_banner"]), "q-priya-banner", jpeg=False)
+lat3 = [190, 186, 188, 192, 760, 1500, 1980, 2010, 1720, 600, 230, 195]
+dash_new, _ = chart_panel("payments-service · p95 authorization latency (ms)", "2026-10-05 · eu-central · source: metrics",
+                          lat3, spike=(4, 9), xlabels=["03:00", "", "", "", "03:05", "", "", "", "03:15", "", "", "03:20"], ymax=2400)
+save_q(photo_of(dash_new, angle=2.0, tint=(0.95, 1.0, 1.05)), "q-dashboard-photo")
+sso_new, _ = login_error("E-2210", "SAML assertion expired", "07:55 UTC · 2026-10-05")
+save_q(photo_of(sso_new, angle=-2.0), "q-sso-photo")
+print(f"{len(UNITS)} units written to {CORPUS / 'units.jsonl'}")

@@ -1,0 +1,5 @@
+---
+name: ticket-triage
+description: Triage an incoming Acme customer support ticket - classify it, pick the support queue and set the priority. Use when a support ticket, customer complaint or error code such as E-4012 needs a queue or a priority. Not for reconciling invoices or payments.
+---
+Routing fixture: only the name and description matter here.

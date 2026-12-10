@@ -1,0 +1,35 @@
+import torch
+
+from minigpt.model import GPTConfig, MiniGPT, MoEMLP
+
+
+def test_dispatch_matches_per_token_formula_and_routes_top_k_distinct():
+    torch.manual_seed(0)
+    moe = MoEMLP(256, 1024, n_experts=4, top_k=2)
+    x = torch.randn(64, 256)
+    out, aux, idx = moe(x)
+    assert idx.shape == (64, 2) and bool((idx[:, 0] != idx[:, 1]).all())
+    probs = torch.softmax(moe.router(x), -1)
+    w, top = probs.topk(2, -1)
+    w = w / w.sum(-1, keepdim=True)
+    ref = torch.stack([sum(w[n, j] * moe.experts[top[n, j]](x[n]) for j in range(2)) for n in range(len(x))])
+    assert torch.allclose(out, ref, atol=1e-6)
+    assert aux.item() > 0
+
+
+def test_parameter_counts_at_mini_gpt_width():
+    moe = MoEMLP(256, 1024, n_experts=4, top_k=2)
+    per_expert = sum(p.numel() for p in moe.experts[0].parameters())
+    router = sum(p.numel() for p in moe.router.parameters())
+    assert per_expert == 525_568                     # one dense MLP of the same shape
+    assert 4 * per_expert + router == 2_103_296       # MoE total
+    assert 2 * per_expert + router == 1_052_160       # active per token
+
+
+def test_moe_model_trains_one_step():
+    torch.manual_seed(0)
+    m = MiniGPT(GPTConfig(moe=True, n_layer=2))
+    x = torch.randint(0, 2048, (2, 32))
+    _, loss = m(x, x)
+    loss.backward()
+    assert torch.isfinite(loss) and len(m.expert_idx) == 2

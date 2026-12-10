@@ -1,0 +1,93 @@
+"""TODO 8-12: group_split, Standardizer, leak_report, evaluate (leakage-safe pipeline + leak detector)."""
+
+import numpy as np
+import pytest
+
+from conftest import mod
+
+L = mod("leakage")
+
+
+# ---------------------------------------------------------------- group_split (TODO 8)
+def test_group_split_keeps_every_group_on_one_side(router):
+    _, _, g = router
+    tr, te = L.group_split(g, 0.25, seed=0)
+    assert not set(g[tr]) & set(g[te])
+    assert sorted(np.concatenate([tr, te]).tolist()) == list(range(len(g)))
+
+
+def test_group_split_size_seed_and_order(router):
+    _, _, g = router
+    tr, te = L.group_split(g, 0.25, seed=0)
+    assert 0.25 <= len(te) / len(g) < 0.32
+    assert np.array_equal(te, np.sort(te)) and np.array_equal(tr, np.sort(tr))
+    assert np.array_equal(te, L.group_split(g, 0.25, seed=0)[1])
+    assert not np.array_equal(te, L.group_split(g, 0.25, seed=1)[1])
+
+
+def test_group_split_boundaries():
+    with pytest.raises(ValueError):
+        L.group_split(np.zeros(5, dtype=int), 0.25, seed=0)
+    tr, te = L.group_split(np.array([0, 0, 1]), 0.9, seed=0)
+    assert len(tr) > 0 and len(te) > 0
+
+
+# ---------------------------------------------------------------- Standardizer (TODO 9, 10)
+def test_standardizer_fit_then_transform():
+    X = np.array([[1.0, 10.0, 5.0], [3.0, 30.0, 5.0]])
+    sc = L.Standardizer()
+    assert sc.fit(X) is sc
+    Z = sc.transform(X)
+    assert np.allclose(Z.mean(0), 0) and np.allclose(Z[:, :2].std(0), 1) and np.all(np.isfinite(Z))
+
+
+def test_transform_before_fit_raises():
+    with pytest.raises(RuntimeError, match="fit before transform"):
+        L.Standardizer().transform(np.ones((2, 2)))
+
+
+# ---------------------------------------------------------------- leak_report (TODO 11)
+def test_leak_report_counts_exact_and_near_twins():
+    Xtr = np.array([[0.0, 0.0], [10.0, 10.0]])
+    Xte = np.array([[0.0, 0.0], [10.0, 12.0], [10.0, 12.5], [50.0, 50.0]])
+    rep = L.leak_report(Xtr, Xte, np.array([1, 2]), np.array([1, 2, 3, 4]), near_tol=2.0)
+    assert rep["exact_dups"] == 1
+    assert rep["near_dups"] == 2                     # distance 0 and exactly 2.0 count; 2.5 does not
+    assert rep["shared_groups"] == 2 and rep["near_dup_frac"] == pytest.approx(0.5)
+
+
+def test_leak_report_without_groups():
+    rep = L.leak_report(np.zeros((2, 2)), np.ones((1, 2)) * 9)
+    assert rep == {"exact_dups": 0, "near_dups": 0, "shared_groups": 0, "near_dup_frac": 0.0}
+
+
+# ---------------------------------------------------------------- evaluate (TODO 12)
+def test_scaler_is_fitted_on_training_rows_only(router):
+    X, y, g = router
+    r = L.evaluate(X, y, g, split="group", seed=0)
+    assert np.allclose(r["scaler"].mean_, X[r["train_idx"]].mean(0))
+    assert np.allclose(r["scaler"].std_, X[r["train_idx"]].std(0))
+
+
+def test_test_rows_cannot_change_the_fitted_pipeline(router):
+    X, y, g = router
+    r = L.evaluate(X, y, g, split="group", seed=0)
+    X2 = X.copy()
+    X2[r["test_idx"]] *= 1000.0                       # vandalise the test rows only
+    r2 = L.evaluate(X2, y, g, split="group", seed=0)
+    assert np.allclose(r["scaler"].mean_, r2["scaler"].mean_)
+
+
+def test_random_split_leaks_and_the_detector_says_so(router):
+    X, y, g = router
+    leaky = L.evaluate(X, y, g, split="random", seed=0)
+    safe = L.evaluate(X, y, g, split="group", seed=0)
+    assert leaky["report"]["near_dup_frac"] > 0.9 and leaky["report"]["shared_groups"] > 100
+    assert safe["report"] == {"exact_dups": 0, "near_dups": 0, "shared_groups": 0, "near_dup_frac": 0.0}
+    assert leaky["accuracy"] - safe["accuracy"] > 0.2          # the leak inflates the score
+
+
+def test_unknown_split_raises(router):
+    X, y, g = router
+    with pytest.raises(ValueError):
+        L.evaluate(X, y, g, split="by-vibes")

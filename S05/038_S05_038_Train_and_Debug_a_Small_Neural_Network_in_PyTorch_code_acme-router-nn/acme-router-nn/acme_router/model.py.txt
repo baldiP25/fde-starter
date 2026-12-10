@@ -1,0 +1,43 @@
+"""RouterMLP: hashed n-gram counts -> 4 routing logits (hr, it, payments-oncall, finance)."""
+from torch import nn
+
+ACTIVATIONS = {"relu": nn.ReLU, "gelu": nn.GELU, "tanh": nn.Tanh, "sigmoid": nn.Sigmoid}
+
+
+class RouterMLP(nn.Module):
+    """4096 -> 64 -> activation -> 4. RouterMLP() has 262,468 parameters.
+
+    depth > 1 adds (depth - 1) more hidden layers of the same width; dropout follows every
+    hidden activation; norm="layernorm" normalises the first hidden layer before its activation.
+    """
+
+    def __init__(self, n_features=4096, hidden=64, n_classes=4, activation="relu", depth=1,
+                 dropout=0.0, norm="none"):
+        super().__init__()
+        if activation not in ACTIVATIONS:
+            raise ValueError(f"unknown activation: {activation}")
+        if norm not in ("none", "layernorm"):
+            raise ValueError(f"unknown norm: {norm}")
+        self.hidden = nn.Linear(n_features, hidden)
+        self.norm = nn.LayerNorm(hidden) if norm == "layernorm" else nn.Identity()
+        self.act = ACTIVATIONS[activation]()
+        self.drop = nn.Dropout(dropout)
+        self.extra = nn.Sequential(*[m for _ in range(depth - 1) for m in
+                                     (nn.Linear(hidden, hidden), ACTIVATIONS[activation](), nn.Dropout(dropout))])
+        self.out = nn.Linear(hidden, n_classes)
+
+    def forward(self, x):
+        h = self.drop(self.act(self.norm(self.hidden(x))))
+        return self.out(self.extra(h))  # raw logits: CrossEntropyLoss applies log-softmax itself
+
+
+def init_weights(model: nn.Module, scheme: str = "default") -> None:
+    """'default' keeps PyTorch's init; 'he' = Kaiming normal for ReLU-family layers, zero biases."""
+    if scheme == "default":
+        return
+    if scheme != "he":
+        raise ValueError(f"unknown init: {scheme}")
+    for m in model.modules():
+        if isinstance(m, nn.Linear):
+            nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
+            nn.init.zeros_(m.bias)

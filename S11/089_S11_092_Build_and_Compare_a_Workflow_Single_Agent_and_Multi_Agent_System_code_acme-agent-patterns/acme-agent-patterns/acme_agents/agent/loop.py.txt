@@ -1,0 +1,109 @@
+"""A hand-written agent loop: observe, decide, act, inspect, stop. No framework.
+
+Every run ends with exactly one stop_reason from STOP_REASONS, and every phase of every
+step is recorded in the trace, so "why did it stop?" is always answerable.
+"""
+
+import json
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+
+STOP_REASONS = ("final_answer", "goal_check_failed", "max_steps", "max_tokens", "timeout",
+                "repeated_action", "policy_violation", "needs_approval", "cancelled")
+SYSTEM = ("You are Acme's incident assistant working for {user} (role: {role}). Use the tools to gather facts; "
+          "never invent ticket ids, people or runbook steps. When the goal is done, reply in plain text.")
+NUDGE = ("[inspector] You already made this exact call and got this result. "
+         "Change the arguments, use another tool, or answer with what you know.")
+
+
+@dataclass
+class Budget:
+    max_steps: int = 8
+    max_tokens: int = 40_000
+    max_seconds: float = 120.0
+    keep_steps: int = 4  # observe: only the last few steps verbatim; older ones live in `facts`
+
+
+@dataclass
+class Result:
+    stop_reason: str
+    answer: str | None
+    steps: int
+    tokens: int
+    seconds: float
+    trace: list = field(default_factory=list)
+
+
+def canon(arguments):
+    try:
+        return json.dumps(json.loads(arguments or "{}"), sort_keys=True)
+    except json.JSONDecodeError:
+        return arguments
+
+
+def observe(goal, user, role, facts, history, budget, used):
+    known = "\n".join(f"- {k}: {v}" for k, v in facts.items()) or "- nothing yet"
+    left = f"Budget left: {budget.max_steps - used['steps'] + 1} steps, {budget.max_tokens - used['tokens']} tokens."
+    system = SYSTEM.format(user=user, role=role) + f"\n{left}\nKnown so far:\n{known}"
+    return [{"role": "system", "content": system}, {"role": "user", "content": goal}] + \
+        [m for step in history[-budget.keep_steps:] for m in step]
+
+
+def run_agent(goal, user, role, llm, executor, budget=Budget(), check=None, cancelled=lambda: False):
+    trace, history, facts, seen, nudged = [], [], {}, Counter(), False
+    used, t0 = {"steps": 0, "tokens": 0}, time.monotonic()
+
+    def stop(reason, answer=None):
+        trace.append({"step": used["steps"], "phase": "stop", "stop_reason": reason, "tokens": used["tokens"]})
+        return Result(reason, answer, used["steps"], used["tokens"], round(time.monotonic() - t0, 2), trace)
+
+    while True:
+        used["steps"] += 1
+        step = used["steps"]
+        # 1. OBSERVE: goal, constraints, budget left, compact state, the last few steps
+        messages = observe(goal, user, role, facts, history, budget, used)
+        # 2. DECIDE: one model call returns tool calls or a final answer
+        turn = llm(messages, executor.schemas(role))
+        used["tokens"] += turn.tokens
+        trace.append({"step": step, "phase": "decide", "tokens": turn.tokens,
+                      "calls": [[c.name, c.arguments] for c in turn.tool_calls]})
+        if not turn.tool_calls:  # a final answer: validate it before returning
+            if check is None or check(turn.content):
+                return stop("final_answer", turn.content)
+            if nudged:
+                return stop("goal_check_failed", turn.content)
+            nudged = True
+            history.append([turn.message, {"role": "user", "content": "[inspector] The goal is not done yet: " + check.__doc__}])
+            continue
+        # 3. ACT: every call goes through the policy executor
+        step_msgs = [turn.message]
+        for call in turn.tool_calls:
+            obs = executor.run(call.name, call.arguments, user, role)
+            trace.append({"step": step, "phase": "act", "tool": call.name, "args": call.arguments,
+                          "kind": obs.kind, "result": obs.text(160)})
+            if obs.kind == "forbidden":
+                return stop("policy_violation")
+            if obs.kind == "approval":
+                return stop("needs_approval", json.dumps(obs.content))
+            # 4. INSPECT: repeated calls, errors, progress
+            key = (call.name, canon(call.arguments))
+            seen[key] += 1
+            if seen[key] >= 3:
+                return stop("repeated_action")
+            content = obs.text() + ("\n" + NUDGE if seen[key] == 2 else "")
+            new = obs.kind == "ok" and facts.get(call.name) != obs.text(200)
+            if new:
+                facts[call.name] = obs.text(200)
+            trace.append({"step": step, "phase": "inspect", "repeat": seen[key], "error": obs.kind == "error", "new_fact": new})
+            step_msgs.append({"role": "tool", "tool_call_id": call.id, "content": content})
+        history.append(step_msgs)
+        # 5. STOP OR CONTINUE: every exit has a reason code
+        if cancelled():
+            return stop("cancelled")
+        if step >= budget.max_steps:
+            return stop("max_steps")
+        if used["tokens"] >= budget.max_tokens:
+            return stop("max_tokens")
+        if time.monotonic() - t0 >= budget.max_seconds:
+            return stop("timeout")

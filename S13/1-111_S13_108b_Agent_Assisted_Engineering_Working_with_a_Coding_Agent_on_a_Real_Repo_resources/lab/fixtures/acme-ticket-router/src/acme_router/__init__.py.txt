@@ -1,0 +1,5 @@
+"""acme_router: route Acme support tickets to queues (synthetic training fixture)."""
+
+from .router import Ticket, route
+
+__all__ = ["Ticket", "route"]

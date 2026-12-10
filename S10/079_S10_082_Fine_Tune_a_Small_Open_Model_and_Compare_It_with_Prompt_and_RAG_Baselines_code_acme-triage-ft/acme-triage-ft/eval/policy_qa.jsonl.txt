@@ -1,0 +1,18 @@
+{"id": "qa-01", "ticket": "how many weeks parental leave in Germany", "expect": "\\b16\\b", "policy": "HR-HB-14"}
+{"id": "qa-02", "ticket": "How many weeks of fully paid parental leave do UK employees get?", "expect": "\\b12\\b", "policy": "HR-HB-14"}
+{"id": "qa-03", "ticket": "I'm in Munich, how much notice do I have to give my manager before parental leave starts?", "expect": "\\b(7|seven)\\b", "policy": "HR-HB-14"}
+{"id": "qa-04", "ticket": "how many days of annual leave do we get in France", "expect": "\\b25\\b", "policy": "HR-HB-05"}
+{"id": "qa-05", "ticket": "From which day of being sick do I need a doctor's certificate?", "expect": "fourth|\\b4(th)?\\b", "policy": "HR-HB-05"}
+{"id": "qa-06", "ticket": "What is my yearly learning budget?", "expect": "1,?500", "policy": "HR-HB-08"}
+{"id": "qa-07", "ticket": "Max hotel price per night in London?", "expect": "\\b220\\b", "policy": "TRV-01"}
+{"id": "qa-08", "ticket": "what's the full-day per diem in Germany", "expect": "\\b28\\b", "policy": "TRV-01"}
+{"id": "qa-09", "ticket": "Flight to Madrid is 2.5 hours, which class may I book?", "expect": "economy", "policy": "TRV-01"}
+{"id": "qa-10", "ticket": "By when do I have to report a lost work phone?", "expect": "24 ?(hours|h)", "policy": "SEC-DEV-01"}
+{"id": "qa-11", "ticket": "What should our code do when a payment returns E-4012?", "expect": "30 ?(seconds|s)", "policy": "PAY-RB-4012"}
+{"id": "qa-12", "ticket": "At what E-4012 rate do we page on-call and switch acquirer?", "expect": "5 ?%", "policy": "PAY-RB-4012"}
+{"id": "qa-13", "ticket": "How long do we have to answer a customer's erasure request?", "expect": "one month|1 month", "policy": "PRIV-17"}
+{"id": "qa-14", "ticket": "How many years must we keep invoices even after a deletion request?", "expect": "\\b(10|ten)\\b", "policy": "PRIV-17"}
+{"id": "qa-15", "ticket": "after how many wrong passwords does my account lock?", "expect": "\\b(5|five)\\b", "policy": "IAM-PW-01"}
+{"id": "qa-16", "ticket": "Within how many hours must Acme notify the authority about a data breach?", "expect": "\\b72\\b", "policy": "PRIV-BR-33"}
+{"id": "qa-17", "ticket": "How long until an approved refund is sent back to the customer?", "expect": "\\b(5|five) business days", "policy": "PAY-BILL-02"}
+{"id": "qa-18", "ticket": "How often do Acme passwords expire?", "expect": "\\b180\\b", "policy": "IAM-PW-01"}

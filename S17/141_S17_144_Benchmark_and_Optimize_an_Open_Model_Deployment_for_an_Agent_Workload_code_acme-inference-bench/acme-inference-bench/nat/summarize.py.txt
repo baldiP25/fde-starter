@@ -1,0 +1,67 @@
+"""Summarise the real `nat eval` run into results/nat_summary.json (read by the animation and the deck).
+
+Per case: the workflow span, each LLM call (start, first token, end, prompt/completion tokens) and each
+tool call, all relative to the case's WORKFLOW_START. Plus the evaluator averages. Stdlib only.
+"""
+import csv
+import json
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN = ROOT / "results" / "nat_eval"
+
+rows = list(csv.DictReader(open(RUN / "standardized_data_all.csv")))
+by_ex = defaultdict(list)
+for r in rows:
+    by_ex[int(r["example_number"])].append(r)
+
+# example_number -> dataset id via the order of workflow_output.json
+wf = json.load(open(RUN / "workflow_output.json"))
+judge = {str(i["id"]): i["score"] for i in json.load(open(RUN / "answer_judge_output.json"))["eval_output_items"]}
+
+cases = []
+for ex, evs in sorted(by_ex.items()):
+    evs.sort(key=lambda r: float(r["event_timestamp"]))
+    t0 = next(float(r["event_timestamp"]) for r in evs if r["event_type"] == "WORKFLOW_START")
+    t_end = max(float(r["event_timestamp"]) for r in evs if r["event_type"] == "WORKFLOW_END")
+    steps, open_llm, open_tool = [], None, None
+    for r in evs:
+        t = float(r["event_timestamp"]) - t0
+        et = r["event_type"]
+        if et == "LLM_START":
+            open_llm = {"kind": "llm", "start": t, "first_token": None, "model": r["llm_name"]}
+        elif et == "LLM_NEW_TOKEN" and open_llm and open_llm["first_token"] is None:
+            open_llm["first_token"] = t
+        elif et == "LLM_END" and open_llm:
+            open_llm.update(end=t, prompt_tokens=int(r["prompt_tokens"]), completion_tokens=int(r["completion_tokens"]))
+            steps.append(open_llm)
+            open_llm = None
+        elif et == "TOOL_START":
+            open_tool = {"kind": "tool", "start": t, "tool": r["tool_name"]}
+        elif et == "TOOL_END" and open_tool:
+            open_tool["end"] = t
+            steps.append(open_tool)
+            open_tool = None
+    item = wf[ex]
+    cases.append({"example": ex, "id": str(item["id"]), "question": item["question"],
+                  "generated_answer": item["generated_answer"], "judge_score": judge.get(str(item["id"])),
+                  "runtime_s": round(t_end - t0, 3),
+                  "steps": [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in s.items()} for s in steps]})
+
+evals = {}
+for name in ["answer_judge", "llm_latency", "llm_calls", "tokens_per_call", "workflow_runtime"]:
+    evals[name] = round(json.load(open(RUN / f"{name}_output.json"))["average_score"], 3)
+
+opt = json.load(open(RUN / "inference_optimization.json"))["confidence_intervals"]
+out = {"source": "nat eval (nvidia-nat 1.9.0), shared hosted NVIDIA API endpoint, includes network",
+       "agent_model": "openai/gpt-oss-20b", "judge_model": "nvidia/nemotron-3-super-120b-a12b",
+       "evaluators": evals,
+       "workflow_p95_s": round(opt["workflow_run_time_confidence_intervals"]["p95"], 2),
+       "llm_latency_p95_s": round(opt["llm_latency_confidence_intervals"]["p95"], 2),
+       "cases": cases}
+(ROOT / "results" / "nat_summary.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
+for c in cases:
+    print(c["id"], c["runtime_s"], [(s["kind"], s.get("tool", ""), s["start"], s.get("first_token"), s["end"],
+                                     s.get("prompt_tokens"), s.get("completion_tokens")) for s in c["steps"]])
+print(evals, out["workflow_p95_s"], out["llm_latency_p95_s"])

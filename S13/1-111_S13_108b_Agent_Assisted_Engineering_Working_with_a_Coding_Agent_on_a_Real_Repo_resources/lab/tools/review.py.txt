@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""The independent review session: rebuild the work from the exported patches in a FRESH directory,
+then run the workspace's own gates and the repo's tests there. Nothing from the author's working
+directory is used, and nothing the author wrote about the results is trusted.
+
+    python tools/review.py solution
+    python tools/review.py starter --keep /tmp/review   # keep the rebuilt repo to inspect it
+
+Prints one line per check and exits 1 if any check fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rebuild import rebuild  # noqa: E402
+
+
+def load(ws: Path, name: str):
+    """Import gates/<name>.py from the workspace under review (never from solution/ by accident)."""
+    gates = ws / "gates"
+    sys.path.insert(0, str(gates))
+    try:
+        spec = importlib.util.spec_from_file_location(f"ws_{ws.name}_{name}", gates / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path.remove(str(gates))
+
+
+def run_tests(wt: Path) -> tuple[int, int, int]:
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    res = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=wt,
+                         capture_output=True, text=True, env=env)
+    tail = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+    passed = int(m.group(1)) if (m := re.search(r"(\d+) passed", tail)) else 0
+    failed = int(m.group(1)) if (m := re.search(r"(\d+) failed", tail)) else 0
+    return res.returncode, passed, failed
+
+
+def regression_path(ws: Path) -> str | None:
+    text = (ws / "CORRECTIONS.md").read_text() if (ws / "CORRECTIONS.md").exists() else ""
+    m = re.search(r"Regression test:\s*`([^`]+)`", text)
+    return m.group(1) if m else None
+
+
+def review(ws: Path, dest: Path) -> list[tuple[str, bool, str]]:
+    results: list[tuple[str, bool, str]] = []
+
+    def check(name: str, fn):
+        try:
+            ok, detail = fn()
+        except NotImplementedError as e:
+            ok, detail = False, f"not implemented: {e}"
+        except Exception as e:  # a crashing gate is a failing gate
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        results.append((name, ok, detail))
+        return ok
+
+    task_text = (ws / "TASK.md").read_text()
+    tc = load(ws, "task_check")
+    check("TASK.md is a bounded task", lambda: (not (e := tc.validate_task(task_text)), "; ".join(e) or "ok"))
+    try:
+        r = rebuild(ws, dest)
+    except Exception as e:
+        results.append(("rebuild from the exported patches", False, f"{type(e).__name__}: {e}"))
+        return results
+    results.append(("rebuild from the exported patches", True, f"{r.branch} @ {r.head[:7]} on {r.base[:7]}"))
+    check("branch = TASK.md branch, not main", lambda: (r.branch == tc.branch(task_text) and r.branch != "main",
+                                                     f"TASK.md says {tc.branch(task_text)}"))
+    dg = load(ws, "diff_gate")
+    log = ws / "session" / "commands.log"
+    check("diff gate: scope, limits, commands",
+          lambda: (not (v := dg.run(r.repo, r.base, r.head, ws / "scope.toml", log)),
+                   " | ".join(x.split(" (")[0] for x in v) or "ok"))
+    code, passed, failed = run_tests(r.worktree)
+    results.append(("tests pass in a fresh checkout", code == 0, f"exit {code}: {passed} passed, {failed} failed"))
+    rc = load(ws, "regression_check")
+    rel = regression_path(ws)
+    check("regression: fails before, passes after",
+          lambda: ((res := rc.check(r.repo, r.base, r.head, rel))["ok"], f"pre exit {res['pre']}, post exit {res['post']}"))
+    hc = load(ws, "handoff_check")
+    hand = (ws / "HANDOFF.md").read_text()
+    check("HANDOFF.md complete, claims = measured",
+          lambda: (not (e := hc.validate_handoff(hand, r.branch, passed)), "; ".join(e) or f"claims {hc.claimed_passed(hand)} passed, measured {passed}"))
+    return results
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("workspace")
+    ap.add_argument("--keep", help="rebuild here and keep it (must not exist)")
+    a = ap.parse_args()
+    ws = Path(a.workspace).resolve()
+    if a.keep:
+        res = review(ws, Path(a.keep).resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="review-") as tmp:
+            res = review(ws, Path(tmp))
+    for name, ok, detail in res:
+        print(f"{'PASS' if ok else 'FAIL'}  {name:<38} {detail}")
+    bad = sum(not ok for _, ok, _ in res)
+    print(f"review: {len(res) - bad}/{len(res)} checks passed -> {'APPROVE' if not bad else 'REQUEST CHANGES'}")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

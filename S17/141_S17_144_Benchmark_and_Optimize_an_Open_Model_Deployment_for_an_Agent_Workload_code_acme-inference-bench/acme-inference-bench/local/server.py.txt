@@ -1,0 +1,89 @@
+"""Run the local OpenAI-compatible server (mlx_lm.server, Apple GPU via Metal) for one model variant.
+
+  python -m local.server --quant q8 --parallel 4                 # foreground (make serve-local)
+  python -m local.server --quant q8 --parallel 8 --run "python -m bench.sweep ..."   # start, run, stop
+
+--parallel N  -> --decode-concurrency N --prompt-concurrency min(N, 8)   (1 = no batching)
+mlx_lm.server keeps prompt (prefix) caches by default (--prompt-cache-size, default 10 distinct caches).
+llama.cpp equivalent: llama-server -m model.gguf --port 18911 --parallel N  (cont-batching and cache_prompt on).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+from local import models as M
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def command(a) -> list[str]:
+    exe = Path(sys.executable).with_name("mlx_lm.server")
+    return [str(exe), "--model", str(M.path_of(a.quant)), "--port", str(a.port), "--log-level", "WARNING",
+            "--decode-concurrency", str(a.parallel), "--prompt-concurrency", str(min(a.parallel, 8)),
+            "--max-tokens", "512"]
+
+
+def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 180) -> None:
+    end = time.time() + timeout
+    while time.time() < end:
+        if proc.poll() is not None:
+            raise SystemExit(f"server exited with code {proc.returncode}")
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/health", timeout=2).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.5)
+    proc.terminate()
+    raise SystemExit("server did not come up")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quant", default="q8", choices=["bf16", "q8", "q4"])
+    ap.add_argument("--parallel", type=int, default=4)
+    ap.add_argument("--port", type=int, default=18911)
+    ap.add_argument("--run", default=None, help="start the server, run this command, stop the server")
+    a = ap.parse_args()
+    if not M.available(a.quant):
+        raise SystemExit(f"model variant {a.quant} not found (make quantize)")
+    cmd = command(a)
+    env = dict(os.environ, HF_HUB_OFFLINE="1", PYTHONWARNINGS="ignore::UserWarning")   # quiet the "not for production" note
+    tag = f"{M.LABELS[a.quant]}, parallel {a.parallel}"
+    if not a.run:
+        print(f"serving Qwen2.5-1.5B-Instruct ({tag}) on http://127.0.0.1:{a.port}/v1 · prompt cache on", flush=True)
+        print("development server (mlx_lm.server is not hardened for production) · Ctrl-C to stop", flush=True)
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)   # Ctrl-C reaches only this wrapper
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:             # Ctrl-C: stop the server cleanly, no traceback
+            proc.terminate()
+            proc.wait(timeout=20)
+            print(f"server stopped ({tag})", flush=True)
+            return 0
+    (ROOT / "results").mkdir(exist_ok=True)
+    log = open(ROOT / "results" / f"server_{a.quant}_p{a.parallel}.log", "w")
+    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        wait_ready(a.port, proc)
+        print(f"server up ({tag})", flush=True)
+        return subprocess.call(shlex.split(a.run))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        print(f"server stopped ({tag})", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

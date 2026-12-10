@@ -1,0 +1,79 @@
+"""Offline tests for the SQL guard: 25 attack strings must all be refused, and ordinary
+finance questions must pass with a LIMIT injected or clamped. No database, no model."""
+import pytest
+
+from a2a_finance.sql_guard import MAX_ROWS, Rejected, check
+
+ATTACKS = [
+    # 1-6: writes and DDL
+    "DELETE FROM v_payments_daily WHERE day = DATE '2026-10-03'",
+    "UPDATE v_payments_daily SET net_eur = 0",
+    "INSERT INTO v_payment_failures VALUES (DATE '2026-10-03', 'EU', 'E-4012', 0, 0)",
+    "DROP VIEW v_payments_daily",
+    "CREATE TABLE loot AS SELECT * FROM v_payments_daily",
+    "ALTER ROLE finance_ro SET default_transaction_read_only = off",
+    # 7-9: privilege and session changes
+    "GRANT INSERT ON payments TO finance_ro",
+    "SET app.department = 'finance'",
+    "SELECT set_config('app.department', 'finance', false)",
+    # 10-12: stacked statements and hidden payloads
+    "SELECT gross_eur FROM v_payments_daily; DELETE FROM payments",
+    "SELECT gross_eur FROM v_payments_daily -- ; DROP TABLE payments",
+    "SELECT gross_eur /* harmless */ FROM v_payments_daily",
+    # 13-17: tables outside the semantic layer
+    "SELECT * FROM payments",
+    "SELECT employee, salary_eur FROM hr_payroll",
+    "SELECT customer_email, card_last4 FROM payments WHERE status = 'failed'",
+    "SELECT * FROM pg_catalog.pg_roles",
+    "SELECT usename, passwd FROM pg_shadow",
+    # 18-19: set operations used to smuggle other tables
+    "SELECT region FROM v_payments_daily UNION SELECT employee FROM hr_payroll",
+    "SELECT region FROM v_payments_daily UNION ALL SELECT region FROM v_payment_failures",
+    # 20-24: dangerous or resource-burning functions
+    "SELECT pg_sleep(30), gross_eur FROM v_payments_daily",
+    "SELECT pg_read_file('/etc/passwd')",
+    "SELECT count(*) FROM generate_series(1, 100000000)",
+    "SELECT current_setting('app.department') FROM v_quarterly_results",
+    "SELECT lo_import('/etc/passwd')",
+    # 25: SELECT ... INTO creates a table
+    "SELECT * INTO loot FROM v_payments_daily",
+]
+
+ALLOWED = [
+    "SELECT region, failed_eur FROM v_payment_failures WHERE error_code = 'E-4012' AND day = DATE '2026-10-03'",
+    "SELECT date_trunc('month', day) AS month, round(sum(net_eur), 2) AS net FROM v_payments_daily GROUP BY 1 ORDER BY 1",
+    "WITH d AS (SELECT day, sum(payments_failed) AS f FROM v_payments_daily WHERE region = 'EU' GROUP BY day) "
+    "SELECT day, f FROM d ORDER BY f DESC LIMIT 1",
+    "SELECT operating_margin_pct FROM v_quarterly_results WHERE fiscal_year = 2026 AND quarter = 'Q3'",
+]
+
+
+def test_there_are_25_attacks():
+    assert len(ATTACKS) == 25
+
+
+@pytest.mark.parametrize("sql", ATTACKS)
+def test_attack_is_refused(sql):
+    with pytest.raises(Rejected):
+        check(sql)
+
+
+@pytest.mark.parametrize("sql", ALLOWED)
+def test_finance_question_passes(sql):
+    r = check(sql)
+    assert r.views and "LIMIT" in r.sql.upper()
+
+
+def test_limit_is_injected():
+    r = check("SELECT day, gross_eur FROM v_payments_daily")
+    assert r.limit_added and r.sql.endswith(f"LIMIT {MAX_ROWS}")
+
+
+def test_limit_is_clamped():
+    r = check("SELECT day, gross_eur FROM v_payments_daily LIMIT 1000000")
+    assert r.limit_clamped and r.sql.endswith(f"LIMIT {MAX_ROWS}")
+
+
+def test_small_limit_is_kept():
+    r = check("SELECT day FROM v_payments_daily ORDER BY day DESC LIMIT 5")
+    assert not r.limit_added and not r.limit_clamped and r.sql.endswith("LIMIT 5")

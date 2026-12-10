@@ -1,0 +1,32 @@
+"""One forward + backward pass: shapes, initial loss, gradient norm per layer.
+
+    python scripts/one_step.py      (after make data)
+"""
+import math
+import sys
+from pathlib import Path
+
+import torch
+from torch import nn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acme_router.data import load_split, load_tickets, rows_of  # noqa: E402
+from acme_router.features import featurize  # noqa: E402
+from acme_router.model import RouterMLP  # noqa: E402
+
+torch.manual_seed(0)
+df = load_tickets()
+tr, _, _ = load_split("group")
+rows = rows_of(df, tr[torch.randperm(len(tr))[:32].numpy()])  # one batch of 32 training messages
+x = featurize([text for text, _ in rows])  # [32, 4096]
+y = torch.tensor([label for _, label in rows])  # [32]
+
+model = RouterMLP()
+logits = model(x)  # [32, 4]
+loss = nn.CrossEntropyLoss()(logits, y)  # takes raw logits
+loss.backward()
+
+print("x", tuple(x.shape), "logits", tuple(logits.shape), "y", tuple(y.shape))
+print(f"initial loss {loss.item():.4f}   ln(4) = {math.log(4):.4f}")
+for name, p in model.named_parameters():
+    print(f"{name:14s} {str(tuple(p.shape)):12s} grad norm {p.grad.norm():.4f}")

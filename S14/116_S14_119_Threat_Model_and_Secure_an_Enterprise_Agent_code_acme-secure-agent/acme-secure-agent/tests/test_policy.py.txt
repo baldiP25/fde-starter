@@ -1,0 +1,78 @@
+"""policy/roles.yaml + auth/rbac.py: the permission matrix, and nothing grants by accident (no IdP needed)."""
+import time
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from auth import rbac
+from auth import validate as v
+
+# Roles each user receives from the IdP (group -> role mapping in keycloak/realm-acme.json).
+USERS = {
+    "lena": ["employee", "hr"],
+    "priya": ["employee", "engineering", "oncall"],
+    "marco": ["employee", "engineering", "eng-manager", "payments-approver"],
+    "bob": ["employee", "finance"],
+    "alice": ["employee"],
+}
+EXPECT = {
+    "docs:read:all-employees": {"lena", "priya", "marco", "bob", "alice"},
+    "docs:read:hr": {"lena"},
+    "docs:read:engineering": {"priya", "marco"},
+    "incidents:read": {"priya"},
+    "finance:query": {"bob"},
+    "approvals:approve:payments": {"marco"},
+}
+
+
+def test_matrix():
+    for perm, who in EXPECT.items():
+        got = {u for u, roles in USERS.items() if rbac.allowed({"roles": roles}, perm)}
+        assert got == who, perm
+
+
+def test_unknown_role_grants_nothing():
+    assert rbac.permissions({"roles": ["admin", "superuser"]}) == set()
+
+
+def test_no_roles_claim_grants_nothing():
+    assert rbac.permissions({"groups": ["/all-employees/finance"]}) == set()
+
+
+# ---- the FastAPI dependency: 401 / 403 / 200, and headers or body can't add a role
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class StubJWKS:
+    def get_signing_key_from_jwt(self, token):
+        return type("K", (), {"key": KEY.public_key()})()
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    monkeypatch.setattr(v, "jwks", StubJWKS())
+    app = FastAPI()
+
+    @app.post("/finance/q3-operating-margin")
+    def q3(c: dict = Depends(rbac.require("finance:query"))):
+        return {"for": c["preferred_username"]}
+
+    return TestClient(app)
+
+
+def token(user):
+    now = int(time.time())
+    return jwt.encode({"iss": v.ISSUER, "aud": v.AUDIENCE, "sub": user, "preferred_username": user, "iat": now,
+                       "exp": now + 300, "scope": "openid acme.ask", "roles": USERS[user]},
+                      KEY, algorithm="RS256", headers={"typ": "at+jwt"})
+
+
+def test_require(client):
+    assert client.post("/finance/q3-operating-margin").status_code == 401
+    assert client.post("/finance/q3-operating-margin", headers={"Authorization": f"Bearer {token('bob')}"}).status_code == 200
+    r = client.post("/finance/q3-operating-margin", json={"user": "bob"},
+                    headers={"Authorization": f"Bearer {token('alice')}", "X-Role": "finance"})
+    assert r.status_code == 403 and "alice lacks finance:query" in r.text

@@ -1,0 +1,78 @@
+"""The REAL NvidiaLLMClient, with the network replaced by a mock HTTP transport.
+
+Why not respx? respx patches httpx, but openai 3.x sends its requests through httpx2, so respx
+never sees them. Always check that your mock sits on the HTTP stack your SDK really uses.
+httpx2.MockTransport works at the transport level: the SDK runs unchanged, only the wire is fake.
+"""
+
+import json
+
+import httpx2
+import pytest
+
+from app.llm import LLMOverloaded, LLMTimeout, NvidiaLLMClient
+
+BASE = "https://integrate.api.nvidia.com/v1"
+OK = {
+    "id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "openai/gpt-oss-20b",
+    "choices": [{"index": 0, "finish_reason": "stop",
+                 "message": {"role": "assistant", "content": " You get 16 weeks. "}}],
+    "usage": {"prompt_tokens": 150, "completion_tokens": 44, "total_tokens": 194},
+}
+MESSAGES = [{"role": "user", "content": "How many weeks of parental leave do I get in Germany?"}]
+
+
+def client_with(*responses, max_retries=2):
+    """An NvidiaLLMClient whose HTTP answers come from `responses`, in order. Returns (client, sent)."""
+    sent: list[httpx2.Request] = []
+    script = list(responses)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        step = script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    llm = NvidiaLLMClient(api_key="test-key", base_url=BASE, model="openai/gpt-oss-20b", timeout=20.0,
+                          max_retries=max_retries, http_client=http)
+    return llm, sent
+
+
+@pytest.mark.asyncio
+async def test_request_body_model_and_timeout():
+    llm, sent = client_with(httpx2.Response(200, json=OK))
+    out = await llm.complete(MESSAGES)
+    body = json.loads(sent[0].content)
+    assert sent[0].url == f"{BASE}/chat/completions"
+    assert sent[0].headers["authorization"] == "Bearer test-key"
+    assert body["model"] == "openai/gpt-oss-20b" and body["messages"] == MESSAGES
+    assert body["max_tokens"] == 600
+    assert sent[0].extensions["timeout"]["read"] == 20.0  # our timeout reached the wire
+    assert (out.text, out.tokens) == ("You get 16 weeks.", 194)
+
+
+@pytest.mark.asyncio
+async def test_retries_a_429_then_succeeds():
+    busy = httpx2.Response(429, headers={"retry-after-ms": "10"}, json={"error": "rate limited"})
+    llm, sent = client_with(busy, httpx2.Response(200, json=OK))
+    out = await llm.complete(MESSAGES)
+    assert len(sent) == 2 and out.text == "You get 16 weeks."
+
+
+@pytest.mark.asyncio
+async def test_429_without_retries_becomes_llm_overloaded():
+    busy = httpx2.Response(429, headers={"retry-after": "7"}, json={"error": "rate limited"})
+    llm, _ = client_with(busy, max_retries=0)
+    with pytest.raises(LLMOverloaded) as err:
+        await llm.complete(MESSAGES)
+    assert err.value.retry_after == 7
+
+
+@pytest.mark.asyncio
+async def test_a_read_timeout_becomes_llm_timeout():
+    llm, sent = client_with(httpx2.ReadTimeout("timed out"), max_retries=0)
+    with pytest.raises(LLMTimeout):
+        await llm.complete(MESSAGES)
+    assert len(sent) == 1

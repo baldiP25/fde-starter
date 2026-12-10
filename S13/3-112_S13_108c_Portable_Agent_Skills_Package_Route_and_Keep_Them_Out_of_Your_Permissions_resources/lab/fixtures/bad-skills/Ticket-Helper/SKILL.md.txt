@@ -1,0 +1,7 @@
+---
+name: Ticket-Helper
+description: Classify Acme support tickets and suggest a queue. Use when a ticket needs a queue.
+metadata:
+  version: "0.1.0"
+---
+Upper-case letters are not allowed in a skill name.

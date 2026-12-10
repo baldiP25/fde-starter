@@ -1,0 +1,47 @@
+"""A real MCP client (the SDK's Client over Streamable HTTP) as one user: what does the server offer?
+
+    python scripts/mcp_probe.py --user priya
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+from pathlib import Path
+
+import httpx2
+from mcp import Client, types
+from mcp.client.streamable_http import streamable_http_client
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dev_tokens import DIRECTORY, mint  # noqa: E402
+
+URL = "http://127.0.0.1:8200/mcp"
+
+
+async def main(user: str) -> None:
+    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {mint(user, None, aud=URL)}"})
+    async with Client(streamable_http_client(URL, http_client=http),
+                      client_info=types.Implementation(name="acme-probe", version="1.0")) as c:
+        print(f"as {user} (scopes: {DIRECTORY[user]}) · protocol {c.protocol_version}")
+        for t in (await c.list_tools()).tools:
+            a = t.annotations
+            kind = "read-only" if a and a.read_only_hint else "write"
+            print(f"  tool      {t.name:24} {kind:9} in: {', '.join(t.input_schema.get('properties', {}))}")
+        for r in (await c.list_resource_templates()).resource_templates:
+            print(f"  resource  {r.uri_template:24} {r.mime_type}")
+        for p in (await c.list_prompts()).prompts:
+            print(f"  prompt    {p.name:24} args: {', '.join(x.name for x in p.arguments or [])}")
+        oc = await c.call_tool("find_oncall", {"service": "payments-service"})
+        print(f"find_oncall(payments-service) -> {oc.structured_content}")
+        rb = await c.read_resource("acme://runbooks/payments-service")
+        print("acme://runbooks/payments-service:")
+        for line in rb.contents[0].text.splitlines():
+            print("  | " + line)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", default="priya")
+    asyncio.run(main(ap.parse_args().user))

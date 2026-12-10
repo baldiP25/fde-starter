@@ -1,0 +1,29 @@
+# HANDOFF: task/normalise-codes-de-queue
+
+Written at the end of author session A (2026-11-02) for whoever picks this up next: the reviewer
+(session B), a colleague, or a fresh agent session that has only this file and the repo.
+
+## State
+- Branch `task/normalise-codes-de-queue` in worktree `../acme-wt-codes`, 3 commits on top of `main` (`9cd09ca`).
+- Done: regression test C1 (commit 1), code normaliser (commit 2), `general-de` routing + changelog (commit 3).
+- Not pushed, not merged. `main` is untouched.
+
+## Decisions
+- Test first: commit 1 adds `tests/test_regression_error_codes.py` and is red on purpose; the fix lands in commit 2.
+- Normaliser lives in a new `src/acme_router/codes.py` (one job, easy to reuse in the logging helper later).
+- Anchored regex `^E-?(\d{4})$` after `strip().upper()`: `E-40120` and `X-4012` are not payments codes.
+- Precedence kept explicit in `route()`: payments > enterprise > German locale > general.
+- Did not touch `config/queues.toml`: `general-de` was already provisioned by ops.
+
+## Open questions
+- Should `general-de` also take `de` enterprise tickets after hours? Ask support-ops (Lena's team) before changing precedence.
+- The session-2 logging helper still compares raw codes; it is outside this task's allowed files. Separate task.
+
+## Next step
+Reviewer (session B): run `python tools/review.py solution` from the lab dir, read the 3 commits line by line,
+then fill in REVIEW.md. If approved, the owner merges; nobody pushes from this branch.
+
+## Verification
+- `python -m pytest -q` in the worktree: 16 passed (4 original + 4 new routing tests + 8 regression cases).
+- `python gates/regression_check.py --repo ../acme-wt-codes --test tests/test_regression_error_codes.py`: pre exit 1, post exit 0.
+- `python gates/diff_gate.py ...`: PASS, 5 files, 68 lines.

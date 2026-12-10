@@ -1,0 +1,30 @@
+import json
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
+
+from app.api.adapters import to_v1
+from app.api.deprecation import v1_deprecated
+from app.deps import DB, LLM, CurrentUser
+from app.models.ask import AskRequest, AskResponse
+from app.services.ask import answer_question, build_prompt, retrieve
+
+# v1 of /ask is frozen and deprecated: same contract, now served through the v1 adapter.
+router = APIRouter(tags=["ask"], dependencies=[Depends(v1_deprecated)], deprecated=True)
+
+
+@router.post("/ask", response_model=AskResponse, summary="Ask the assistant a question")
+async def ask(req: AskRequest, db: DB, user: CurrentUser, llm: LLM) -> AskResponse:
+    return to_v1(await answer_question(req, db, user, llm))
+
+
+@router.post("/ask/stream", summary="Ask, streamed as Server-Sent Events")
+async def ask_stream(req: AskRequest, db: DB, user: CurrentUser, llm: LLM) -> StreamingResponse:
+    msgs = build_prompt(req.question, retrieve(req, db, user))
+
+    async def events():
+        async for token in llm.stream(msgs):
+            yield f"data: {json.dumps(token)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream")

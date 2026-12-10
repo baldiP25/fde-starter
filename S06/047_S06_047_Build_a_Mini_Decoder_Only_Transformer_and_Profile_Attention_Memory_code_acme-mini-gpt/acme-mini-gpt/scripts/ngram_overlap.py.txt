@@ -1,0 +1,60 @@
+"""Contamination check: how much of an evaluation set already appears in the training text?
+
+    python scripts/ngram_overlap.py data/train.txt data/val.txt        # the mini GPT's own split
+    python scripts/ngram_overlap.py train_corpus.txt eval_set.jsonl     # {"id": ..., "text": ...} per line
+
+Word-level 8-grams (Llama 3 used 8-grams; GPT-3 used 13-grams). Each item's score is the fraction
+of its words covered by an 8-gram seen in the training text; 0.5 or more is flagged CONTAMINATED.
+A .txt evaluation file is split into items at blank lines (one document each).
+"""
+import json
+import re
+import sys
+
+N = 8  # Llama 3 used 8-grams; GPT-3 used 13-grams
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def ngrams(ws: list[str]) -> set[tuple[str, ...]]:
+    return {tuple(ws[i:i + N]) for i in range(len(ws) - N + 1)}
+
+
+def overlap(text: str, seen: set[tuple[str, ...]]) -> float:
+    ws = words(text)
+    hit = [False] * len(ws)
+    for i in range(len(ws) - N + 1):
+        if tuple(ws[i:i + N]) in seen:
+            hit[i:i + N] = [True] * N
+    return sum(hit) / max(len(ws), 1)
+
+
+def items(path: str) -> list[tuple[str, str]]:
+    if path.endswith(".jsonl"):
+        return [(d["id"], d["text"]) for d in map(json.loads, open(path, encoding="utf-8")) if d]
+    docs = [d.strip() for d in open(path, encoding="utf-8").read().split("\n\n") if d.strip()]
+    return [(f"doc{i + 1}", d) for i, d in enumerate(docs)]
+
+
+def main() -> None:
+    seen = ngrams(words(open(sys.argv[1], encoding="utf-8").read()))
+    evals = items(sys.argv[2])
+    scored = [(i, overlap(text, seen), len(words(text))) for i, text in evals]
+    if len(scored) <= 20:
+        for i, score, _ in scored:
+            print(f"{i}  {score:4.0%}  {'CONTAMINATED' if score >= 0.5 else 'clean'}")
+        return
+    flagged = sum(score >= 0.5 for _, score, _ in scored)
+    words_total = sum(n for _, _, n in scored)
+    words_hit = sum(score * n for _, score, n in scored)
+    print(f"{len(scored):,} items in {sys.argv[2]} vs {len(seen):,} distinct 8-grams in {sys.argv[1]}")
+    print(f"flagged CONTAMINATED (score >= 50%): {flagged:,} of {len(scored):,} = {flagged / len(scored):.1%}")
+    print(f"words covered by a training 8-gram: {words_hit / words_total:.1%}")
+    clean = sorted(scored, key=lambda r: r[1])[:3]
+    print("cleanest: " + ", ".join(f"{i} {score:.0%}" for i, score, _ in clean))
+
+
+if __name__ == "__main__":
+    main()

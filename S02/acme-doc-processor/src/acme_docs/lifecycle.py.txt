@@ -1,0 +1,85 @@
+"""Start-up checks and graceful shutdown.
+
+* refuse_world_readable_env(): a .env holds the API key, so it must be mode 600 (owner only).
+* GracefulShutdown: the first SIGTERM/SIGINT sets an asyncio.Event; the pipeline stops taking
+  new documents, finishes the ones in flight, flushes the JSONL and exits 0. The handlers are
+  then removed, so a SECOND Ctrl-C/SIGTERM falls back to the default: stop immediately.
+  Windows has no SIGTERM for console apps: Ctrl-C (SIGINT) and Ctrl-Break (SIGBREAK) work.
+* PID file (out/processor.pid) so `make stop` can send SIGTERM to the right process.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import stat
+from collections.abc import Callable
+from pathlib import Path
+
+from acme_docs.sinks import atomic_write_text
+
+log = logging.getLogger(__name__)
+
+
+def env_file_problem(path: Path = Path(".env")) -> str | None:
+    """None if fine; otherwise a message with the fix. Skipped on Windows (no POSIX modes)."""
+    if os.name == "nt" or not path.exists():
+        return None
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        return (f"refusing to start: {path} is mode {mode:03o}, readable by group/others, and it holds "
+                f"your API key.\n  fix: chmod 600 {path}")
+    return None
+
+
+def ignore_sigint() -> None:
+    """Initializer for pool worker processes: Ctrl-C goes to the whole process group, but only
+    the main process should decide when to stop (it drains, then shuts the pool down)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+class GracefulShutdown:
+    def __init__(self, on_first: Callable[[str], None] | None = None) -> None:
+        self.event = asyncio.Event()
+        self.signal_name: str | None = None
+        self._on_first = on_first
+        self._installed: list[signal.Signals] = []
+
+    def install(self) -> None:
+        loop = asyncio.get_running_loop()
+        sigs = [signal.SIGTERM, signal.SIGINT] + ([signal.SIGBREAK] if hasattr(signal, "SIGBREAK") else [])
+        for sig in sigs:
+            try:
+                loop.add_signal_handler(sig, self._trigger, sig.name)
+                self._installed.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):   # Windows event loops
+                signal.signal(sig, lambda s, f: loop.call_soon_threadsafe(self._trigger, signal.Signals(s).name))
+
+    def _trigger(self, name: str) -> None:
+        if self.event.is_set():
+            return
+        self.signal_name = name
+        self.event.set()
+        self.uninstall()                     # a second signal now uses the default action
+        if self._on_first:
+            self._on_first(name)
+
+    def uninstall(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in self._installed:
+            loop.remove_signal_handler(sig)
+        self._installed.clear()
+
+
+class PidFile:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __enter__(self) -> PidFile:
+        atomic_write_text(self.path, f"{os.getpid()}\n")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.path.unlink(missing_ok=True)

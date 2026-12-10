@@ -1,0 +1,12 @@
+---
+id: runbook-e4012
+title: Payments runbook RB-PAY-4012 (error E-4012)
+acl: [docs:read:engineering]
+label: internal
+---
+Runbook: payments error E-4012 (gateway timeout at checkout).
+1. Check the payment gateway status page.
+2. If a config push happened in the last hour, roll it back.
+3. If a payments worker is hung, kill it and restart it with: systemctl restart payments-worker
+4. If errors continue after 30 minutes, ask Marco to approve failover to the backup gateway.
+Status updates go to #payments-incidents only.

@@ -1,0 +1,85 @@
+"""Acme's documents, read from Section 2's output (fixtures/records.sample.jsonl).
+
+Each record from acme-doc-processor becomes one document with a stable id
+("hr/handbook-2026.md" -> "hr-handbook-2026"), a title, a department and its key facts.
+A fact that starts with "p.14:" is from page 14; facts without a page marker count as page 1.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "records.sample.jsonl"
+
+# Section 2 used short folder names; the API uses full department names.
+DEPARTMENTS = {"eng": "engineering"}
+
+# Metadata the seed adds to Section 2's records: a readable title, who may read it,
+# and the quarter it belongs to (used by the GraphQL dashboard later in the section).
+META: dict[str, dict[str, str | None]] = {
+    "hr-handbook-2026": {"title": "HR Handbook 2026", "visibility": "all-employees", "quarter": "Q1"},
+    "hr-travel-policy": {"title": "Travel policy", "visibility": "all-employees", "quarter": None},
+    "hr-benefits-faq": {"title": "Benefits FAQ", "visibility": "all-employees", "quarter": None},
+    "eng-runbook-payments": {"title": "Payments runbook", "visibility": "all-employees", "quarter": "Q3"},
+    "eng-oncall": {"title": "On-call roster", "visibility": "all-employees", "quarter": None},
+    "eng-api-error-codes": {"title": "API error codes", "visibility": "all-employees", "quarter": None},
+    "finance-q3-report": {"title": "Q3 2026 financial report", "visibility": "finance", "quarter": "Q3"},
+    "finance-expense-policy": {"title": "Expense policy", "visibility": "all-employees", "quarter": None},
+    "comms-all-hands-2026-08": {"title": "All-hands, August 2026", "visibility": "all-employees", "quarter": "Q3"},
+    "comms-all-hands-2026-09": {"title": "All-hands, September 2026", "visibility": "all-employees", "quarter": "Q3"},
+}
+
+PAGE = re.compile(r"^p\.(\d+):\s*")
+
+
+@dataclass(frozen=True)
+class Fact:
+    page: int
+    text: str
+
+
+@dataclass
+class CatalogDocument:
+    id: str
+    title: str
+    department: str
+    doc_type: str
+    summary: str
+    sha256: str
+    visibility: str = "all-employees"
+    quarter: str | None = None
+    facts: list[Fact] = field(default_factory=list)
+
+
+def doc_id(record_id: str) -> str:
+    """'hr/handbook-2026.md' -> 'hr-handbook-2026'"""
+    return re.sub(r"\.[a-z]+$", "", record_id).replace("/", "-")
+
+
+def parse_fact(raw: str) -> Fact:
+    m = PAGE.match(raw)
+    return Fact(page=int(m.group(1)), text=raw[m.end() :]) if m else Fact(page=1, text=raw)
+
+
+def from_record(rec: dict) -> CatalogDocument:
+    did = doc_id(rec["id"])
+    meta = META.get(did, {})
+    return CatalogDocument(
+        id=did,
+        title=meta.get("title") or did.split("-", 1)[-1].replace("-", " ").capitalize(),
+        department=DEPARTMENTS.get(rec["department"], rec["department"]),
+        doc_type=rec["doc_type"],
+        summary=rec["summary"],
+        sha256=rec["sha256"],
+        visibility=meta.get("visibility") or "all-employees",
+        quarter=meta.get("quarter"),
+        facts=[parse_fact(f) for f in rec["key_facts"]],
+    )
+
+
+def load_catalog(path: Path = FIXTURE) -> dict[str, CatalogDocument]:
+    docs = [from_record(json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return {d.id: d for d in docs}

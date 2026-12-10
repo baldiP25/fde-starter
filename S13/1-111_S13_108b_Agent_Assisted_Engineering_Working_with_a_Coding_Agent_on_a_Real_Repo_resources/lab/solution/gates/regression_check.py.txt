@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Gate 3: does the regression test really catch the recurring mistake?
+
+    python gates/regression_check.py --repo . --base main --head HEAD --test tests/test_regression_error_codes.py
+
+Runs the test file taken from HEAD twice, each in a throwaway detached worktree:
+  pre  = the base commit (the bug is present)  -> pytest must exit 1 (tests ran and FAILED)
+  post = the head commit (the fix is present)  -> pytest must exit 0
+Exit 2 (collection/import error) or 5 (no tests) before the fix does not count: a test that cannot
+even import on the old code proves nothing about the behaviour.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _git(repo: Path, *a: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout
+
+
+def run_at(repo: Path, commit: str, test_rel: str, test_source: str) -> int:
+    """Check out `commit` in a temporary worktree, drop the test file in, run it, return pytest's exit code."""
+    with tempfile.TemporaryDirectory(prefix="regcheck-") as tmp:
+        wt = Path(tmp) / "wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(wt), commit)
+        try:
+            target = wt / test_rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(test_source)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            res = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test_rel],
+                                 cwd=wt, capture_output=True, text=True, env=env)
+            return res.returncode
+        finally:
+            _git(repo, "worktree", "remove", "--force", str(wt))
+
+
+def check(repo: Path, base: str, head: str, test_rel: str) -> dict:
+    source = _git(repo, "show", f"{head}:{test_rel}")
+    pre = run_at(repo, base, test_rel, source)
+    post = run_at(repo, head, test_rel, source)
+    return {"pre": pre, "post": post, "ok": pre == 1 and post == 0}
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--base", default="main")
+    ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--test", required=True)
+    a = ap.parse_args()
+    r = check(Path(a.repo), a.base, a.head, a.test)
+    print(f"before the fix ({a.base}): pytest exit {r['pre']}  {'FAILS as it should' if r['pre'] == 1 else 'does NOT fail on the assertion'}")
+    print(f"after the fix  ({a.head}): pytest exit {r['post']}  {'passes' if r['post'] == 0 else 'does NOT pass'}")
+    print("regression_check: PASS" if r["ok"] else "regression_check: FAIL")
+    sys.exit(0 if r["ok"] else 1)

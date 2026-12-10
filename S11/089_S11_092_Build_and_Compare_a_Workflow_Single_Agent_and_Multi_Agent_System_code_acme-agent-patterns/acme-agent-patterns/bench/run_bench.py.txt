@@ -1,0 +1,118 @@
+"""`make bench`: the 24 Acme tasks x the three architectures, one at a time, then a scorecard.
+
+    python -m bench.run_bench                          # all 24 tasks x workflow, agent, multi
+    python -m bench.run_bench --archs agent --tasks inc-01,inc-02
+
+Writes bench/results/<stamp>.jsonl (every run with its full trace; not committed) and reports/bench.json
+(the rows without traces, plus the scorecard) that `make report` turns into reports/compare.md and .html.
+Costs use bench/prices.yaml: ILLUSTRATIVE prices, set your own. Latency is wall clock on a shared
+hosted endpoint, including the network and acme-rag's own answer time for policy questions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+from acme_agents.arch import ARCHS
+from acme_agents.arch.harness import ROOT, make_jira, run_task, tasks
+
+FAMILIES = ["incident", "policy", "finance", "multi-part", "out-of-scope"]
+
+
+def pct(xs: list[float], q: float) -> float:
+    xs = sorted(xs)
+    if not xs:
+        return 0.0
+    k = (len(xs) - 1) * q
+    lo, hi = int(k), min(int(k) + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
+
+
+def scorecard(rows: list[dict]) -> dict:
+    out: dict = {"overall": {}, "by_family": {}, "stop_reasons": {}}
+    for arch in ARCHS:
+        rs = [r for r in rows if r["arch"] == arch]
+        if not rs:
+            continue
+        n = len(rs)
+        out["overall"][arch] = {
+            "n": n, "success": sum(r["success"] for r in rs),
+            "mean_model_calls": round(statistics.mean(r["model_calls"] for r in rs), 1),
+            "mean_tool_calls": round(statistics.mean(r["tool_calls"] for r in rs), 1),
+            "mean_input_tokens": round(statistics.mean(r["prompt_tokens"] for r in rs)),
+            "mean_output_tokens": round(statistics.mean(r["completion_tokens"] for r in rs)),
+            "p50_seconds": round(pct([r["seconds"] for r in rs], 0.5), 1),
+            "p95_seconds": round(pct([r["seconds"] for r in rs], 0.95), 1),
+            "cost_usd_total": round(sum(r["cost_usd"] for r in rs), 4),
+            "errors": sum(bool(r["error"]) for r in rs)}
+        out["by_family"][arch] = {f: f"{sum(r['success'] for r in rs if r['family'] == f)}/{sum(r['family'] == f for r in rs)}"
+                                  for f in FAMILIES if any(r["family"] == f for r in rs)}
+        hist: dict[str, int] = {}
+        for r in rs:
+            hist[r["stop_reason"]] = hist.get(r["stop_reason"], 0) + 1
+        out["stop_reasons"][arch] = hist
+    return out
+
+
+def print_scorecard(sc: dict) -> None:
+    head = f"{'arch':9} {'success':>8} {'model calls':>11} {'tool calls':>10} {'in tok':>7} {'out tok':>7} {'p50 s':>6} {'p95 s':>6} {'cost $':>8}"
+    print("\nSCORECARD (means per task; cost = illustrative prices, bench/prices.yaml)")
+    print(head)
+    print("-" * len(head))
+    for arch, o in sc["overall"].items():
+        print(f"{arch:9} {o['success']:>3}/{o['n']:<4} {o['mean_model_calls']:>11} {o['mean_tool_calls']:>10} "
+              f"{o['mean_input_tokens']:>7,} {o['mean_output_tokens']:>7,} {o['p50_seconds']:>6} {o['p95_seconds']:>6} "
+              f"{o['cost_usd_total']:>8.4f}")
+    fams = [f for f in FAMILIES if any(f in v for v in sc["by_family"].values())]
+    print("\nSUCCESS BY FAMILY")
+    print(f"{'arch':9} " + " ".join(f"{f:>12}" for f in fams))
+    for arch, v in sc["by_family"].items():
+        print(f"{arch:9} " + " ".join(f"{v.get(f, '-'):>12}" for f in fams))
+    print("\nSTOP REASONS")
+    for arch, h in sc["stop_reasons"].items():
+        print(f"{arch:9} " + "  ".join(f"{k} {n}" for k, n in sorted(h.items(), key=lambda kv: -kv[1])))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--archs", default=",".join(ARCHS))
+    ap.add_argument("--tasks", default="")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--no-report", action="store_true", help="don't overwrite reports/bench.json (spot checks)")
+    a = ap.parse_args()
+    all_tasks = tasks()
+    ids = [t for t in a.tasks.split(",") if t] or list(all_tasks)
+    archs = [x for x in a.archs.split(",") if x]
+    jira = make_jira()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    res_dir = ROOT / "bench" / "results"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    out = res_dir / f"{stamp}.jsonl"
+    rows, t0 = [], time.perf_counter()
+    print(f"bench: {len(ids)} tasks x {len(archs)} architectures, one at a time -> {out.relative_to(ROOT)}")
+    for tid in ids:
+        for arch in archs:
+            r = run_task(arch, all_tasks[tid], jira=jira)
+            with out.open("a") as f:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            rows.append({k: v for k, v in r.items() if k != "events"})
+            if not a.quiet:
+                print(f"  {tid:7} {arch:8} {'PASS' if r['success'] else 'FAIL'}  {r['model_calls']:>2} calls "
+                      f"{r['prompt_tokens'] + r['completion_tokens']:>6,} tok {r['seconds']:>6.1f}s  {r['stop_reason']}"
+                      + ("" if r["success"] else f"  ({'; '.join(r['failed_checks'])[:60]})"), flush=True)
+    sc = scorecard(rows)
+    print_scorecard(sc)
+    print(f"\nwall clock {time.perf_counter() - t0:.0f} s")
+    if a.no_report:
+        return
+    (ROOT / "reports").mkdir(exist_ok=True)
+    (ROOT / "reports" / "bench.json").write_text(json.dumps({"date": time.strftime("%Y-%m-%d"), "model": rows[0]["model"] if rows else "",
+                                                             "scorecard": sc, "rows": rows}, indent=1, ensure_ascii=False))
+    print("wrote reports/bench.json (make report -> reports/compare.md, reports/compare.html)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+# Acme support queues (synthetic)
+
+| Signal | Queue | Priority |
+|---|---|---|
+| payments code E-4012, E-4013 | payments | P1 |
+| enterprise customer flag | enterprise | P2 |
+| German-language ticket | general-de | P3 |
+| anything else | general | P3 |
+
+Precedence: payments > enterprise > general-de > general.

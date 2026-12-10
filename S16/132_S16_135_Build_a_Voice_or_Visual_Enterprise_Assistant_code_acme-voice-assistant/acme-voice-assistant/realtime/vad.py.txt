@@ -1,0 +1,115 @@
+"""Voice activity detection + silence endpointing.
+
+Two frame classifiers, both run locally:
+  WebRtcVad  Google's WebRTC VAD (GMM-based), via the `webrtcvad-wheels` package;
+             30 ms frames, aggressiveness 0-3.
+  SileroVad  Silero VAD v6 ONNX model (MIT, vendored in realtime/models/ from the
+             silero-vad 6.2.3 package, so no torch is needed); 32 ms frames
+             (512 samples + 64 samples of context), run with onnxruntime;
+             speech probability vs a threshold.
+
+Endpointer: a turn starts after `min_speech_ms` of speech; it ends ("turn.end")
+when the classifier has seen `silence_ms` of continuous non-speech. That one
+number is the latency vs cut-off trade-off (Section 16, Video 4). Default 800 ms,
+the value used for the measured turns. Push-to-talk mode: the turn ends on release
+(the client sends turn.end itself).
+"""
+import os
+import numpy as np
+
+SR = 16000
+
+
+class WebRtcVad:
+    name = "webrtcvad"
+
+    def __init__(self, aggressiveness=2):
+        import webrtcvad
+        self.v = webrtcvad.Vad(aggressiveness)
+        self.frame = 480  # 30 ms
+        self.label = f"webrtcvad (mode {aggressiveness})"
+
+    def reset(self):
+        pass
+
+    def is_speech(self, frame16: np.ndarray) -> bool:
+        return self.v.is_speech(frame16.astype(np.int16).tobytes(), SR)
+
+
+class SileroVad:
+    name = "silero"
+
+    def __init__(self, threshold=0.5):
+        import onnxruntime
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "silero_vad.onnx")
+        opts = onnxruntime.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self.sess = onnxruntime.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self.frame = 512  # 32 ms
+        self.threshold = threshold
+        self.label = f"Silero VAD (p > {threshold})"
+        self.reset()
+
+    def reset(self):
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.ctx = np.zeros((1, 64), dtype=np.float32)
+
+    def prob(self, frame16: np.ndarray) -> float:
+        x = (frame16.astype(np.float32) / 32768.0).reshape(1, -1)
+        inp = np.concatenate([self.ctx, x], axis=1)
+        out, self.state = self.sess.run(None, {"input": inp, "state": self.state,
+                                               "sr": np.array(SR, dtype=np.int64)})
+        self.ctx = inp[:, -64:]
+        return float(out[0][0])
+
+    def is_speech(self, frame16):
+        return self.prob(frame16) > self.threshold
+
+
+class Endpointer:
+    """Feed frames; returns events ("speech_started", t) / ("turn_end", t).
+    t is stream time in seconds at the END of the frame that triggered it."""
+
+    def __init__(self, vad, silence_ms=800, min_speech_ms=90):
+        self.vad, self.silence_ms, self.min_speech_ms = vad, silence_ms, min_speech_ms
+        self.reset()
+
+    def reset(self):
+        self.vad.reset()
+        self.t = 0.0
+        self.in_turn = False
+        self.speech_run = 0.0
+        self.silence_run = 0.0
+        self.last_speech_t = None
+        self.buf = np.zeros(0, dtype=np.int16)
+
+    def feed(self, pcm16: np.ndarray):
+        events = []
+        self.buf = np.concatenate([self.buf, pcm16])
+        n = self.vad.frame
+        while len(self.buf) >= n:
+            fr, self.buf = self.buf[:n], self.buf[n:]
+            self.t += n / SR
+            sp = self.vad.is_speech(fr)
+            fms = 1000 * n / SR
+            if sp:
+                self.speech_run += fms
+                self.silence_run = 0.0
+                self.last_speech_t = self.t
+                if not self.in_turn and self.speech_run >= self.min_speech_ms:
+                    self.in_turn = True
+                    events.append(("speech_started", self.t))
+            else:
+                self.speech_run = 0.0
+                if self.in_turn:
+                    self.silence_run += fms
+                    if self.silence_run >= self.silence_ms:
+                        self.in_turn = False
+                        self.silence_run = 0.0
+                        events.append(("turn_end", self.t))
+        return events
+
+
+def make_vad(kind, **kw):
+    return WebRtcVad(**kw) if kind == "webrtcvad" else SileroVad(**kw)

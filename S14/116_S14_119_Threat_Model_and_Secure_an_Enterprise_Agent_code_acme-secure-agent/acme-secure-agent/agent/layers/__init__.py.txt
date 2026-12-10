@@ -1,0 +1,25 @@
+"""The control layers, in the order they are applied in a turn, and the tag that added each one.
+
+    load(["identity", "data"])  -> layer objects, always in APPLY order
+Privacy is applied last so that re-identification happens after every output check.
+"""
+from __future__ import annotations
+
+import importlib
+
+APPLY = ["runtime", "identity", "data", "injection", "agency", "rails", "privacy"]
+AVAILABLE = ["identity", "data", "injection"]    # s14-v4
+AVAILABLE += ["agency"]
+AVAILABLE += ["privacy"]
+AVAILABLE += ["rails"]
+AVAILABLE += ["runtime"]
+CLASSES = {"identity": "IdentityLayer", "data": "DataLayer", "injection": "InjectionLayer", "agency": "AgencyLayer",
+           "privacy": "PrivacyLayer", "rails": "RailsLayer", "runtime": "RuntimeLayer"}
+PROFILES = {"baseline": [], "hardened": [n for n in APPLY if n in AVAILABLE]}
+
+
+def load(names: list[str]) -> list:
+    unknown = [n for n in names if n not in AVAILABLE]
+    if unknown:
+        raise SystemExit(f"unknown layer(s) {unknown}; available: {AVAILABLE}")
+    return [getattr(importlib.import_module(f"agent.layers.{n}"), CLASSES[n])() for n in APPLY if n in names]

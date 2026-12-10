@@ -1,0 +1,22 @@
+# infra/stacks/registry.py -- reference, not run in this course (Section 4, Video 6).
+from aws_cdk import Duration, Stack, aws_ecr as ecr
+from constructs import Construct
+
+
+class RegistryStack(Stack):
+    """The ECR repository lives in its own stack: CI pushes an image before the service exists."""
+
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+        self.repo = ecr.Repository(
+            self, "Repo",
+            repository_name="acme-assistant",
+            image_tag_mutability=ecr.TagMutability.IMMUTABLE,  # a tag can never be overwritten
+            image_scan_on_push=True,                            # basic scan on every push
+            lifecycle_rules=[
+                ecr.LifecycleRule(description="drop untagged images after 14 days",
+                                  tag_status=ecr.TagStatus.UNTAGGED, max_image_age=Duration.days(14)),
+                ecr.LifecycleRule(description="keep the newest 30 images",
+                                  tag_status=ecr.TagStatus.ANY, max_image_count=30),
+            ],
+        )

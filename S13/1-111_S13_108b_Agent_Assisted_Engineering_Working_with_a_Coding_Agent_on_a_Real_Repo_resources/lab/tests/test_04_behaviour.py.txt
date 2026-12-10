@@ -1,0 +1,18 @@
+"""Capability 6: verify behaviour with tests (yours and hidden acceptance tests), not with the agent's claim."""
+
+import shutil
+
+from conftest import LAB, need, run_pytest
+
+
+def test_repo_tests_pass_at_branch_head(head_tests):
+    code, passed, out = need(head_tests)
+    assert code == 0, out
+    assert passed >= 4
+
+
+def test_hidden_acceptance_tests_pass(rebuilt, tmp_path):
+    r = need(rebuilt)
+    shutil.copy(LAB / "tests" / "acceptance" / "acceptance_cases.py", tmp_path / "test_acceptance.py")
+    res = run_pytest(tmp_path, "test_acceptance.py", pythonpath=r.worktree / "src")
+    assert res.returncode == 0, res.stdout[-3000:]

@@ -1,0 +1,22 @@
+import torch
+
+from minigpt.model import GPTConfig, MiniGPT
+
+
+def moved(causal: bool) -> float:
+    """How far the outputs at earlier positions move when only the LAST token changes."""
+    torch.manual_seed(0)
+    m = MiniGPT(GPTConfig(causal=causal)).eval()
+    a = torch.tensor([[5, 9, 2, 7, 11]])
+    b = a.clone()
+    b[0, -1] = 30
+    with torch.no_grad():
+        return (m(a)[0] - m(b)[0])[0, :-1].abs().max().item()
+
+
+def test_causal_true_keeps_the_past_unchanged():
+    assert moved(True) < 1e-5
+
+
+def test_causal_false_lets_every_token_see_the_future():
+    assert moved(False) > 1e-3

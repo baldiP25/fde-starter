@@ -1,0 +1,83 @@
+"""Part 3: a leakage-safe split/fit pipeline and a leak DETECTOR.
+
+Section 5 Video 1 taught what leakage is. This module turns it into checks you can run on every
+evaluation: (1) split by group, (2) fit every statistic on the training rows only, (3) measure how
+many test rows already have a twin in training before you believe a score.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .data import accuracy
+
+
+def nn1_predict(X_train, y_train, X_test):
+    """GIVEN: 1-nearest-neighbour classifier (Euclidean). A pure memoriser: perfect at finding twins."""
+    d2 = (X_test ** 2).sum(1)[:, None] - 2 * X_test @ X_train.T + (X_train ** 2).sum(1)[None, :]
+    return y_train[np.argmin(d2, axis=1)]
+
+
+def nearest_train_distance(X_train, X_test):
+    """GIVEN: Euclidean distance from every test row to its nearest training row."""
+    d2 = (X_test ** 2).sum(1)[:, None] - 2 * X_test @ X_train.T + (X_train ** 2).sum(1)[None, :]
+    return np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+
+
+def random_split(n: int, test_frac: float, seed: int):
+    """GIVEN: the leaky baseline: rows dealt at random, groups ignored."""
+    idx = np.random.default_rng(seed).permutation(n)
+    k = int(round(test_frac * n))
+    return np.sort(idx[k:]), np.sort(idx[:k])
+
+
+def group_split(groups, test_frac: float, seed: int):
+    """Return (train_idx, test_idx), sorted int arrays. Every group lands entirely on one side.
+
+    Groups are shuffled with the seed, then whole groups go to test until it holds >= test_frac of the ROWS.
+    Deterministic for a seed; both sides non-empty when there are at least 2 groups.
+    """
+    # TODO 8: shuffle the UNIQUE groups with np.random.default_rng(seed), move whole groups into the test set
+    #   until it holds at least test_frac of the rows (leave at least one group for training).
+    raise NotImplementedError("TODO 8: group_split")
+
+
+class Standardizer:
+    """z = (x - mean) / std, with mean and std learned in fit() ONLY."""
+
+    def __init__(self) -> None:
+        self.mean_ = None
+        self.std_ = None
+
+    def fit(self, X):
+        # TODO 9: store the column means and standard deviations of X; a zero std becomes 1.0. Return self.
+        raise NotImplementedError("TODO 9: fit")
+
+    def transform(self, X):
+        # TODO 10: raise RuntimeError("fit before transform") if not fitted; else return (X - mean) / std.
+        raise NotImplementedError("TODO 10: transform")
+
+
+def leak_report(X_train, X_test, groups_train=None, groups_test=None, near_tol: float = 2.0) -> dict:
+    """How much of the test set is already in training?
+
+    exact_dups:       test rows identical to some training row
+    near_dups:        test rows within near_tol (Euclidean) of some training row, exact copies included
+    shared_groups:    number of groups present on both sides (0 if groups not given)
+    near_dup_frac:    near_dups / number of test rows
+    Compare in the SAME feature space the model sees (e.g. after standardising).
+    """
+    # TODO 11: fill the four keys above. Exact: compare rows as tuples (or bytes) in a set.
+    #   Near: use nearest_train_distance(X_train, X_test) <= near_tol.
+    raise NotImplementedError("TODO 11: leak_report")
+
+
+def evaluate(X, y, groups, split: str = "group", test_frac: float = 0.25, seed: int = 0, near_tol: float = 2.0) -> dict:
+    """Split -> fit Standardizer on TRAIN rows only -> 1-NN -> accuracy, plus the leak report.
+
+    Returns {"accuracy", "report", "scaler", "train_idx", "test_idx"}.
+    """
+    # TODO 12: split ("group" -> group_split, "random" -> random_split; anything else ValueError),
+    #   fit a Standardizer on the training rows ONLY, transform both sides, predict with nn1_predict,
+    #   and build the leak report on the standardised features.
+    raise NotImplementedError("TODO 12: evaluate")

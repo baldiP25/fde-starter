@@ -1,0 +1,66 @@
+"""Structure-aware chunking: cut at headings, keep tables whole, never cross a page.
+
+Every chunk carries its page, its section path, a content hash, and its document's
+access list, and its text starts with a breadcrumb (title > section > subsection) so it
+still makes sense on its own.
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+from app.ingest.parse import Block
+from app.models import Chunk
+
+MAX_CHARS = 900
+
+
+def content_hash(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _union(boxes: list[tuple[float, float, float, float]]) -> list[float]:
+    return [round(min(b[0] for b in boxes), 1), round(min(b[1] for b in boxes), 1),
+            round(max(b[2] for b in boxes), 1), round(max(b[3] for b in boxes), 1)]
+
+
+def chunk_blocks(doc_id: str, title: str, blocks: list[Block], groups: list[str]) -> list[Chunk]:
+    chunks: list[Chunk] = []
+    h1 = h2 = ""
+    body: list[Block] = []
+    per_page: dict[int, int] = {}
+
+    def flush() -> None:
+        if not body:
+            return
+        page = body[0].page
+        per_page[page] = per_page.get(page, 0) + 1
+        path = [p for p in (h1, h2) if p]
+        crumb = " > ".join([title, *path])
+        text = crumb + "\n" + "\n".join(b.text for b in body)
+        chunks.append(Chunk(
+            chunk_id=f"{doc_id}#p{page}#c{per_page[page]}", doc_id=doc_id, title=title, page=page,
+            section_path=path, text=text, content_hash=content_hash(text),
+            allowed_groups=sorted(groups), bbox=_union([b.bbox for b in body]),
+        ))
+        body.clear()
+
+    for blk in blocks:
+        if body and blk.page != body[0].page:
+            flush()
+        if blk.kind == "h1":
+            flush()
+            h1, h2 = ("", "") if blk.text == title else (blk.text, "")
+        elif blk.kind == "h2":
+            flush()
+            h2 = blk.text
+        elif blk.kind == "table":
+            flush()
+            body.append(blk)
+            flush()
+        else:
+            if body and sum(len(b.text) for b in body) + len(blk.text) > MAX_CHARS:
+                flush()
+            body.append(blk)
+    flush()
+    return chunks

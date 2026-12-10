@@ -1,0 +1,60 @@
+"""Recovery verification after a rollback: prove it, don't assume it.
+
+"Rolled back" is a flag change. "Recovered" is a measured state. The drill calls verify() at every checkpoint
+after the rollback (plus a drain period) until every check passes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .canary import ArmStats
+
+
+@dataclass(frozen=True)
+class RecoveryInputs:
+    candidate_requests_after_rollback: int   # user requests that ARRIVED after the rollback but were routed to the candidate
+    candidate_in_flight: int                 # attempts still running on the candidate's endpoint
+    control: ArmStats                        # control requests that arrived after the rollback, finished in the window
+    window_amplification: float              # attempts per request, all requests finished in the window
+    ledger_reconciled: bool
+    over_cap_tenants: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RecoveryConfig:
+    slo_good_rate: float = 0.995
+    min_n: int = 200
+    max_amplification: float = 1.1
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    ok: bool
+    checks: list[tuple[str, bool, str]]
+
+    def failing(self) -> list[str]:
+        return [name for name, ok, _ in self.checks if not ok]
+
+
+def verify(inp: RecoveryInputs, cfg: RecoveryConfig) -> RecoveryReport:
+    # TODO 14: build these six checks, in this order, as (name, ok, detail) and ok = all of them:
+    #   "flag_off"         no request that arrived after the rollback went to the candidate
+    #   "candidate_drained" no attempt still in flight on the candidate
+    #   "slo_met"          control.n >= min_n and the control good rate (1 - bad_rate) >= slo_good_rate
+    #   "no_amplification" window_amplification <= max_amplification
+    #   "ledger_reconciled"
+    #   "caps_respected"   no tenant over its cap
+    good = 1.0 - inp.control.bad_rate
+    checks = [
+        ("flag_off", inp.candidate_requests_after_rollback == 0,
+         f"{inp.candidate_requests_after_rollback} candidate requests after rollback"),
+        ("candidate_drained", inp.candidate_in_flight == 0, f"{inp.candidate_in_flight} attempts in flight"),
+        ("slo_met", inp.control.n >= cfg.min_n and good >= cfg.slo_good_rate,
+         f"control {good:.2%} good of {inp.control.n} (>= {cfg.slo_good_rate:.1%}, n >= {cfg.min_n})"),
+        ("no_amplification", inp.window_amplification <= cfg.max_amplification,
+         f"{inp.window_amplification:.2f}x (<= {cfg.max_amplification:g}x)"),
+        ("ledger_reconciled", inp.ledger_reconciled, "ledger total == provider invoice"),
+        ("caps_respected", not inp.over_cap_tenants, ", ".join(inp.over_cap_tenants) or "no tenant over cap"),
+    ]
+    return RecoveryReport(all(ok for _, ok, _ in checks), checks)

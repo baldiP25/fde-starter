@@ -1,0 +1,102 @@
+"""What the assistant does with an image or a short screen recording.
+
+The VLM is the sensor: it transcribes the visible text. Code does the rest: parse the fields, validate them
+(vision/extract.validate: format, known codes, timestamp within a day), build the clip's timeline.
+(Asked for JSON directly, Llama 3.2 Vision returned an all-null record for this clean screenshot in most runs,
+in Video 1 and again here; transcription was reliable. extract() with the JSON prompt remains for comparison.)
+
+read_screenshot(image, received)  transcribe -> parse -> validate; crop-then-ask on bands if validation fails
+read_clip(path)                   keyframes at scene changes (capped) -> transcribe each frame -> timeline:
+                                  the first frame with a known error code is the failure; earlier frames give the
+                                  steps before it; a later "processing" frame is a retry
+"""
+from __future__ import annotations
+
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from acme import nvidia
+from acme.catalog import KNOWN_CODES
+from vision.extract import CODE_RE, load, validate
+from vision.video import cap, read_frames, scene_changes, to_pil
+
+TRANSCRIBE = "Transcribe all text in this image exactly, top to bottom, one line per line of text. Reply with the text only."
+BANDS = [(0.0, 0.0, 1.0, 0.4), (0.0, 0.25, 1.0, 0.7), (0.0, 0.55, 1.0, 1.0)]   # fractions: x0, y0, x1, y1
+FAIL_RE = re.compile(r"^.*(?:failed|declined|could not|error)\b.*$", re.I | re.M)
+STEPS = [("payment failed", re.compile(r"payment failed|error E-\d{4}", re.I)),
+         ("3-D Secure approval", re.compile(r"3-D Secure|verify it'?s you", re.I)),
+         ("processing payment", re.compile(r"processing", re.I)),
+         ("payment succeeded", re.compile(r"payment (?:successful|succeeded)|thank you", re.I)),
+         ("card form", re.compile(r"pay with card|MM / YY|CVC", re.I))]
+
+
+def parse_fields(text: str) -> dict:
+    code = CODE_RE.search(text)
+    region = re.search(r"Region:\s*([^\n]+)", text)
+    ts = re.search(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?(?: UTC)?", text) or \
+        re.search(r"\b\d{2}:\d{2}:\d{2}(?: UTC)?", text)
+    msg = re.search(r"^\s*(Payment failed|[^\n]*(?:failed|could not be completed)[^\n]*)\s*$", text, re.I | re.M)
+    return {"error_code": code.group(0) if code else None, "region": region.group(1).strip() if region else None,
+            "timestamp": ts.group(0) if ts else None, "visible_message": msg.group(1).strip() if msg else None}
+
+
+def read_screenshot(image, received: datetime | None = None) -> dict:
+    t0 = time.perf_counter()
+    im = load(image)
+    attempts = []
+    for crop in [None] + [(int(b[0] * im.width), int(b[1] * im.height), int(b[2] * im.width), int(b[3] * im.height))
+                          for b in BANDS]:
+        r = nvidia.vision(TRANSCRIBE, im.crop(crop) if crop else im, max_tokens=500)
+        rec = parse_fields(r["text"])
+        probs = validate(rec, r["text"], received)
+        attempts.append({"crop": list(crop) if crop else None, "record": rec, "problems": probs, "seconds": r["seconds"],
+                         "text": r["text"]})
+        if not probs:
+            break
+    best = attempts[-1]
+    return {"record": best["record"], "problems": best["problems"], "valid": not best["problems"],
+            "known_meaning": KNOWN_CODES.get(best["record"].get("error_code") or ""), "attempts": attempts,
+            "model": nvidia.config.VISION_MODEL, "seconds": round(time.perf_counter() - t0, 2)}
+
+
+def step_of(text: str) -> str:
+    return next((name for name, rx in STEPS if rx.search(text)), "other")
+
+
+def read_clip(path: str | Path, max_frames: int = 8, workers: int = 4) -> dict:
+    t0 = time.perf_counter()
+    frames, fps = read_frames(path)
+    samples = cap(scene_changes(frames, fps), max_frames)
+
+    def one(s):
+        t, fr = s
+        r = nvidia.vision(TRANSCRIBE, to_pil(fr), max_tokens=400)
+        code = CODE_RE.search(r["text"])
+        clock = re.search(r"\b(\d{2}:\d{2}:\d{2}) UTC", r["text"])
+        return {"t": round(t, 1), "step": step_of(r["text"]), "error_code": code.group(0) if code else None,
+                "known": (code.group(0) in KNOWN_CODES) if code else None, "clock": clock.group(1) if clock else None,
+                "seconds": r["seconds"]}
+
+    with ThreadPoolExecutor(workers) as ex:
+        timeline = list(ex.map(one, samples))
+    fail = next((f for f in timeline if f["error_code"] and f["known"]), None)
+    before, retry = [], None
+    if fail:
+        k = timeline.index(fail)
+        before = [f for f in timeline[:k] if f["step"] not in ("other",)]
+        retry = next((f for f in timeline[k + 1:] if f["step"] == "processing payment"), None)
+    if fail:
+        summary = f"Payment fails at 00:{int(fail['t']):02d} with {fail['error_code']}"
+        if fail.get("clock"):
+            summary += f" (on-screen clock {fail['clock']} UTC)"
+        if before:
+            summary += ", after " + ", then ".join(f"{b['step']} at 00:{int(b['t']):02d}" for b in before[-2:])
+        summary += "." + (f" Retried at 00:{int(retry['t']):02d}." if retry else "")
+    else:
+        summary = "No known error code was read in the sampled frames."
+    return {"frames": len(frames), "fps": round(fps, 2), "sampled": [f["t"] for f in timeline], "timeline": timeline,
+            "failure": fail, "before": before, "retry": retry, "summary": summary,
+            "model": nvidia.config.VISION_MODEL, "seconds": round(time.perf_counter() - t0, 2)}

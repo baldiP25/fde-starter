@@ -1,0 +1,18 @@
+# HANDOFF: TODO branch
+
+Write this at the end of the author session, for a reader who has only this file and the repo.
+
+## State
+TODO branch, worktree, commits, what is done, what is not, what was not pushed/merged
+
+## Decisions
+- TODO what you chose and why
+
+## Open questions
+- TODO (write "- none" if there are none)
+
+## Next step
+TODO the first thing the next session does
+
+## Verification
+- TODO the exact test command and the result you SAW ("N passed")

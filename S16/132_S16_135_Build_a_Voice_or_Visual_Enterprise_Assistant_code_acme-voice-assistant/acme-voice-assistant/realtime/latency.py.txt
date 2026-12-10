@@ -1,0 +1,69 @@
+"""Per-stage timestamps for one voice turn, on one clock, printed as one line per turn.
+
+t = 0 is the end of the user's speech (the last speech frame the VAD saw, in audio time; audio arrives in
+real time, so audio time and wall time agree). After turn.end every stage is stamped on the server's
+monotonic clock, as milliseconds since t = 0:
+
+    endpoint     the VAD declared the turn over (silence_ms of non-speech)
+    asr          final transcript ready
+    plan         (optional) the LLM chose its tool calls (or answered without tools)
+    hold         (optional) a holding phrase started playing (a slow tool was picked)
+    tool         (optional) the slowest tool call returned
+    llm          first text token of the reply
+    sentence     first complete sentence handed to TTS
+    tts          first audio chunk sent to the client      <- what the user waits for
+    done         the whole reply has been sent
+
+    turn 1  endpoint 863 · asr +421 · llm +562 · sentence +119 · tts +342  →  first audio 2,307 ms
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+STAGES = ("endpoint", "asr", "plan", "hold", "tool", "llm", "sentence", "tts", "done")
+
+
+class TurnClock:
+    def __init__(self, turn: int, endpoint_ms: float, now: float | None = None):
+        """endpoint_ms: audio time from the end of speech to turn.end. now: monotonic time of turn.end."""
+        self.turn = turn
+        self.t0 = (time.perf_counter() if now is None else now) - endpoint_ms / 1000.0
+        self.marks: dict[str, int] = {"endpoint": round(endpoint_ms)}
+
+    def mark(self, stage: str, now: float | None = None) -> int:
+        """First mark wins (the first sentence, the first audio chunk)."""
+        if stage not in self.marks:
+            self.marks[stage] = round(((time.perf_counter() if now is None else now) - self.t0) * 1000)
+        return self.marks[stage]
+
+    def as_dict(self) -> dict:
+        return {"turn": self.turn, **{k: self.marks[k] for k in STAGES if k in self.marks}}
+
+
+def line(marks: dict, turn: int | None = None) -> str:
+    parts, prev = [], 0
+    for k in sorted((k for k in STAGES[:-1] if k in marks), key=lambda k: (marks[k], STAGES.index(k))):
+        if True:
+            v = marks[k]
+            parts.append(f"{k} {v:,}" if not parts else f"{k} +{v - prev:,}")
+            prev = v
+    head = f"turn {turn if turn is not None else marks.get('turn', '?')}  "
+    tail = f"  →  first audio {marks['tts']:,} ms" if "tts" in marks else "  →  no audio"
+    return head + " · ".join(parts) + tail
+
+
+def append(path: Path, rec: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def percentile(xs: list[float], p: float) -> float:
+    """Nearest-rank percentile (no interpolation): with 15 turns, p95 is the 15th value."""
+    s = sorted(xs)
+    if not s:
+        return float("nan")
+    k = max(1, -(-len(s) * p // 100))
+    return s[int(k) - 1]

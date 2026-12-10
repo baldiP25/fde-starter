@@ -1,0 +1,135 @@
+"""The debugging checklist, after Karpathy, "A Recipe for Training Neural Networks" (2019).
+
+    make debug              # checks 1-5 with train.py's default settings (the same code paths)
+    make overfit-batch      # check 3 alone, printing the loss as it goes
+
+1 look at the data   2 initial loss ~ ln(C)   3 overfit one batch   4 train/eval modes and splits
+5 gradient norms     6 change one thing at a time (that one is yours)
+"""
+import argparse
+import math
+import sys
+
+import torch
+
+from acme_router.features import LABELS
+from acme_router.lr_find import lr_range_test, summarize
+from acme_router.optim import build_optimizer, build_scheduler
+from acme_router.train import (build_parser, evaluate, make_loaders, make_loss, make_model, pick_device,
+                               prepare, seed_everything, train_epoch, batch_loss)
+
+OK, BAD = "\033[32mPASS\033[0m", "\033[31mFAIL\033[0m"
+
+
+def fresh(args, device, **override):
+    seed_everything(args.seed)
+    a = argparse.Namespace(**{**vars(args), **override})
+    model = make_model(a).to(device)
+    opt = build_optimizer(model, a.optimizer, a.lr, a.weight_decay)
+    return a, model, opt
+
+
+def check_data(data, args) -> bool:
+    counts = torch.bincount(torch.tensor([y for _, y in data["train"]]), minlength=len(LABELS))
+    print("[1] look at the data")
+    print("    train: " + " · ".join(f"{c} {n:,}" for c, n in zip(LABELS, counts.tolist())))
+    for i in torch.randperm(len(data["train"]), generator=torch.Generator().manual_seed(1))[:3].tolist():
+        text, y = data["train"][i]
+        print(f"    {LABELS[y]:>16} <- {text[:70]!r}")
+    return bool((counts > 0).all())
+
+
+def check_initial_loss(data, args, device, loader) -> bool:
+    _, model, _ = fresh(args, device)
+    x, y = next(iter(loader))
+    model.eval()
+    with torch.no_grad():
+        loss = batch_loss(model, x.to(device), y.to(device), make_loss(args)).item()
+    target = math.log(len(LABELS))
+    ok = abs(loss - target) < 0.15
+    print(f"[2] initial loss       {loss:.4f}   expected ln({len(LABELS)}) = {target:.4f}   {OK if ok else BAD}")
+    return ok
+
+
+def check_overfit(data, args, device, loader, steps=200, verbose=False) -> bool:
+    """One fixed batch of 32, no dropout, constant LR: a working pipeline drives the loss to ~0."""
+    a, model, opt = fresh(args, device, dropout=0.0)
+    x, y = next(iter(loader))
+    batch = [(x[:32], y[:32])]
+    sched = build_scheduler(opt, "constant")
+    scaler = torch.amp.GradScaler(device.type, enabled=False)
+    losses = []
+    for s in range(steps):
+        lo, _ = train_epoch(model, batch, opt, sched, scaler, make_loss(a), device, clip=a.clip)
+        losses.append(lo.item())
+        if verbose and (s + 1) % 25 == 0:
+            print(f"    step {s + 1:3d}  loss {losses[-1]:.4f}")
+    end = losses[-1]
+    ok = end < 0.05
+    print(f"[3] overfit one batch  loss {losses[0]:.4f} -> {end:.4f} after {steps} steps (lr {a.lr:g})   "
+          f"{OK if ok else BAD}")
+    return ok
+
+
+def check_modes_and_splits(data, args, device, val_loader) -> bool:
+    _, model, _ = fresh(args, device)
+    f1a = evaluate(model, val_loader, device)["macro_f1"]
+    f1b = evaluate(model, val_loader, device)["macro_f1"]
+    same = f1a == f1b
+    print(f"[4] eval twice         val_f1 {f1a:.4f} / {f1b:.4f}   {OK if same else BAD}")
+    dupes, shared = data["leak"]
+    clean = dupes == 0 and shared == 0
+    print(f"    split={args.split:6}     test/train overlap: {dupes} exact dupes, {shared} shared templates   "
+          f"{OK if clean else BAD}")
+    return same and clean
+
+
+def check_grad_norms(data, args, device, loader, steps=5) -> bool:
+    """Same batch, lr 0, no dropout, no clipping: every step must see the SAME gradient norm."""
+    a, model, opt = fresh(args, device, dropout=0.0, lr=0.0)
+    x, y = next(iter(loader))
+    sched = build_scheduler(opt, "constant")
+    scaler = torch.amp.GradScaler(device.type, enabled=False)
+    _, norms = train_epoch(model, [(x, y)] * steps, opt, sched, scaler, make_loss(a), device, clip=math.inf)
+    n = norms.tolist()
+    ok = all(math.isfinite(v) for v in n) and max(n) - min(n) <= 1e-3 * max(n)
+    print(f"[5] grad norms         same batch, lr 0: {' '.join(f'{v:.3f}' for v in n)}   {OK if ok else BAD}")
+    return ok
+
+
+def check_lr(data, args, device, loader) -> bool:
+    """LR range test (Smith 2017): the LR should sit near the steepest drop, not far right of it."""
+    lrs, smooth = lr_range_test(args, loader, device)
+    k_min, k_steep = summarize(lrs, smooth)
+    ratio = args.lr / lrs[k_steep]
+    ok = ratio <= 10
+    print(f"    lr range test      steepest drop at lr {lrs[k_steep]:.1e}; train.py lr {args.lr:g} = "
+          f"{ratio:.1f}x   {OK if ok else BAD}")
+    return ok
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m acme_router.debug")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--only", choices=["overfit"], default=None)
+    opts = ap.parse_args(argv)
+    args = build_parser().parse_args(["--device", opts.device, "--no-track"])  # train.py's defaults
+    device = pick_device(args.device)
+    seed_everything(args.seed)
+    data = prepare(args)
+    g = torch.Generator().manual_seed(args.seed)
+    loader, val_loader = make_loaders(data, args, g)
+    print(f"checklist on {device} with train.py defaults: split={args.split} {args.optimizer} lr={args.lr:g} "
+          f"dropout={args.dropout} norm={args.norm}")
+    if opts.only == "overfit":
+        return check_overfit(data, args, device, loader, verbose=True)
+    results = [check_data(data, args), check_initial_loss(data, args, device, loader),
+               check_overfit(data, args, device, loader), check_modes_and_splits(data, args, device, val_loader),
+               check_grad_norms(data, args, device, loader) & check_lr(data, args, device, loader)]
+    print(f"[6] change one thing at a time: fix one failure, then run make debug again")
+    print(f"{sum(results)} of {len(results)} checks passed")
+    return all(results)
+
+
+if __name__ == "__main__":
+    sys.exit(0 if main(sys.argv[1:]) else 1)

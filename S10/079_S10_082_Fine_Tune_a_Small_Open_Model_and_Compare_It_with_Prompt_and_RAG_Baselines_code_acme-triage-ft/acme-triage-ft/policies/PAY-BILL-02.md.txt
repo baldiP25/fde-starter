@@ -1,0 +1,9 @@
+id: PAY-BILL-02
+title: Refunds and invoices
+owner: Finance-Billing
+
+## Refunds
+Approved refunds are sent within 5 business days to the original payment method. Card refunds can take a further 3 to 5 days to appear on the statement.
+
+## Invoices
+Invoice corrections, such as a wrong VAT number or billing address, are handled by Finance-Billing; a corrected invoice is issued within 2 business days. These are P3 requests.

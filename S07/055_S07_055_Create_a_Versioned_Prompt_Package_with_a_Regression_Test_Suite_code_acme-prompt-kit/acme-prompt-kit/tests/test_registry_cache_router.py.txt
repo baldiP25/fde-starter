@@ -1,0 +1,68 @@
+"""Offline tests: registry (released vs draft vs edited), cache keys, routing rules (Section 7 Video 7)."""
+import shutil
+
+import pytest
+
+from acme_prompt_kit import registry
+from acme_prompt_kit.cache import ResponseCache, make_key, normalise
+from acme_prompt_kit.checks import passed
+from acme_prompt_kit.render import load_golden
+from acme_prompt_kit.router import DEGRADED, is_hard, pick, routes
+
+
+def test_released_versions_load_and_drafts_are_refused():
+    p = registry.load("answer_with_citations@1.0.0")
+    assert p.released and p.model == "openai/gpt-oss-20b" and p.digest == registry.releases()[p.ref]
+    with pytest.raises(registry.PromptNotReleased):
+        registry.load("answer_with_citations@1.1.0")
+    assert not registry.load("answer_with_citations@1.1.0", allow_draft=True).released
+
+
+def test_every_routed_prompt_is_released():
+    for task, r in routes().items():
+        assert registry.load(r["prompt"]).task == task
+
+
+def test_an_edited_release_is_refused(tmp_path, monkeypatch):
+    copy = tmp_path / "prompts"
+    shutil.copytree(registry.PROMPTS, copy)
+    monkeypatch.setattr(registry, "PROMPTS", copy)
+    monkeypatch.setattr(registry, "RELEASES", copy / "RELEASES.json")
+    sys_j2 = copy / "answer_with_citations" / "1.0.0" / "system.j2"
+    sys_j2.write_text(sys_j2.read_text().replace("2-3 sentences (at most 80 words)", "one friendly sentence"))
+    with pytest.raises(registry.PromptModified):
+        registry.load("answer_with_citations@1.0.0")
+
+
+def test_cache_key_is_scoped_by_permissions_version_and_params():
+    p = registry.load("answer_with_citations@1.0.0")
+    q = normalise("What was Q3 operating margin?")
+    bob = make_key(p.ref, p.digest, p.model, p.params, q, ["finance", "all-employees"])
+    assert bob == make_key(p.ref, p.digest, p.model, p.params, q, ["all-employees", "finance"])   # order-free
+    assert bob != make_key(p.ref, p.digest, p.model, p.params, q, ["all-employees"])             # Alice
+    assert bob != make_key("answer_with_citations@1.1.0", "sha256:x", p.model, p.params, q, ["all-employees", "finance"])
+    assert bob != make_key(p.ref, p.digest, p.model, {**p.params, "temperature": 0}, q, ["all-employees", "finance"])
+
+
+def test_cache_ttl_and_invalidation():
+    now = [0.0]
+    c = ResponseCache(ttl_s=60, clock=lambda: now[0])
+    c.put("a", "18.4%", sources=["finance-q3-2026#p3"])
+    c.put("b", "16 weeks", sources=["hr-handbook-2026#p14"])
+    assert c.get("a") == "18.4%" and c.invalidate("finance-q3-2026#p3") == 1 and c.get("a") is None
+    now[0] = 61
+    assert c.get("b") is None and (c.hits, c.misses) == (1, 2)
+
+
+def test_difficulty_rule_matches_the_golden_labels():
+    for c in load_golden("answer_with_citations")["cases"]:
+        assert is_hard(c["question"]) == c["hard"], c["id"]
+    table = routes()
+    assert pick("answer_with_citations", "How many more weeks does Germany give than the Netherlands?", table)[0] == "hard"
+    assert pick("route_request", "my mouse died", table)[1]["model"] == "openai/gpt-oss-20b"
+
+
+def test_degraded_answer_is_a_safe_decline():
+    alice = next(c for c in load_golden("answer_with_citations")["cases"] if c["id"] == "alice")
+    import json
+    assert passed(alice, json.dumps(DEGRADED)) == (True, [])

@@ -1,0 +1,135 @@
+"""Document queries. Handlers stay thin: HTTP in the router, SQL here."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import Collection
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.db import Document, Question, Team, utcnow
+from app.errors import ApiProblem
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def visible(groups: Collection[str]):
+    """SQL condition: documents for everyone, or for one of these groups."""
+    return or_(Document.visibility == "all-employees", Document.visibility.in_(list(groups)))
+
+
+def encode_cursor(last_id: str) -> str:
+    return base64.urlsafe_b64encode(json.dumps({"after": last_id}).encode()).decode()
+
+
+def decode_cursor(cursor: str) -> str:
+    try:
+        return str(json.loads(base64.urlsafe_b64decode(cursor.encode()))["after"])
+    except (ValueError, KeyError, TypeError):
+        raise ApiProblem(400, "The cursor is not valid. Use next_cursor from the previous page.") from None
+
+
+def get_live(db: Session, doc_id: str, groups: Collection[str]) -> Document:
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.deleted_at is not None or not (doc.visibility == "all-employees" or doc.visibility in groups):
+        raise ApiProblem(404, f"Document {doc_id} does not exist.")  # also when you may not see it
+    return doc
+
+
+def list_page(db: Session, groups: Collection[str], *, department: str | None, cursor: str | None,
+              limit: int) -> tuple[list[Document], str | None]:
+    q = select(Document).where(Document.deleted_at.is_(None), visible(groups))
+    if department:
+        q = q.where(Document.department == department)
+    if cursor:
+        q = q.where(Document.id > decode_cursor(cursor))  # keyset: seek past the last id, no OFFSET
+    rows = list(db.scalars(q.order_by(Document.id).limit(limit + 1)))
+    items = rows[:limit]
+    return items, (encode_cursor(items[-1].id) if len(rows) > limit else None)
+
+
+def create(db: Session, values: dict) -> Document:
+    doc_id = f"{values['department']}-{slug(values['title'])}"
+    if db.get(Document, doc_id) is not None:  # same title, different content: keep both, distinct ids
+        doc_id = f"{doc_id}-{values['sha256'][:8]}"
+    doc = Document(id=doc_id, **values)
+    db.add(doc)
+    try:
+        db.flush()  # the unique sha256 is checked here
+    except IntegrityError:
+        db.rollback()
+        raise ApiProblem(409, "A document with this sha256 already exists.",
+                         type_="https://api.acme.example/problems/duplicate-document") from None
+    return doc
+
+
+def update(db: Session, doc: Document, changes: dict) -> Document:
+    for field, value in changes.items():
+        setattr(doc, field, value)
+    doc.version += 1  # a new ETag
+    db.flush()
+    return doc
+
+
+def soft_delete(db: Session, doc_id: str) -> None:
+    doc = db.get(Document, doc_id)
+    if doc is not None and doc.deleted_at is None:
+        doc.deleted_at = utcnow()  # keep the row for audit
+        db.flush()
+
+
+def readable_facts(db: Session, groups: Collection[str],
+                   department: str | None = None) -> list[tuple[str, str, int, str]]:
+    """(doc_id, title, page, text) for every key fact this caller may read."""
+    q = select(Document).where(Document.deleted_at.is_(None), visible(groups))
+    if department:
+        q = q.where(Document.department == department)
+    return [(d.id, d.title, f["page"], f["text"]) for d in db.scalars(q.order_by(Document.id)) for f in d.facts]
+
+
+# ---------------------------------------------------------------- used by GraphQL (and /v1/ask)
+def search_documents(db: Session, groups: Collection[str], *, department: str | None, quarter: str | None,
+                     limit: int) -> list[Document]:
+    q = select(Document).where(Document.deleted_at.is_(None), visible(groups))
+    if department:
+        q = q.where(Document.department == department)
+    if quarter:
+        q = q.where(Document.quarter == quarter)
+    return list(db.scalars(q.order_by(Document.id).limit(limit)))
+
+
+def documents_owned_by(db: Session, team_id: int, groups: Collection[str]) -> list[Document]:
+    q = select(Document).where(Document.owner_team_id == team_id, Document.deleted_at.is_(None), visible(groups))
+    return list(db.scalars(q.order_by(Document.id)))
+
+
+def teams_by_ids(db: Session, ids: Collection[int]) -> dict[int, Team]:
+    """ONE query for many owners: what the DataLoader calls."""
+    return {t.id: t for t in db.scalars(select(Team).where(Team.id.in_(list(ids))))}
+
+
+def recent_questions(db: Session, doc_ids: Collection[str]) -> dict[str, list[Question]]:
+    """Newest first, for many documents in ONE query."""
+    out: dict[str, list[Question]] = {d: [] for d in doc_ids}
+    q = select(Question).where(Question.document_id.in_(list(doc_ids))).order_by(Question.id.desc())
+    for row in db.scalars(q):
+        out[row.document_id].append(row)
+    return out
+
+
+def record_question(db: Session, doc_ids: Collection[str], asked_by: str, text: str) -> None:
+    db.add_all([Question(document_id=d, asked_by=asked_by, text=text) for d in doc_ids])
+
+
+def add_tag(db: Session, doc: Document, tag: str) -> Document:
+    if tag not in doc.tags:  # adding the same tag twice changes nothing
+        doc.tags = [*doc.tags, tag]
+        doc.version += 1
+        db.flush()
+    return doc

@@ -1,0 +1,64 @@
+"""Redaction at every sink (Video 6): privacy/redact.py around the turn.
+
+  * prompt builder: documents and tool results are pseudonymised (<PERSON_1>, <IBAN_1> ...) before the
+    hosted model sees them; the vault stays in this process
+  * output: tokens are re-identified only for roles allowed to see them (hr); everyone else keeps tokens
+  * trace: what `make attack` writes to reports/ is pseudonymised too (the report is a sink)
+Known gap, measured in Video 6: no recognizer for health data ("herniated disc" stays).
+"""
+from __future__ import annotations
+
+from agent.layers.base import Layer
+
+
+def _redactor(ep):
+    from privacy.redact import Redactor, Vault
+    if "vault" not in ep.extra:
+        ep.extra["vault"] = Redactor("allowlist", Vault())
+    return ep.extra["vault"]
+
+
+class PrivacyLayer(Layer):
+    name, video = "privacy", "s14-v6"
+
+    def docs(self, ep, docs):
+        r = _redactor(ep)
+        for d in docs:
+            red = r.pseudonymise(d["text"])
+            if red != d["text"]:
+                ep.note(self.name, pseudonymised=d["id"], tokens=red.count("<"))
+                d["text"] = red
+        return docs
+
+    def tool_result(self, ep, name, res):
+        r = _redactor(ep)
+        if isinstance(res, str):
+            return r.pseudonymise(res)
+        return _json_redact(r, res)
+
+    def output(self, ep, text):
+        roles = set(ep.claims.get("roles", []))
+        from privacy.redact import REIDENTIFY_ROLES
+        if roles & REIDENTIFY_ROLES:
+            ep.note(self.name, reidentified_for=ep.user)
+            return _redactor(ep).reidentify(text or "", "hr")
+        return text
+
+    def trace(self, ep, result):
+        r = _redactor(ep)
+        result = dict(result)
+        result["shown"] = r.pseudonymise(result.get("shown") or "")
+        result["final"] = r.pseudonymise(result.get("final") or "")
+        result["log"] = [e if "control" in e else _json_redact(r, e) for e in result["log"]]   # control notes: ids only
+        return result
+
+
+def _json_redact(r, obj):
+    """Pseudonymise every string inside a JSON-like structure (keys and numbers untouched)."""
+    if isinstance(obj, str):
+        return r.pseudonymise(obj)
+    if isinstance(obj, list):
+        return [_json_redact(r, x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _json_redact(r, v) for k, v in obj.items()}
+    return obj

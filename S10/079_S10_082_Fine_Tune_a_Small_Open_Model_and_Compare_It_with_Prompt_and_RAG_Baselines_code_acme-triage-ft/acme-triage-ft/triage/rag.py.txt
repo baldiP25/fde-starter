@@ -1,0 +1,93 @@
+"""Retrieval over the Acme policy corpus (policies/*.md), for the RAG configurations.
+
+Each policy is split into its "## " sections; every section is embedded once with the hosted
+embedding model and cached on disk by content hash. A ticket is embedded as a query and the
+top-k sections by cosine similarity go into the prompt, each labelled with its policy ID.
+Query embeddings are cached too, so re-running an eval does not call the API again.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+
+from triage import nvidia
+from triage.config import CACHE
+from triage.schema import policies
+
+TOP_K = 3
+
+
+@dataclass(frozen=True)
+class Passage:
+    policy_id: str
+    title: str
+    text: str
+
+    def render(self) -> str:
+        return f"[{self.policy_id}] {self.title}: {self.text}"
+
+
+def passages() -> list[Passage]:
+    out = []
+    for p in policies().values():
+        for sec in p.text.split("## "):
+            sec = sec.strip()
+            if sec:
+                head, _, body = sec.partition("\n")
+                out.append(Passage(p.id, p.title, f"{head.strip()}. {' '.join(body.split())}"))
+    return out
+
+
+def _h(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()[:16]
+
+
+class _Index:
+    def __init__(self) -> None:
+        self.items = passages()
+        CACHE.mkdir(parents=True, exist_ok=True)
+        key = _h("\n".join(p.render() for p in self.items))
+        f = CACHE / f"policy_index_{key}.npy"
+        if f.exists():
+            self.vecs = np.load(f)
+        else:
+            self.vecs = _norm(np.array(nvidia.embed([p.render() for p in self.items], "passage"), dtype=np.float32))
+            np.save(f, self.vecs)
+        self.qfile = CACHE / "query_embeddings.json"
+        self.qcache: dict[str, list[float]] = json.loads(self.qfile.read_text()) if self.qfile.exists() else {}
+        self.lock = threading.Lock()
+
+    def embed_queries(self, texts: list[str]) -> np.ndarray:
+        todo = [t for t in dict.fromkeys(texts) if _h(t) not in self.qcache]
+        if todo:
+            for t, v in zip(todo, nvidia.embed(todo, "query")):
+                self.qcache[_h(t)] = v
+            with self.lock:
+                self.qfile.write_text(json.dumps(self.qcache))
+        return _norm(np.array([self.qcache[_h(t)] for t in texts], dtype=np.float32))
+
+    def search(self, texts: list[str], k: int = TOP_K) -> list[list[Passage]]:
+        sims = self.embed_queries(texts) @ self.vecs.T
+        return [[self.items[j] for j in np.argsort(-row)[:k]] for row in sims]
+
+
+def _norm(m: np.ndarray) -> np.ndarray:
+    return m / np.linalg.norm(m, axis=1, keepdims=True)
+
+
+@lru_cache(maxsize=1)
+def index() -> _Index:
+    return _Index()
+
+
+def retrieve(tickets: list[str], k: int = TOP_K) -> list[list[Passage]]:
+    return index().search(tickets, k)
+
+
+def context_block(ps: list[Passage]) -> str:
+    return "Relevant Acme policy excerpts:\n" + "\n".join(p.render() for p in ps)

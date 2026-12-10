@@ -1,0 +1,89 @@
+"""A deterministic, offline stand-in for how a host picks a skill: it only sees each skill's name and description
+(progressive disclosure level 1), never the body. Real hosts let the MODEL choose from those descriptions; this
+keyword scorer is a teaching model of that step, not a copy of any host's algorithm.
+
+score(request, skill) = sum of idf(word) over the content words shared by the request and the skill's
+name + description, MINUS the same for words in a boundary sentence ("Not for reconciling invoices").
+    best < MIN_SCORE                      -> "none"
+    second >= AMBIGUITY_RATIO * best      -> "ambiguous"  (candidates = every skill within the ratio)
+    otherwise                             -> the best skill
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from itertools import combinations
+
+MIN_SCORE = 1.5
+AMBIGUITY_RATIO = 0.8
+OVERLAP_JACCARD = 0.25
+
+STOP = set("""a an and any are as ask asks asked at be by can do does for from get gets give has have how i in into is it its
+it's me my need needs of on or our please say should so some someone such than that the their them then there this to
+up us use used using we what when which who why will with you your not only one new also via if per each all other
+""".split())
+
+
+def stem(w: str) -> str:
+    for suf in ("ing", "ed", "es", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
+    return w
+
+
+def words(text: str) -> set[str]:
+    return {stem(w) for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower()) if w not in STOP and len(w) > 1}
+
+
+def split_description(description: str) -> tuple[str, str]:
+    # TODO 8: return (positive text, boundary text). Boundary text = the parts of sentences that start with
+    #         "Not for ..." or "Do not use for/when ...". Positive text = the description without them.
+    raise NotImplementedError("TODO 8: split_description")
+
+
+def skill_words(name: str, description: str) -> set[str]:
+    pos, _ = split_description(description)
+    return words(pos) | words(name.replace("-", " "))
+
+
+def boundary_words(description: str) -> set[str]:
+    return words(split_description(description)[1])
+
+
+@dataclass(frozen=True)
+class Route:
+    outcome: str                       # a skill name, "none" or "ambiguous"
+    scores: tuple[tuple[str, float], ...]   # (skill, score) best first, scores rounded to 2 places
+    candidates: tuple[str, ...] = ()   # for "ambiguous": the skills that tie
+
+
+def idf_table(skills: dict[str, set[str]]) -> dict[str, float]:
+    n = len(skills)
+    df: dict[str, int] = {}
+    for ws in skills.values():
+        for w in ws:
+            df[w] = df.get(w, 0) + 1
+    return {w: math.log(1 + n / d) for w, d in df.items()}
+
+
+def route(request: str, skills: dict[str, str]) -> Route:
+    # TODO 9: skills is name -> description. Score every skill (see the module docstring; boundary words subtract
+    #         idf.get(w, 1.0)), sort best first with ties broken by name, round scores to 2 places, then return
+    #         Route("none", ...), Route("ambiguous", ..., candidates) or Route(best_name, ...).
+    #         Must be deterministic: the order of `skills` must not change the result.
+    raise NotImplementedError("TODO 9: route")
+
+
+def overlaps(skills: dict[str, str], threshold: float = OVERLAP_JACCARD) -> list[tuple[str, str, float, list[str]]]:
+    # TODO 10: for every pair (sorted names), Jaccard of the POSITIVE description words; keep pairs >= threshold
+    #          as (a, b, round(j, 2), sorted shared words).
+    raise NotImplementedError("TODO 10: overlaps")
+
+
+def evaluate(requests: list[dict], skills: dict[str, str]) -> dict:
+    # TODO 11: route every {"id", "request", "expect"}; verdict = correct | ambiguous | missed (got none) |
+    #          false_trigger (expected none, got a skill) | wrong. Return {"rows": [...], "counts": {...}, "total": n};
+    #          each row: id, request, expect, got, verdict, candidates (list). cli.py prints these.
+    raise NotImplementedError("TODO 11: evaluate")

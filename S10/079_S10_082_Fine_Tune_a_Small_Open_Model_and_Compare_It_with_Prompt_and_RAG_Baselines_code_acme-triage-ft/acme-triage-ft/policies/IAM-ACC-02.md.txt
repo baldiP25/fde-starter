@@ -1,0 +1,9 @@
+id: IAM-ACC-02
+title: Access requests and leavers
+owner: IT-Access
+
+## Requesting access
+Request access to tools, projects and shared drives in the access portal. The resource owner approves; IT-Access applies the change within 1 business day of approval.
+
+## Leavers
+A manager must file a leaver request before the last working day. All accounts are disabled at 18:00 on the last day. A leaver whose access is still active after that is a P2 for IT-Access.

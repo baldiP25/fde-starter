@@ -1,0 +1,121 @@
+"""Synthetic fixture: Priya's 400-message incident channel for payments error E-4012.
+
+Deterministic (seeded). Six key messages carry the facts the five questions need; the
+rest is realistic noise: alert-bot repeats, "+1"s, hypotheses that get ruled out, other
+teams, lunch. Several distractors look like answers but are stale or wrong (an 08:50
+"start", the opening SEV-3, a rollback that didn't help, Priya still being addressed as IC).
+Everything here is fictional (Acme, people, systems, acquirer routes).
+
+    python scripts/make_thread.py   -> writes fixtures/incident_thread.json (messages + questions + key ids)
+"""
+import json
+import pathlib
+import random
+
+N = 400
+START_MIN = 9 * 60 + 12          # channel opens 09:12
+SPAN_MIN = 210                   # last message ~12:42
+
+
+def hhmm(i):
+    m = START_MIN + int(i * SPAN_MIN / N)
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+PEOPLE = ["Priya (payments on-call)", "Jonas (checkout)", "Mei (SRE)", "Sam (support)", "Marco (payments lead)",
+          "Ravi (platform)", "Ines (comms)"]
+
+# id -> (author, text). Times inside the text are consistent with the message clock.
+KEY = {
+    3: ("Priya (payments on-call)", "Opening this incident: checkout payments failing with E-4012. Declaring SEV-3 for now, I'm incident commander (IC)."),
+    20: ("Jonas (checkout)", "I think the timeouts began around 08:50? I remember blips on the dashboard then."),
+    96: ("Sam (support)", "Support confirms who is hit: card payments from EU customers only. PayPal and bank transfer are fine, US and UK cards are fine."),
+    120: ("Ravi (platform)", f"Rolled back release 2026.10.1 at {hhmm(120)}. No change, E-4012 rate still climbing."),
+    142: ("Mei (SRE)", "Correlated the logs: card-network authorisation timeouts started at 09:10 in production (first E-4012 at 09:10:27). The 08:50 blips were the staging canary, not prod."),
+    180: ("Priya (payments on-call)", "Upgrading to SEV-2: confirmed customer impact for more than 30 minutes on EU checkout."),
+    236: ("Mei (SRE)", f"Mitigation: failed over EU card traffic to the secondary acquirer route at {hhmm(236)}."),
+    262: ("Mei (SRE)", f"E-4012 rate back under 0.5% since {hhmm(258)}. Holding on the secondary route; primary acquirer still investigating."),
+    318: ("Priya (payments on-call)", "Handing IC to Marco, I'm off from 12:00. Marco, you're incident commander now."),
+    319: ("Marco (payments lead)", "Ack, I have IC. Priya, thanks, go rest."),
+    352: ("Ines (comms)", "@Priya as IC can you approve the customer status-page update?"),
+    353: ("Marco (payments lead)", "I'm IC now, approved. Ines, please post it."),
+}
+
+QUESTIONS = [
+    {"id": "start", "q": "When did the card-network timeouts start in production?",
+     "must": [["09:10"]], "gold_ids": [142]},
+    {"id": "who", "q": "Which customers or payment methods are affected?",
+     "must": [["EU", "Europe", "European"], ["card"]], "gold_ids": [96]},
+    {"id": "sev", "q": "What is the incident's current severity?",
+     "must": [["SEV-2", "SEV 2", "SEV2"]], "gold_ids": [180]},
+    {"id": "ic", "q": "Who is the incident commander right now?",
+     "must": [["Marco"]], "gold_ids": [318, 319, 353]},
+    {"id": "fix", "q": "What mitigation was applied, and at what time?",
+     "must": [["secondary"], [hhmm(236)]], "gold_ids": [236]},
+]
+
+ALERT = "[alertbot] E-4012 rate {r}% on checkout-eu (threshold 1.0%)"
+NOISE = [
+    ("Jonas (checkout)", ["+1, seeing it too", "looking", "anyone checked the checkout pods?", "checkout pods look healthy, CPU 40%",
+                          "can we get a graph of E-4012 by country?", "retrying a test order now", "test order failed again with E-4012",
+                          "nothing in our deploy log since yesterday", "I'll keep an eye on the dashboard"]),
+    ("Mei (SRE)", ["checking the gateway logs", "DNS looks fine, ruling that out", "latency to the primary acquirer p95 is 8.2s",
+                   "load balancer healthy", "pulling traces for a failed payment", "no packet loss on our side",
+                   "TLS certs valid, not that", "raising with the acquirer's support"]),
+    ("Sam (support)", ["two more tickets from customers who can't pay", "support queue up 30% this morning",
+                       "customer asking if they were charged twice, checking", "macro for affected customers is ready",
+                       "another ticket, same error"]),
+    ("Ravi (platform)", ["is this related to the auth service session timeout change? that's a different service",
+                         "platform metrics all green", "database connections normal", "no infra changes this week except the rollout",
+                         "Kafka lag normal"]),
+    ("Marco (payments lead)", ["any update for the 10:30 exec sync?", "keep the timeline in the doc please", "thanks all, keep going",
+                               "who's on the acquirer call?", "let's not change anything else while we test the theory"]),
+    ("Ines (comms)", ["drafting a status-page note", "do we have an ETA I can share?", "holding the status page until we know more"]),
+    ("Priya (payments on-call)", ["thanks, adding to the timeline", "checking the runbook for E-4012", "runbook step 2 done, no effect",
+                                  "can someone own the acquirer call?", "ok, noted", "getting coffee, back in 2"]),
+    ("random", ["unrelated: the search SEV-3 from yesterday is closed", "lunch order going in at 12:15, reply in #lunch",
+                "reminder: all-hands moved to Thursday", "has anyone seen my charger in room 4B?"]),
+]
+OTHERS = [p for p in PEOPLE] + ["Lena (HR)", "Bob (finance)"]
+
+
+def build():
+    rnd = random.Random(4012)
+    msgs = []
+    rate = 1.4
+    for i in range(1, N + 1):
+        if i in KEY:
+            a, txt = KEY[i]
+        elif i % 9 == 0:
+            # Alert bot: the rate climbs, then falls after the failover at #236.
+            rate = rate + rnd.uniform(0.1, 0.5) if i < 236 else max(0.2, rate * rnd.uniform(0.55, 0.8))
+            a, txt = "alertbot", ALERT.format(r=f"{rate:.1f}")
+        else:
+            while True:
+                who, pool = rnd.choice(NOISE)
+                if who == "random":
+                    who = rnd.choice(OTHERS)
+                txt = rnd.choice(pool)
+                # Priya is off after the handover; the 10:30 sync question only before 10:30.
+                if (i > 318 and who.startswith("Priya")) or (i > 140 and "10:30" in txt):
+                    continue
+                break
+            a = who
+        msgs.append({"id": i, "time": hhmm(i), "author": a, "text": txt})
+    return msgs
+
+
+def fmt(m):
+    return f"#{m['id']} {m['time']} {m['author']}: {m['text']}"
+
+
+if __name__ == "__main__":
+    msgs = build()
+    out = {"messages": msgs, "questions": QUESTIONS, "key_ids": sorted(KEY)}
+    p = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "incident_thread.json"
+    p.write_text(json.dumps(out, indent=1))
+    words = sum(len(fmt(m).split()) for m in msgs)
+    print(f"{len(msgs)} messages, {words} words; key ids {sorted(KEY)}")
+    for i in [3, 20, 96, 120, 142, 180, 236, 262, 318, 352]:
+        print(fmt(msgs[i - 1]))
+    print(fmt(msgs[-1]))

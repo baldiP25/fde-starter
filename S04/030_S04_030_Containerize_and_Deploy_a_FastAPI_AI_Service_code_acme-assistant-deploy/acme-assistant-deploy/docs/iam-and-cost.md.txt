@@ -1,0 +1,31 @@
+# IAM and cost guardrails (acme-assistant, reference)
+
+Section 4, Video 3. Reference material: **not deployed in this course**. Account `111122223333`
+and all ARNs are placeholders.
+
+## Roles, and who assumes them
+
+| Role | Assumed by | May do | File |
+|---|---|---|---|
+| Task role | the assistant's code in the Fargate task (`ecs-tasks.amazonaws.com`, same account only) | `s3:GetObject` on `acme-docs/*`; `secretsmanager:GetSecretValue` on `acme/assistant/nvidia-api-key-??????` | `iam/task-role-policy.json` |
+| Execution role | the ECS agent, before and around the task: pull the image, write logs | ECR auth token; pull the assistant image; `logs:CreateLogStream`, `logs:PutLogEvents` on `/ecs/acme-assistant` | `iam/execution-role-policy.json` |
+| (trust) | both roles trust `ecs-tasks.amazonaws.com` with `aws:SourceAccount` = our account | | `iam/trust-policy.json` |
+
+- `??????` matches the six random characters Secrets Manager appends to a secret's ARN.
+- `iam/bucket-policy.json` denies `GetObject` on `acme-docs` from anywhere but our VPC endpoint
+  (careful: it also blocks console downloads from outside the endpoint).
+- No long-lived access keys anywhere: tasks get temporary credentials from their role; CI uses
+  GitHub OIDC (Video 7); humans use IAM Identity Center with MFA.
+- `infra/stacks/service.py` builds both roles from these JSON files, so the reviewed file *is* the policy.
+
+## Tags
+
+Every stack is tagged `project=acme-assistant`, `env=dev`, `owner=fde-team` (`infra/app.py`).
+Activate them as cost allocation tags in the Billing console so Cost Explorer can group by them.
+
+## Budget (Bob)
+
+`infra/stacks/budgets.py`: a monthly cost budget (the amount is illustrative) with e-mail alerts to
+Bob at **50 %, 80 % and 100 % of actual** spend and **100 % of forecasted** spend.
+A budget is a smoke alarm, not a brake: billing data arrives with a delay. LLM tokens bought from
+the model provider are on a different bill, which AWS Budgets cannot see.

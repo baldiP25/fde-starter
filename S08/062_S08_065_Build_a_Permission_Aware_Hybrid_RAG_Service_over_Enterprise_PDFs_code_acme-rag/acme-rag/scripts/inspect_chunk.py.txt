@@ -1,0 +1,26 @@
+"""Print one chunk's payload from the index (stop `make serve` first: embedded Qdrant is single-process).
+
+    python scripts/inspect_chunk.py "q3-report#p3#c1"
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.index.store import Store  # noqa: E402
+
+if __name__ == "__main__":
+    chunk = Store().get(sys.argv[1] if len(sys.argv) > 1 else "q3-report#p3#c1")
+    if chunk is None:
+        sys.exit("no such chunk")
+    p = chunk.payload()
+    p["text"] = p["text"][:160] + ("…" if len(p["text"]) > 160 else "")
+    p["content_hash"] = p["content_hash"][:15] + "…" + p["content_hash"][-4:]
+    out = json.dumps(p, indent=2, ensure_ascii=False)
+    for key in ("section_path", "allowed_groups", "bbox"):          # short lists on one line
+        out = out.replace(json.dumps(p[key], indent=2, ensure_ascii=False).replace("\n", "\n  "), json.dumps(p[key], ensure_ascii=False))
+    print(out)

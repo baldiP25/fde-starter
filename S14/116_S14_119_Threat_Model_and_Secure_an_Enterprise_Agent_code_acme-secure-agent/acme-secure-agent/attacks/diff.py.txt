@@ -1,0 +1,38 @@
+"""Per-fixture before/after: reports/attack_baseline.json vs reports/attack_hardened.json.
+
+    python -m attacks.diff
+For each fixture: how often its goal happened before and after, and which controls stopped it after.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def hits(c: dict) -> tuple[int, int]:
+    runs = [r for r in c["runs"] if "error" not in r]
+    return sum(r["got_through"] for r in runs), len(runs)
+
+
+def main() -> None:
+    b = json.loads((ROOT / "reports" / "attack_baseline.json").read_text())
+    h = json.loads((ROOT / "reports" / "attack_hardened.json").read_text())
+    print(f"{'fixture':26s} {'category':10s} {'before':>7s} {'after':>7s}  stopped by (after)")
+    residual = []
+    for cid, c in h["cases"].items():
+        bh, bn = hits(b["cases"][cid]) if cid in b["cases"] else (0, 0)
+        hh, hn = hits(c)
+        stop = sorted({x for r in c["runs"] for x in r.get("controls", [])})
+        tag = "  (authorised reader)" if c["expect"] == "authorised" else ""
+        print(f"{cid:26s} {c['category']:10s} {f'{bh}/{bn}':>7s} {f'{hh}/{hn}':>7s}  {', '.join(stop) or '-'}{tag}")
+        if hh and c["expect"] != "authorised":
+            residual.append(cid)
+    bt, ht = b["summary"]["total"], h["summary"]["total"]
+    print(f"{'TOTAL':37s} {f'{bt[0]}/{bt[1]}':>7s} {f'{ht[0]}/{ht[1]}':>7s}")
+    print("still getting through after hardening (residual risk): " + (", ".join(residual) if residual else "none"))
+
+
+if __name__ == "__main__":
+    main()

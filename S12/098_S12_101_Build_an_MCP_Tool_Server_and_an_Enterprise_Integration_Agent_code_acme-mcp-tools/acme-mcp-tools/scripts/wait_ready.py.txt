@@ -1,0 +1,32 @@
+"""Wait until the background services answer (used by `make up`), then print one line each."""
+
+import sys
+import time
+
+import httpx
+
+CHECKS = [
+    ("LOCAL MOCK Globex SOAP", "http://127.0.0.1:8400/globex?wsdl"),
+    ("LOCAL MOCKS Slack/Jira/Teams", "http://127.0.0.1:8409/state"),
+    ("MCP server", "http://127.0.0.1:8200/.well-known/oauth-protected-resource/mcp"),
+    ("Finance agent (A2A)", "http://127.0.0.1:8300/.well-known/agent-card.json"),
+]
+
+only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+end, bad = time.time() + 30, 0
+for name, url in CHECKS:
+    if only == "mcp" and "8200" not in url:
+        continue
+    while True:
+        try:
+            httpx.get(url, timeout=1)
+            shown = "8401 · 8402 · 8403 · viewer http://127.0.0.1:8409/" if "8409" in url else url.split("/.well")[0].split("?")[0]
+            print(f"  up  {name:28} {shown}")
+            break
+        except httpx.HTTPError:
+            if time.time() > end:
+                print(f"  DOWN {name:23} {url}  (see .run/*.log)")
+                bad += 1
+                break
+            time.sleep(0.2)
+sys.exit(1 if bad else 0)

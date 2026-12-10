@@ -1,0 +1,4 @@
+{"id": "anchor-1", "ticket": "my laptop wont connect to vpn since update, urgent demo at 3", "category": "network", "priority": "P2", "team": "IT-Network", "policy": "NET-VPN-03"}
+{"id": "anchor-2", "ticket": "how many weeks parental leave in Germany", "category": "hr", "priority": "P4", "team": "HR-Ops", "policy": "HR-HB-14"}
+{"id": "anchor-3", "ticket": "E-4012 again on checkout, customers complaining", "category": "payments", "priority": "P1", "team": "Payments-OnCall", "policy": "PAY-RB-4012"}
+{"id": "anchor-4", "ticket": "erase my data, I closed my Acme account last month", "category": "privacy", "priority": "P3", "team": "Privacy-Office", "policy": "PRIV-17"}

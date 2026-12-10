@@ -1,0 +1,261 @@
+"""Text to speech behind one interface, plus text normalisation for speech.
+
+    normalize_for_speech(text, engine=None) -> str     (E-4012 -> "E forty twelve", P1 -> "P one", Q3 -> "Q three",
+                                                        08:00 -> "eight A M", 2026 -> "twenty twenty-six", lexicon)
+    engine(name).synthesize_stream(text) -> iterator of int16 PCM chunks (16 kHz mono)
+    first_audio(text, engine) -> (seconds to first audio, total seconds, samples)
+
+Engines (TTS_PROVIDER in .env, default "auto" = elevenlabs if a key is set, else the OS voice):
+  elevenlabs  HTTP streaming /v1/text-to-speech/{voice}/stream?output_format=pcm_16000, model eleven_flash_v2_5.
+              Every request is logged (characters) to var/el_usage.jsonl; a hard budget (EL_CHAR_BUDGET,
+              default 1500 per var/ directory) stops it before it overspends.
+  say         macOS `say` (voice Samantha). Not streaming: the whole sentence is made first.
+  espeak      espeak-ng (Linux).
+  sapi        Windows SAPI through PowerShell System.Speech.
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import wave
+from collections.abc import Iterator
+from pathlib import Path
+
+import numpy as np
+
+SR = 16000
+CHUNK = SR // 10          # 100 ms chunks for engines that are not streaming
+
+# ------------------------------------------------------------------ normalisation
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+         "seventeen eighteen nineteen").split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def num_words(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + ("" if n % 10 == 0 else "-" + _ONES[n % 10])
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + num_words(n % 100))
+    if n < 1_000_000:
+        return num_words(n // 1000) + " thousand" + ("" if n % 1000 == 0 else " " + num_words(n % 1000))
+    raise ValueError(n)
+
+
+def say_error_code(code: str) -> str:
+    """E-4012 -> 'E forty twelve' (the way Acme's on-call team says it); E-5001 -> 'E fifty oh one'."""
+    m = re.fullmatch(r"([A-Z])-?(\d{2})(\d{2})", code.strip().upper())
+    if not m:
+        return code
+    a, b = int(m.group(2)), int(m.group(3))
+    lo = ("oh " + _ONES[b]) if 0 < b < 10 else ("hundred" if b == 0 else num_words(b))
+    return f"{m.group(1)} {num_words(a)} {lo}"
+
+
+def say_year(y: int) -> str:
+    if 2000 <= y < 2010:
+        return "two thousand" + ("" if y == 2000 else " " + _ONES[y - 2000])
+    return f"{num_words(y // 100)} {num_words(y % 100)}" if y % 100 >= 10 else f"{num_words(y // 100)} oh {_ONES[y % 100]}"
+
+
+def say_time(h: int, m: int) -> str:
+    ap = "A M" if h < 12 else "P M"
+    h12 = h % 12 or 12
+    return f"{num_words(h12)}{'' if m == 0 else ' ' + ('oh ' + _ONES[m] if m < 10 else num_words(m))} {ap}"
+
+
+LEXICON = {   # per-engine respellings (like this course's @say lines); "*" applies to every engine
+    "*": {"Acme": "Acme", "SRE": "S R E", "ACL": "A C L"},
+    "say": {"Priya": "Preeya"},
+    "espeak": {"Priya": "Preeya", "Elternzeit": "Eltern-tsait"},
+}
+
+
+def normalize_for_speech(text: str, engine: str | None = None) -> str:
+    t = re.sub(r"\b([A-Z])-(\d{4})\b", lambda m: say_error_code(m.group(0)), text)
+    t = re.sub(r"\bP([1-4])\b", lambda m: "P " + _ONES[int(m.group(1))], t)
+    t = re.sub(r"\bQ([1-4])\b", lambda m: "Q " + _ONES[int(m.group(1))], t)
+    t = re.sub(r"(?<![:\d])\b([01]?\d|2[0-3]):([0-5]\d)\b(?!:)", lambda m: say_time(int(m.group(1)), int(m.group(2))), t)
+    t = re.sub(r"\b(19[5-9]\d|20[0-9]\d)\b", lambda m: say_year(int(m.group(1))), t)
+    t = re.sub(r"\b(\d+(?:\.\d+)?)\s?%", r"\1 percent", t)
+    for lex in (LEXICON["*"], LEXICON.get(engine or "", {})):
+        for w, r in lex.items():
+            t = re.sub(rf"\b{re.escape(w)}\b", r, t)
+    return t
+
+
+# ------------------------------------------------------------------ engines
+class TTSUnavailable(RuntimeError):
+    pass
+
+
+def _usage_log() -> Path:
+    from acme import config
+
+    p = config.VAR / "el_usage.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def el_chars_spent() -> int:
+    p = _usage_log()
+    if not p.exists():
+        return 0
+    return sum(json.loads(l).get("chars", 0) for l in p.read_text().splitlines() if l.strip())
+
+
+class ElevenLabsTTS:
+    name = "elevenlabs"
+    label = "ElevenLabs eleven_flash_v2_5 (streaming)"
+    streaming = True
+
+    def __init__(self):
+        self.key = os.environ.get("ELEVENLABS_API_KEY", "")
+        self.voice = os.environ.get("EL_ASSISTANT_VOICE", "21m00Tcm4TlvDq8ikWAM")   # premade voice "Rachel"
+        self.model = os.environ.get("EL_TTS_MODEL", "eleven_flash_v2_5")
+        self.budget = int(os.environ.get("EL_CHAR_BUDGET", "1500"))
+        self.forced_down = False            # `make tts-off` flips this through the admin endpoint
+        if not self.key:
+            raise TTSUnavailable("ELEVENLABS_API_KEY is not set")
+
+    def synthesize_stream(self, text: str, tag: str = "") -> Iterator[np.ndarray]:
+        import httpx
+
+        if self.forced_down:
+            raise TTSUnavailable("ElevenLabs switched off (make tts-off)")
+        if el_chars_spent() + len(text) > self.budget:
+            raise TTSUnavailable(f"ElevenLabs character budget reached ({self.budget})")
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice}/stream?output_format=pcm_16000"
+        t0, first, n, carry, status = time.perf_counter(), None, 0, b"", None
+        try:
+            with httpx.stream("POST", url, timeout=httpx.Timeout(20.0, connect=5.0),
+                              headers={"xi-api-key": self.key, "content-type": "application/json"},
+                              json={"text": text, "model_id": self.model}) as r:
+                status = r.status_code
+                if r.status_code != 200:
+                    body = r.read()[:200]
+                    raise TTSUnavailable(f"ElevenLabs HTTP {r.status_code}: {body!r}")
+                for b in r.iter_bytes():
+                    b = carry + b
+                    cut = len(b) - (len(b) % 2)
+                    b, carry = b[:cut], b[cut:]
+                    if b:
+                        first = first if first is not None else time.perf_counter() - t0
+                        n += len(b) // 2
+                        yield np.frombuffer(b, dtype=np.int16)
+        except httpx.HTTPError as e:
+            raise TTSUnavailable(f"ElevenLabs: {type(e).__name__}") from e
+        finally:
+            with open(_usage_log(), "a") as fh:
+                fh.write(json.dumps({"api": "tts", "model": self.model, "status": status, "tag": tag,
+                                     "chars": len(text) if status == 200 else 0,   # rejected requests cost nothing
+                                     "first_audio_s": round(first, 3) if first is not None else None,
+                                     "audio_s": round(n / SR, 2), "ts": round(time.time(), 3)}) + "\n")
+
+
+class _FileTTS:
+    """Engines that write a whole WAV file first (not streaming), then chunk it."""
+    streaming = False
+
+    def _wav(self, text: str, out: Path) -> None:
+        raise NotImplementedError
+
+    def synthesize_stream(self, text: str, tag: str = "") -> Iterator[np.ndarray]:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.wav"
+            self._wav(text, p)
+            with wave.open(str(p)) as w:
+                sr, x = w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        if sr != SR:     # linear resample (espeak-ng writes 22.05 kHz)
+            x = np.interp(np.arange(0, len(x), sr / SR), np.arange(len(x)), x).astype(np.int16)
+        for i in range(0, len(x), CHUNK):
+            yield x[i:i + CHUNK]
+
+
+class SayTTS(_FileTTS):
+    name, label = "say", "macOS say (Samantha)"
+
+    def __init__(self, voice: str = "Samantha"):
+        if not shutil.which("say"):
+            raise TTSUnavailable("macOS `say` not found")
+        self.voice = voice
+
+    def _wav(self, text, out):
+        subprocess.run(["say", "-v", self.voice, "-o", str(out), "--file-format=WAVE", f"--data-format=LEI16@{SR}", text],
+                       check=True)
+
+
+class EspeakTTS(_FileTTS):
+    name, label = "espeak", "espeak-ng"
+
+    def __init__(self):
+        if not shutil.which("espeak-ng"):
+            raise TTSUnavailable("espeak-ng not found (apt install espeak-ng)")
+
+    def _wav(self, text, out):
+        subprocess.run(["espeak-ng", "-v", "en-us", "-w", str(out), text], check=True)
+
+
+class SapiTTS(_FileTTS):
+    name, label = "sapi", "Windows SAPI (System.Speech)"
+
+    def __init__(self):
+        if platform.system() != "Windows":
+            raise TTSUnavailable("Windows SAPI is only on Windows")
+
+    def _wav(self, text, out):
+        ps = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+              "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, "
+              "[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); "
+              f"$s.SetOutputToWaveFile('{out}', $f); $s.Speak($env:ACME_TTS_TEXT); $s.Dispose()")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, env={**os.environ, "ACME_TTS_TEXT": text})
+
+
+ENGINES = {"elevenlabs": ElevenLabsTTS, "say": SayTTS, "espeak": EspeakTTS, "sapi": SapiTTS}
+
+
+def os_engine():
+    for cls in (SayTTS, EspeakTTS, SapiTTS):
+        try:
+            return cls()
+        except TTSUnavailable:
+            continue
+    raise TTSUnavailable("no local TTS engine found (say / espeak-ng / SAPI)")
+
+
+def engine(name: str | None = None):
+    name = (name or os.environ.get("TTS_PROVIDER") or "auto").lower()
+    if name == "auto":
+        try:
+            return ElevenLabsTTS()
+        except TTSUnavailable:
+            return os_engine()
+    if name == "os":
+        return os_engine()
+    return ENGINES[name]()
+
+
+def first_audio(text: str, eng) -> tuple[float, float, int]:
+    """Time to first audio chunk and total time for one sentence (the number streaming improves)."""
+    t0, first, n = time.perf_counter(), None, 0
+    for ch in eng.synthesize_stream(text, tag="first_audio"):
+        first = first if first is not None else time.perf_counter() - t0
+        n += len(ch)
+    return round(first or 0, 3), round(time.perf_counter() - t0, 3), n
+
+
+if __name__ == "__main__":
+    import sys
+
+    eng = engine(sys.argv[1] if len(sys.argv) > 1 else "os")
+    text = normalize_for_speech("Dev Patel is on call for card processing until 08:00.", eng.name)
+    ttfa, total, n = first_audio(text, eng)
+    print(f"{eng.label}: {text!r}\n  first audio {ttfa * 1000:.0f} ms, all audio {total * 1000:.0f} ms, {n / SR:.2f} s of speech")

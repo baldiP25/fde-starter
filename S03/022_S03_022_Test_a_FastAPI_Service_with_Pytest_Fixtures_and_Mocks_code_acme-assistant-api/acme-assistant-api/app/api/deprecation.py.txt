@@ -1,0 +1,18 @@
+"""Tell /v1/ask clients, on every response, that v1 is deprecated and when it goes away.
+
+Deprecation: RFC 9745 (a Structured Field Date: "@" + Unix seconds)
+Sunset:      RFC 8594 (an HTTP-date; never earlier than the deprecation date)
+Link:        rel="deprecation" -> the migration guide
+"""
+
+from fastapi import Response
+
+DEPRECATION = "@1791158400"  # 2026-10-05 00:00:00 UTC
+SUNSET = "Mon, 05 Apr 2027 00:00:00 GMT"
+LINK = '<https://intranet.acme.example/docs/api/v1-to-v2>; rel="deprecation"; type="text/html"'
+
+
+def v1_deprecated(response: Response) -> None:
+    response.headers["Deprecation"] = DEPRECATION
+    response.headers["Sunset"] = SUNSET
+    response.headers["Link"] = LINK

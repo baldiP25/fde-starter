@@ -1,0 +1,84 @@
+"""Priya's incident task for the hand-written loop (Section 11, Video 4): tool specs, goal, checks, a CLI.
+
+    python -m acme_agents.agent.incident               # the full loop on Priya's task, with a trace
+    python -m acme_agents.agent.incident --broken      # the same with Video 4's planted search bug
+"""
+from __future__ import annotations
+
+import argparse
+import json
+
+from pydantic import BaseModel, Field
+
+from acme_agents.agent.loop import Budget, run_agent
+from acme_agents.agent.policy_executor import PolicyExecutor, ToolSpec
+from acme_agents.world import World
+
+GOAL = ("E-4012 alerts are firing on payments-service again. Find the incident ticket we opened for it, "
+        "add a comment with the current status and the runbook step to follow, then draft a two-line update "
+        "for my manager.")
+
+
+class ServiceArgs(BaseModel):
+    service: str = Field(description="Service name, e.g. payments-service")
+
+
+class CodeArgs(BaseModel):
+    error_code: str = Field(description="Error code, e.g. E-4012")
+
+
+class SearchArgs(BaseModel):
+    service: str = Field(description="Service name")
+    error_code: str = Field(description="Error code")
+
+
+class CommentArgs(BaseModel):
+    ticket_id: str = Field(pattern=r"^INC-\d+$", description="Ticket id, e.g. INC-1234")
+    text: str = Field(max_length=600, description="The comment to add")
+
+
+class PageArgs(BaseModel):
+    person: str
+    reason: str
+
+
+def specs(world: World, broken: bool = False) -> dict[str, ToolSpec]:
+    search = world.search_tickets_broken if broken else world.search_tickets
+    return {
+        "lookup_oncall": ToolSpec(world.lookup_oncall, ServiceArgs, "Who is on call for a service, and their manager."),
+        "get_runbook": ToolSpec(world.get_runbook, CodeArgs, "Runbook steps for an error code."),
+        "check_status": ToolSpec(world.check_status, ServiceArgs, "Current status of a service (status page)."),
+        "search_tickets": ToolSpec(search, SearchArgs, "Find incident tickets for a service and error code."),
+        "add_ticket_comment": ToolSpec(world.add_ticket_comment, CommentArgs, "Add a comment to an incident ticket."),
+        "page_person": ToolSpec(world.page_person, PageArgs, "Page a person (needs human approval).", needs_approval=True),
+    }
+
+
+def role_of(user: str) -> str:
+    from acme_agents import data
+    return "engineering" if "engineering" in data.groups(user) else "all-employees"
+
+
+def comment_added_check(world: World):
+    def comment_added(answer):
+        """no comment has been added to the incident ticket."""
+        return bool(world.comments)
+    return comment_added
+
+
+if __name__ == "__main__":
+    from acme_agents.agent.turns import nvidia_llm
+    from acme_agents.llm import Meter
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--broken", action="store_true")
+    ap.add_argument("--world", default="existing", choices=["calm", "existing"])
+    a = ap.parse_args()
+    world, meter = World(a.world), Meter()
+    res = run_agent(GOAL, "priya", "engineering", nvidia_llm(meter), PolicyExecutor(specs(world, a.broken)),
+                    Budget(), check=comment_added_check(world))
+    for e in res.trace:
+        print(json.dumps(e)[:160])
+    print(f"stop_reason={res.stop_reason} steps={res.steps} tokens={res.tokens} seconds={res.seconds}")
+    print("comments:", world.comments)
+    print("answer:", res.answer)

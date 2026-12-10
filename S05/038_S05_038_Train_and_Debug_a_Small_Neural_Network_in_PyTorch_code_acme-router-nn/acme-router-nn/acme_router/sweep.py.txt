@@ -1,0 +1,58 @@
+"""Activation sweep: same seeds, same budget, every activation, shallow and deep.
+
+    python -m acme_router.sweep      # make sweep-act: writes reports/activations.csv
+"""
+import contextlib
+import csv
+import io
+import sys
+from pathlib import Path
+
+import torch
+
+from acme_router.features import featurize
+from acme_router.train import batch_loss, build_parser, make_loss, make_model, prepare, run, seed_everything
+
+ACTS, DEPTHS, SEEDS, EPOCHS = ["relu", "gelu", "tanh", "sigmoid"], [2, 8], [0, 1, 2], 8
+
+
+def first_layer_grad_norm(args) -> float:
+    """Gradient norm of the first Linear layer's weights on one batch of 64, at initialisation."""
+    seed_everything(args.seed)
+    data = prepare(args)
+    rows = data["train"][:64]
+    x, y = featurize([t for t, _ in rows]) * data["keep"], torch.tensor([lab for _, lab in rows])
+    model = make_model(args)
+    batch_loss(model, x, y, make_loss(args)).backward()
+    return model.hidden.weight.grad.norm().item()
+
+
+def main(argv=None):
+    device = (argv or ["cpu"])[0]
+    rows = []
+    for act in ACTS:
+        for depth in DEPTHS:
+            for seed in SEEDS:
+                args = build_parser().parse_args(["--device", device, "--activation", act, "--depth", str(depth),
+                                                  "--seed", str(seed), "--epochs", str(EPOCHS), "--patience",
+                                                  str(EPOCHS), "--no-track", "--out", "models/sweep.pt"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    res = run(args)
+                rows.append({"activation": act, "depth": depth, "seed": seed, "val_macro_f1": round(res["best_f1"], 4),
+                             "grad_norm_layer1": round(first_layer_grad_norm(args), 6)})
+    Path("reports").mkdir(exist_ok=True)
+    with open("reports/activations.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{'activation':10}{'depth':>6}{'val_macro_f1 (mean of 3 seeds)':>32}{'grad_norm_layer1':>18}")
+    for act in ACTS:
+        for depth in DEPTHS:
+            sel = [r for r in rows if r["activation"] == act and r["depth"] == depth]
+            print(f"{act:10}{depth:6}{sum(r['val_macro_f1'] for r in sel) / len(sel):32.3f}"
+                  f"{sum(r['grad_norm_layer1'] for r in sel) / len(sel):18.4f}")
+    print("wrote reports/activations.csv")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

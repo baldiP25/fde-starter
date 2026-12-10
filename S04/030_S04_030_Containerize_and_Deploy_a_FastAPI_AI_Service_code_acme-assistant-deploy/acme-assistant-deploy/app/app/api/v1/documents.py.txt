@@ -1,0 +1,99 @@
+import hashlib
+from typing import Annotated
+
+from fastapi import APIRouter, Header, Query, Response
+
+from app.db import Document, IdempotencyKey
+from app.deps import DB, CurrentUser
+from app.errors import ApiProblem
+from app.models.common import Department
+from app.models.documents import DocumentCreate, DocumentOut, DocumentPage, DocumentUpdate
+from app.repositories import documents as repo
+
+router = APIRouter(prefix="/documents", tags=["documents"])
+
+
+def etag(doc: Document) -> str:
+    return f'"v{doc.version}"'
+
+
+def out(doc: Document) -> DocumentOut:
+    return DocumentOut.model_validate(doc, from_attributes=True)
+
+
+@router.get("", summary="List documents (keyset pagination)")
+def list_documents(
+    db: DB,
+    user: CurrentUser,
+    department: Department | None = None,
+    cursor: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> DocumentPage:
+    items, next_cursor = repo.list_page(db, user.groups, department=department, cursor=cursor, limit=limit)
+    return DocumentPage(items=[out(d) for d in items], next_cursor=next_cursor)
+
+
+@router.get("/{doc_id}", summary="Get one document")
+def get_document(doc_id: str, db: DB, user: CurrentUser, response: Response) -> DocumentOut:
+    doc = repo.get_live(db, doc_id, user.groups)
+    response.headers["ETag"] = etag(doc)
+    return out(doc)
+
+
+@router.post("", status_code=201, summary="Create a document (send an Idempotency-Key to retry safely)")
+def create_document(
+    body: DocumentCreate,
+    db: DB,
+    user: CurrentUser,
+    response: Response,
+    idempotency_key: Annotated[str | None, Header()] = None,
+) -> DocumentOut:
+    key = idempotency_key.strip('"') if idempotency_key else None
+    fingerprint = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+    if key and (seen := db.get(IdempotencyKey, key)):
+        if seen.fingerprint != fingerprint:
+            raise ApiProblem(422, "This Idempotency-Key was already used with a different request body.")
+        response.headers["Location"] = seen.location
+        response.headers["Idempotent-Replayed"] = "true"
+        return DocumentOut.model_validate_json(seen.body)  # the same 201, replayed
+    values = body.model_dump()
+    values["source_url"] = str(body.source_url)
+    doc = repo.create(db, values)
+    location = f"/v1/documents/{doc.id}"
+    if key:
+        db.add(
+            IdempotencyKey(
+                key=key, fingerprint=fingerprint, status=201, body=out(doc).model_dump_json(), location=location
+            )
+        )
+    db.commit()  # the document and its key: one transaction
+    response.headers["Location"] = location
+    response.headers["ETag"] = etag(doc)
+    return out(doc)
+
+
+@router.patch("/{doc_id}", summary="Update some fields (If-Match required)")
+def update_document(
+    doc_id: str,
+    body: DocumentUpdate,
+    db: DB,
+    user: CurrentUser,
+    response: Response,
+    if_match: Annotated[str | None, Header()] = None,
+) -> DocumentOut:
+    doc = repo.get_live(db, doc_id, user.groups)
+    if if_match is None:
+        raise ApiProblem(428, "Send If-Match with the ETag you last read.")
+    if if_match != etag(doc):
+        raise ApiProblem(412, f"The document changed: you sent {if_match}, the current version is {etag(doc)}.")
+    doc = repo.update(db, doc, body.model_dump(exclude_unset=True))
+    db.commit()
+    response.headers["ETag"] = etag(doc)
+    return out(doc)
+
+
+@router.delete("/{doc_id}", status_code=204, summary="Delete (soft; deleting twice is still 204)")
+def delete_document(doc_id: str, db: DB, user: CurrentUser) -> Response:
+    repo.soft_delete(db, doc_id)
+    db.commit()
+    return Response(status_code=204)

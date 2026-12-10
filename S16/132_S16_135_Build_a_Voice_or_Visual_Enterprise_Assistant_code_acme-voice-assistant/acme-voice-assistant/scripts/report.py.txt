@@ -1,0 +1,56 @@
+"""Latency distribution over the logged turns (var/turns.jsonl) and the ElevenLabs spend (var/el_usage.jsonl).
+
+Times are ms after the user stopped speaking (one clock per turn, realtime/latency.py). p50/p95 are nearest-rank.
+Hosted endpoints are shared and include the network: expect spread.
+
+    python scripts/report.py          (make report)
+"""
+from __future__ import annotations
+
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from acme import config  # noqa: E402
+from realtime.latency import percentile  # noqa: E402
+
+
+def rows(p: Path) -> list[dict]:
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
+
+
+def main() -> None:
+    turns = [t for t in rows(config.VAR / "turns.jsonl") if t.get("event") != "barge_in" and "turn" in t]
+    barges = [t for t in rows(config.VAR / "turns.jsonl") if t.get("event") == "barge_in"]
+    spoken = [t for t in turns if "tts" in t]
+    print(f"{len(turns)} turns logged ({len(spoken)} with audio; {sum(bool(t.get('asr_timeout')) for t in turns)} ASR timeouts; "
+          f"{len(barges)} barge-ins) · TTS engines: {dict(Counter(t.get('tts_engine', '?') for t in spoken))}\n")
+    print(f"{'stage (ms after end of speech)':32s} {'n':>3s} {'p50':>7s} {'p95':>7s} {'max':>7s}")
+    for k, label in [("endpoint", "endpoint (VAD silence)"), ("asr", "ASR final"), ("plan", "LLM chose tools"),
+                     ("hold", "holding phrase audio"),
+                     ("tool", "tool returned"), ("llm", "LLM first text"), ("sentence", "first sentence to TTS"),
+                     ("tts", "FIRST AUDIO"), ("done", "reply fully sent")]:
+        xs = [t[k] for t in spoken if k in t]
+        if xs:
+            print(f"{label:32s} {len(xs):3d} {percentile(xs, 50):7,} {percentile(xs, 95):7,} {max(xs):7,}")
+    print(f"\n{'stage durations':32s} {'n':>3s} {'p50':>7s} {'p95':>7s}")
+    for a, b, label in [("endpoint", "asr", "ASR"), ("sentence", "tts", "TTS to first audio")]:
+        xs = [t[b] - t[a] for t in spoken if a in t and b in t]
+        if xs:
+            print(f"{label:32s} {len(xs):3d} {percentile(xs, 50):7,} {percentile(xs, 95):7,}")
+    for b in barges:
+        print(f"\nbarge-in: detected {b.get('detected_after_onset_ms')} ms after speech onset · LLM/TTS cancelled "
+              f"+{b.get('llm_cancelled_ms')} ms · client stopped playback +{b.get('playback_stopped_ms')} ms · "
+              f"{b.get('played_s')} s played ({b.get('played_source')})")
+    use = rows(config.VAR / "el_usage.jsonl")
+    tts_chars = sum(u.get("chars", 0) for u in use if u.get("api") == "tts")
+    stt_s = sum(u.get("audio_s", 0) for u in use if u.get("api") == "stt")
+    print(f"\nElevenLabs spend (from the run log): TTS {tts_chars:,} characters in "
+          f"{sum(u.get('api') == 'tts' for u in use)} requests; Scribe {stt_s:.1f} s of audio")
+
+
+if __name__ == "__main__":
+    main()

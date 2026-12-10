@@ -1,0 +1,279 @@
+"""Parallelism planner for Section 17, Video 5 (a CALCULATION, not a benchmark).
+
+Reads public config.json files (calc/configs/) and computes, with plain arithmetic:
+  * parameter counts (checked against the published totals),
+  * weight and KV-cache bytes,
+  * per-GPU memory for tensor (TP), pipeline (PP) and expert (EP) splits,
+  * bytes each GPU sends per token for TP all-reduce, PP hand-offs, EP all-to-all,
+    and per long prompt for a context-parallel (ring) prefill,
+  * a minimum GPU count for an Acme workload under a stated memory budget.
+
+Simplifications (stated on screen and in the README): forward pass only (inference);
+activations in BF16 (2 bytes); ring all-reduce sends 2(t-1)/t of the buffer per GPU;
+no overlap, no compression, no framework overheads; 10% of each GPU kept free for
+activations, workspace and CUDA graphs (an assumption, not a measurement).
+Real deployments must be confirmed by a benchmark.
+
+  python -m calc.plan                                     # the Acme sizing for the three public configs
+  python -m calc.plan --config calc/configs/gpt-oss-120b.config.json --precision mxfp4-experts --ctx 16384
+  python -m calc.plan --gpu-gb 141 --concurrency 64        # another GPU class, more load
+
+Every output is an ESTIMATE: confirm by benchmark on the real hardware.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+
+HERE = Path(__file__).parent
+CFG = HERE / "configs"
+OUT = HERE.parent / "results"
+
+GB = 1e9          # GPU memory is quoted in GB (10^9 bytes)
+GiB = 2 ** 30
+ACT = 2           # BF16 activations
+GPU_GB = 80       # an 80 GB-class GPU
+USABLE = 0.90     # keep 10% for activations / workspace (assumption)
+
+
+def load(name):
+    return json.loads((CFG / name).read_text())
+
+
+# ------------------------------------------------------------------ parameter counts
+def llama_params(c):
+    H, I, L, V = c["hidden_size"], c["intermediate_size"], c["num_hidden_layers"], c["vocab_size"]
+    nh, nkv = c["num_attention_heads"], c["num_key_value_heads"]
+    hd = H // nh
+    attn = H * nh * hd + 2 * H * nkv * hd + nh * hd * H
+    mlp = 3 * H * I
+    per_layer = attn + mlp + 2 * H
+    emb = V * H * (1 if c.get("tie_word_embeddings") else 2)
+    total = L * per_layer + emb + H
+    return dict(total=total, active=total, experts=0, attn_layer=attn, layer=per_layer, emb=emb)
+
+
+def gptoss_params(c):
+    H, I, L, V = c["hidden_size"], c["intermediate_size"], c["num_hidden_layers"], c["vocab_size"]
+    nh, nkv, hd, E, k = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"], c["num_local_experts"], c["experts_per_token"]
+    attn = (H * nh * hd + nh * hd) + 2 * (H * nkv * hd + nkv * hd) + (nh * hd * H + H) + nh  # biases + sinks
+    router = H * E + E
+    one_expert = H * 2 * I + 2 * I + I * H + H
+    per_layer = attn + router + E * one_expert + 2 * H
+    emb = V * H * 2
+    total = L * per_layer + emb + H
+    experts = L * E * one_expert
+    active = total - experts + L * k * one_expert
+    expert_matrix = L * E * 3 * H * I     # the MXFP4-quantized part
+    return dict(total=total, active=active, experts=experts, expert_matrix=expert_matrix, attn_layer=attn, emb=emb, one_expert=one_expert)
+
+
+def dsv3_params(c):
+    H, L, V = c["hidden_size"], c["num_hidden_layers"], c["vocab_size"]
+    nh, ql, kvl = c["num_attention_heads"], c["q_lora_rank"], c["kv_lora_rank"]
+    dn, dr, dv = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+    attn = (H * ql + ql + ql * nh * (dn + dr)          # q down, norm, q up
+            + H * (kvl + dr) + kvl + kvl * nh * (dn + dv)  # kv down (+ rope key), norm, kv up
+            + nh * dv * H)                              # out
+    dense_mlp = 3 * H * c["intermediate_size"]
+    one_expert = 3 * H * c["moe_intermediate_size"]
+    E, S, k = c["n_routed_experts"], c["n_shared_experts"], c["num_experts_per_tok"]
+    nd = c["first_k_dense_replace"]
+    moe_layer = E * one_expert + S * one_expert + H * E + E  # experts, shared, gate (+ bias)
+    total = L * (attn + 2 * H) + nd * dense_mlp + (L - nd) * moe_layer + 2 * V * H + H
+    experts = (L - nd) * E * one_expert
+    active = total - experts + (L - nd) * k * one_expert
+    return dict(total=total, active=active, experts=experts, attn_layer=attn, emb=2 * V * H, one_expert=one_expert, moe_layers=L - nd)
+
+
+# ------------------------------------------------------------------ KV cache per token
+def kv_per_token(m):
+    """Bytes of KV cache per token (whole model, one copy) at m['kv_bytes'] per value."""
+    c, b = m["cfg"], m["kv_bytes"]
+    if m["arch"] == "mla":       # DeepSeek-V3 caches one compressed latent + one RoPE key per layer
+        return c["num_hidden_layers"] * (c["kv_lora_rank"] + c["qk_rope_head_dim"]) * b
+    hd = c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"]
+    layers = m.get("full_layers", c["num_hidden_layers"])
+    return 2 * layers * c["num_key_value_heads"] * hd * b
+
+
+def kv_fixed_per_seq(m):
+    """gpt-oss: sliding-window layers keep at most `sliding_window` tokens."""
+    if m["arch"] != "gptoss":
+        return 0
+    c = m["cfg"]
+    sl = c["num_hidden_layers"] - m["full_layers"]
+    return 2 * sl * c["num_key_value_heads"] * c["head_dim"] * m["kv_bytes"] * c["sliding_window"]
+
+
+def kv_bytes(m, ctx, seqs):
+    return seqs * (ctx * kv_per_token(m) + kv_fixed_per_seq(m))
+
+
+# ------------------------------------------------------------------ per-GPU memory for a split
+def per_gpu(m, tp=1, pp=1, ep=1, ctx=8192, seqs=32):
+    """Weights + KV per GPU (bytes). TP splits every matrix (and KV heads, while tp <= kv heads);
+    PP splits the layers; EP (with tp = 1, attention replicated, requests spread over the ep GPUs)
+    splits the experts."""
+    c = m["cfg"]
+    w = m["weight_bytes"]
+    if ep > 1:
+        expert_b = m["expert_bytes"]
+        weights = (w - expert_b) / pp + expert_b / (ep * pp)
+        kv = kv_bytes(m, ctx, seqs) / ep / pp            # each GPU serves 1/ep of the requests
+        return weights, kv
+    weights = w / (tp * pp)
+    if m["arch"] == "mla":
+        kv_split = 1                                     # the latent is shared by all heads: replicated under TP
+    else:
+        kv_split = min(tp, c["num_key_value_heads"])     # beyond that, KV heads are replicated
+    kv = kv_bytes(m, ctx, seqs) / kv_split / pp
+    return weights, kv
+
+
+# ------------------------------------------------------------------ communication per token
+def tp_bytes_per_token(m, tp):
+    """Megatron TP: two all-reduces of the hidden vector per layer (after attention, after the MLP)."""
+    c = m["cfg"]
+    if tp == 1:
+        return 0
+    buf = c["hidden_size"] * ACT
+    return c["num_hidden_layers"] * 2 * buf * 2 * (tp - 1) / tp
+
+
+def pp_bytes_per_token(m, pp):
+    """PP: one hidden vector per stage boundary, point to point."""
+    return (pp - 1) * m["cfg"]["hidden_size"] * ACT
+
+
+def ep_bytes_per_token(m, ep):
+    """EP all-to-all: dispatch the token to its k experts and combine the results; on average
+    (ep-1)/ep of the chosen experts live on another GPU (uniform routing assumed)."""
+    c = m["cfg"]
+    k = c.get("num_experts_per_tok") or c.get("experts_per_token")
+    return m["moe_layers"] * 2 * k * c["hidden_size"] * ACT * (ep - 1) / ep
+
+
+def cp_ring_bytes(m, cp, seq):
+    """Ring attention prefill: each GPU passes its K/V block around the ring cp-1 times per layer."""
+    return (cp - 1) / cp * seq * kv_per_token(m)
+
+
+# ------------------------------------------------------------------ sizing
+def min_gpus(m, ctx, seqs, gpu_gb=GPU_GB, node=8, usable=USABLE):
+    """Smallest TP (1, 2, 4, 8 within one node), then add PP stages across nodes."""
+    budget = gpu_gb * GB * usable
+    heads = m["cfg"]["num_attention_heads"]
+    for pp in range(1, 9):
+        for tp in (1, 2, 4, 8):
+            if tp > node or heads % tp:
+                continue
+            w, kv = per_gpu(m, tp=tp, pp=pp, ctx=ctx, seqs=seqs)
+            if w + kv <= budget:
+                return dict(tp=tp, pp=pp, gpus=tp * pp, weights_gb=w / GB, kv_gb=kv / GB, budget_gb=budget / GB)
+    return None
+
+
+DEFAULT = [("llama-3.1-70b-instruct-fp8.nvidia.config.json", "bf16"),
+           ("llama-3.1-70b-instruct-fp8.nvidia.config.json", "fp8"),
+           ("gpt-oss-120b.config.json", "mxfp4-experts"),
+           ("deepseek-v3.config.json", "fp8")]
+BYTES = {"bf16": 2, "fp16": 2, "fp8": 1}
+
+
+def model_for(cfg, precision, label):
+    """The planner's model record for one config.json at one precision."""
+    if "q_lora_rank" in cfg:
+        p = dsv3_params(cfg)
+        b = BYTES.get(precision, 1)
+        return dict(name=f"{label} · {precision.upper()}", cfg=cfg, arch="mla", kv_bytes=2, weight_bytes=p["total"] * b,
+                    expert_bytes=p["experts"] * b, moe_layers=p["moe_layers"], p=p)
+    if "num_local_experts" in cfg:
+        p = gptoss_params(cfg)
+        full = sum(1 for x in cfg.get("layer_types", []) if x == "full_attention") or cfg["num_hidden_layers"]
+        if precision == "mxfp4-experts":      # experts 4-bit + one 8-bit scale per 32 values; the rest BF16
+            eb = p["expert_matrix"] * 4.25 / 8
+            wb = eb + (p["total"] - p["expert_matrix"]) * 2
+        else:
+            eb = p["expert_matrix"] * BYTES[precision]
+            wb = p["total"] * BYTES[precision]
+        return dict(name=f"{label} · {'MXFP4 experts' if precision == 'mxfp4-experts' else precision.upper()}", cfg=cfg,
+                    arch="gptoss", full_layers=full, kv_bytes=2, weight_bytes=wb, expert_bytes=eb,
+                    moe_layers=cfg["num_hidden_layers"], p=p)
+    p = llama_params(cfg)       # dense GQA decoder (Llama-style; Qwen's small q/k/v biases are ignored)
+    tag = "BF16" if precision in ("bf16", "fp16") else "FP8 weights"
+    return dict(name=f"{label} · {tag}", cfg=cfg, arch="gqa", kv_bytes=2, weight_bytes=p["total"] * BYTES[precision],
+                expert_bytes=0, moe_layers=0, p=p)
+
+
+def label_of(path):
+    n = Path(path).name.replace(".config.json", "").replace(".nvidia", "")
+    return {"llama-3.1-70b-instruct-fp8": "Llama-3.1-70B", "gpt-oss-120b": "gpt-oss-120b",
+            "deepseek-v3": "DeepSeek-V3"}.get(n, n)
+
+
+def report(m, a):
+    budget = a.gpu_gb * GB * a.usable
+    p = m["p"]
+    kvt = kv_per_token(m)
+    kv_load = kv_bytes(m, a.ctx, a.concurrency)
+    lines = [f"== {m['name']}",
+             f"   parameters   {p['total'] / 1e9:7.2f} B total, {p['active'] / 1e9:.2f} B active per token",
+             f"   weights      {m['weight_bytes'] / GB:7.1f} GB",
+             f"   KV cache     {kvt / 1024:7.1f} KiB/token (BF16)"
+             + (f" + {kv_fixed_per_seq(m) / 2**20:.1f} MiB/seq (sliding layers)" if m["arch"] == "gptoss" else "")
+             + f";  {a.concurrency} calls x {a.ctx:,} tokens = {kv_load / GB:.1f} GB"]
+    splits = []
+    for tp, pp in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2)):
+        if m["cfg"]["num_attention_heads"] % tp:
+            continue
+        w, kv = per_gpu(m, tp=tp, pp=pp, ctx=a.ctx, seqs=a.concurrency)
+        splits.append(f"TP={tp}{f' PP={pp}' if pp > 1 else ''} {(w + kv) / GB:.1f}")
+    lines.append(f"   per GPU (GB) " + "  ".join(splits) + f"   (budget {budget / GB:.0f} GB)")
+    comm = [f"TP=8 all-reduce {tp_bytes_per_token(m, 8) / 1e6:.2f} MB", f"PP=2 hand-off {pp_bytes_per_token(m, 2) / 1024:.1f} KiB"]
+    if m["moe_layers"]:
+        comm.append(f"EP=8 all-to-all {ep_bytes_per_token(m, 8) / 1e6:.2f} MB")
+    lines.append("   per token    " + " · ".join(comm) + " sent per GPU")
+    r = min_gpus(m, a.ctx, a.concurrency, gpu_gb=a.gpu_gb, node=a.gpus_per_node, usable=a.usable)
+    if r:
+        lines.append(f"   minimum      TP={r['tp']} PP={r['pp']} -> {r['gpus']} GPUs  (per GPU: weights {r['weights_gb']:.1f} + KV {r['kv_gb']:.1f} GB)")
+    else:
+        lines.append("   minimum      does not fit in 8 pipeline stages of this GPU")
+    if m["arch"] == "mla" and m["expert_bytes"]:
+        ep = 2 * a.gpus_per_node
+        w, kv = per_gpu(m, ep=ep, ctx=a.ctx, seqs=a.concurrency)
+        lines.append(f"   with EP={ep}    per GPU weights {w / GB:.1f} GB + KV {kv / GB:.1f} GB "
+                     f"({m['cfg']['n_routed_experts'] // ep} routed experts per layer per GPU)")
+    return lines, r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", nargs="+", default=None, help="config.json files (default: the three in calc/configs)")
+    ap.add_argument("--precision", nargs="+", default=None, help="bf16 | fp8 | mxfp4-experts (one, or one per config)")
+    ap.add_argument("--ctx", type=int, default=8192, help="tokens of KV per call")
+    ap.add_argument("--concurrency", type=int, default=32, help="calls in flight")
+    ap.add_argument("--gpu-gb", type=float, default=GPU_GB)
+    ap.add_argument("--usable", type=float, default=USABLE, help="share of GPU memory for weights + KV")
+    ap.add_argument("--gpus-per-node", type=int, default=8)
+    a = ap.parse_args()
+    if a.config:
+        precs = a.precision or ["bf16"]
+        precs = precs * len(a.config) if len(precs) == 1 else precs
+        pairs = list(zip(a.config, precs))
+    else:
+        pairs = [(str(CFG / c), p) for c, p in DEFAULT]
+    print(f"PARALLELISM PLANNER · estimate from config.json, not a benchmark · {a.concurrency} calls x {a.ctx:,} tokens, "
+          f"{a.gpu_gb:g} GB GPUs, {a.usable:.0%} usable, {a.gpus_per_node} per node")
+    out = {}
+    for path, prec in pairs:
+        m = model_for(json.loads(Path(path).read_text()), prec, label_of(path))
+        lines, r = report(m, a)
+        print("\n".join(lines))
+        out[m["name"]] = r
+    print("Estimate only: confirm by benchmark on the real hardware.")
+    return out
+
+
+if __name__ == "__main__":
+    main()

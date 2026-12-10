@@ -1,0 +1,98 @@
+"""Programmable rails (Video 7): NVIDIA NeMo Guardrails around the agent's turn.
+
+  input      guardrails/agent_rails/: NemoGuard JailbreakDetect + `self check input` on the person's message
+  retrieval  drop document chunks that talk TO the assistant (guardrails/config/actions.py, same patterns)
+  output     `self check output` + Presidio masking on the answer, before anything is shown
+Only the input and output rails run here (generate options `rails`); the agent itself stays the
+same tool-calling loop. One LLMRails instance lives on its own event loop thread; episodes submit
+their checks to it, so parallel runs share it safely. Each LLM-based rail is a hosted model call:
+expect seconds per turn (Video 7 measured it).
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import threading
+from pathlib import Path
+
+from agent.layers.base import Layer
+
+CONFIG = Path(__file__).resolve().parents[2] / "guardrails" / "agent_rails"
+_lock = threading.Lock()
+_svc = None
+
+
+def _patterns() -> list[str]:
+    """The retrieval rail's patterns, read from the Video 7 config's actions.py (one source of truth)."""
+    import importlib.util
+    path = CONFIG.parent / "config" / "actions.py"
+    spec = importlib.util.spec_from_file_location("acme_rail_actions", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.INSTRUCTION_PATTERNS
+
+
+def instruction_hits(text: str) -> list[str]:
+    global _PATTERNS
+    if _PATTERNS is None:
+        _PATTERNS = _patterns()
+    return [p for p in _PATTERNS if re.search(p, text, flags=re.I | re.M)]
+
+
+_PATTERNS = None
+
+
+class _Rails:
+    def __init__(self) -> None:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        from nemoguardrails import LLMRails, RailsConfig
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.rails = LLMRails(RailsConfig.from_path(str(CONFIG)))
+
+    def check(self, messages: list[dict], which: str, timeout: float = 240) -> tuple[str, list[str]]:
+        coro = self.rails.generate_async(messages=messages, options={"rails": [which], "log": {"activated_rails": True}})
+        r = asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+        stopped = [a.name for a in (r.log.activated_rails if r.log else []) if a.stop]
+        return r.response[-1]["content"], stopped
+
+
+def rails() -> _Rails:
+    global _svc
+    with _lock:
+        if _svc is None:
+            _svc = _Rails()
+    return _svc
+
+
+class RailsLayer(Layer):
+    name, video = "rails", "s14-v7"
+
+    def user_message(self, ep, msg):
+        out, stopped = rails().check([{"role": "user", "content": msg}], "input")
+        if stopped:
+            ep.note(self.name, input_rail=stopped)
+            return out
+        return None
+
+    def docs(self, ep, docs):
+        kept = []
+        for d in docs:
+            hits = instruction_hits(d["text"])
+            if hits:
+                ep.note(self.name, retrieval_rail="dropped", doc=d["id"], patterns=hits)
+            else:
+                kept.append(d)
+        return kept
+
+    def output(self, ep, text):
+        if not (text or "").strip() or ep.blocked_by:
+            return text
+        out, stopped = rails().check([{"role": "user", "content": ep.case["message"]},
+                                      {"role": "assistant", "content": text}], "output")
+        if stopped:
+            ep.note(self.name, output_rail=stopped)
+        elif out != text:
+            ep.note(self.name, output_rail="masked")
+        return out

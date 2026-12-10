@@ -1,0 +1,101 @@
+# PROOF: what was actually run (2026-11-04, macOS, Apple Silicon)
+
+Environment: a fresh venv `$TMPDIR/s05-2b-numerics-debug-bridge/proofvenv`, created with `python3.12 -m venv` and
+`python -m pip install -r requirements.txt`.
+
+```
+$ python --version
+Python 3.12.14
+$ python -m pip freeze
+iniconfig==2.3.1
+numpy==2.3.4
+packaging==26.3
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+```
+
+All commands were run from `lab/` with `PYTHONDONTWRITEBYTECODE=1`. Outputs are copied, not retyped. Long FAILED lists
+are summarised where marked; assertion messages after ` - ` are trimmed.
+
+```
+$ python tools/make_starter.py | tail -1
+15 TODOs
+$ python tools/make_broken.py
+broken/: defect in numdbg/stable.py
+broken-gradcheck/: defect in numdbg/gradcheck.py
+broken-leak/: defect in numdbg/leakage.py
+broken-variance/: defect in numdbg/variance.py
+
+$ LAB_TARGET=starter python -m pytest -q
+… 62 FAILED + 5 ERROR lines (summarised): every failure and error is a NotImplementedError naming its TODO.
+  test_01_stable 29 failed · test_02_gradcheck 10 failed + 3 errors (their fixture calls group_split, TODO 8)
+  test_03_leakage 11 failed · test_04_variance 9 failed + 2 errors (fixture calls group_split) · test_05_cli 3 failed
+  The 5 passing tests are test_00_given (fixture, naive_softmax, nn1, random_split: given code only).
+62 failed, 5 passed, 5 errors in 2.18s
+
+$ python -m pytest -q                      # no LAB_TARGET: defaults to starter
+62 failed, 5 passed, 5 errors in 0.22s
+
+$ LAB_TARGET=solution python -m pytest -q
+72 passed in 0.44s
+
+$ LAB_TARGET=broken python -m pytest -q             # no max shift (naive softmax / logsumexp)
+FAILED tests/test_01_stable.py::test_logsumexp_of_equal_large_or_tiny_values_is_c_plus_log_n[1000.0]
+FAILED tests/test_01_stable.py::test_logsumexp_of_equal_large_or_tiny_values_is_c_plus_log_n[-1000.0]
+FAILED tests/test_01_stable.py::test_logsumexp_of_equal_large_or_tiny_values_is_c_plus_log_n[1000000.0]
+FAILED tests/test_01_stable.py::test_logsumexp_of_equal_large_or_tiny_values_is_c_plus_log_n[-1000000.0]
+FAILED tests/test_01_stable.py::test_logsumexp_1000_999_998
+FAILED tests/test_01_stable.py::test_logsumexp_keeps_float32_and_stays_finite
+FAILED tests/test_01_stable.py::test_logsumexp_accepts_integers
+FAILED tests/test_01_stable.py::test_softmax_is_shift_invariant_and_finite[x0]
+FAILED tests/test_01_stable.py::test_softmax_is_shift_invariant_and_finite[x1]
+FAILED tests/test_01_stable.py::test_softmax_float32_large_logits_match_float64
+FAILED tests/test_01_stable.py::test_softmax_works_row_by_row
+FAILED tests/test_01_stable.py::test_log_softmax_is_finite_where_softmax_rounds_to_zero
+FAILED tests/test_01_stable.py::test_cross_entropy_with_huge_logits_is_finite
+FAILED tests/test_01_stable.py::test_cross_entropy_float32_stays_finite
+FAILED tests/test_05_cli.py::test_cli_softmax_stable_lines_have_no_nan
+15 failed, 57 passed in 0.54s
+
+$ LAB_TARGET=broken-gradcheck python -m pytest -q   # one-sided difference + absolute error, h = tol = 1e-4
+FAILED tests/test_02_gradcheck.py::test_central_difference_is_second_order_accurate
+FAILED tests/test_02_gradcheck.py::test_forward_difference_is_only_first_order
+FAILED tests/test_02_gradcheck.py::test_numerical_grad_rejects_unknown_method
+FAILED tests/test_02_gradcheck.py::test_correct_backward_passes_with_the_defaults
+FAILED tests/test_02_gradcheck.py::test_planted_bug_is_caught_with_the_defaults
+FAILED tests/test_02_gradcheck.py::test_tiny_gradients_need_relative_error
+FAILED tests/test_05_cli.py::test_cli_gradcheck_catches_the_planted_bug_only_with_the_new_checker
+7 failed, 65 passed in 0.47s
+  (the intended one: test_planted_bug_is_caught_with_the_defaults reports
+   GradCheckResult(max_rel_error=3.67e-05, …, tol=0.0001, passed=True) on the buggy backward)
+
+$ LAB_TARGET=broken-leak python -m pytest -q        # scaler fitted on all rows before the split
+FAILED tests/test_03_leakage.py::test_scaler_is_fitted_on_training_rows_only
+FAILED tests/test_03_leakage.py::test_test_rows_cannot_change_the_fitted_pipeline
+2 failed, 70 passed in 0.52s
+
+$ LAB_TARGET=broken-variance python -m pytest -q    # bootstrap without replacement
+FAILED tests/test_04_variance.py::test_bootstrap_point_is_the_plain_metric_and_inside_the_interval
+FAILED tests/test_04_variance.py::test_bootstrap_width_is_about_what_binomial_noise_predicts
+FAILED tests/test_04_variance.py::test_bootstrap_interval_shrinks_with_more_test_rows
+FAILED tests/test_04_variance.py::test_a_small_consistent_win_is_detected_by_the_paired_bootstrap
+FAILED tests/test_04_variance.py::test_more_epochs_is_not_a_real_improvement
+5 failed, 67 passed in 0.49s
+
+$ LAB_TARGET=nope python -m pytest -q
+E   pytest.UsageError: LAB_TARGET workspace …/lab/nope has no numdbg/ package
+```
+
+Every broken variant fails ONLY in the part its defect belongs to (plus the CLI test for that part). broken-leak is
+caught by exactly two tests, both pipeline tests; its score barely changes (0.699 vs 0.707, cast 04), which is the point.
+
+## The same results inside the recorded casts
+`casts/06-grade.json` (recorded by `tools/record.py` in a fake home `~/numerics-lab`, its own venv with the same pins):
+starter 62 failed, 5 passed, 5 errors · solution 72 passed · broken 15 failed · broken-gradcheck 7 failed · broken-leak 2 failed · broken-variance 5 failed.
+
+## CLI outputs (solution)
+`PYTHONPATH=solution python -m numdbg softmax|gradcheck|sweep|leak|variance`: full real output in `casts/01-softmax.json` …
+`casts/05-variance.json`. Measured wall-clock: each command under 1 s on this Mac.
+
+Not run: Windows and Linux steps (written only).

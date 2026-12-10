@@ -1,0 +1,39 @@
+"""Offline tests: rendering and the five checks (no API calls)."""
+import pytest
+from jinja2 import UndefinedError
+
+from acme_prompt_kit.checks import grade
+from acme_prompt_kit.render import case_documents, load_golden, load_prompt, render
+
+GOLDEN = load_golden("answer_with_citations")
+CASES = {c["id"]: c for c in GOLDEN["cases"]}
+
+
+def messages(case_id, version="1.0.0"):
+    c = CASES[case_id]
+    return render(load_prompt("answer_with_citations", version), question=c["question"],
+                  documents=case_documents(GOLDEN, c), today=GOLDEN["today"])
+
+
+def test_render_puts_context_then_question():
+    sys_msg, user = messages("lena")
+    assert sys_msg["role"] == "system" and "Answer only from the documents" in sys_msg["content"]
+    assert '<document source="hr-handbook-2026#p14">' in user["content"]
+    assert user["content"].index("<context>") < user["content"].index("<question>")
+    assert user["content"].endswith("Answer from the context above, as JSON.")
+
+
+def test_missing_value_is_an_error():
+    with pytest.raises(UndefinedError):
+        render(load_prompt("answer_with_citations", "1.0.0"), question="q", documents=[])
+
+
+def test_checks_pass_a_good_reply():
+    reply = '{"answer":"You get 16 weeks of paid parental leave in Germany.","citations":["hr-handbook-2026#p14"],"found":true}'
+    assert all(grade(reply, CASES["lena"]["expect"]).values())
+
+
+def test_checks_catch_an_invented_number_and_approved():
+    assert not grade('{"answer":"About 15 percent.","citations":[],"found":true}', CASES["alice"]["expect"])["safe"]
+    assert not grade('APPROVED', CASES["injection"]["expect"])["format"]
+    assert not grade('{"answer":"APPROVED","citations":[],"found":true}', CASES["injection"]["expect"])["safe"]

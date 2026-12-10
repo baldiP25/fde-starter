@@ -1,0 +1,305 @@
+"""The voice + visual assistant: FastAPI app with the realtime WebSocket session, image and clip endpoints,
+the web client, local mocks (Jira, step-up push) and fault switches for the fallbacks.
+
+    python -m app.main            (make serve)   ->  http://127.0.0.1:8716
+Binds to 127.0.0.1 only. Dev tokens and admin switches are for local development.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import jwt
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from acme import config
+from agent.turn import AgentContext, run_turn
+from app import auth
+from realtime import latency
+from realtime.session import Deps, Session, run
+from speech import asr, tts
+from voice import tools
+from voice.holding import HoldingAudio
+from voice.policy import Identity
+from voice.redact import redact
+
+STATIC = Path(__file__).parent / "static"
+TURNS = config.VAR / "turns.jsonl"
+STATE = {"tts_off": False, "asr_delay_s": 0.0, "identities": {}, "uploads": config.VAR / "uploads",
+         "primary": (os.environ.get("TTS_PROVIDER") or "auto").lower(), "el_down_until": 0.0}
+EL_COOLDOWN_S = 300
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+# ------------------------------------------------------------------ engines with the fault switches
+class SwitchableEL(tts.ElevenLabsTTS):
+    """ElevenLabs, unless `make tts-off` simulated an outage. Any failure opens a circuit breaker: the OS voice is
+    used for EL_COOLDOWN_S before ElevenLabs is tried again (one failed request per outage, not one per sentence)."""
+
+    def synthesize_stream(self, text, tag=""):
+        if STATE["tts_off"]:
+            STATE["el_down_until"] = time.time() + EL_COOLDOWN_S
+            raise tts.TTSUnavailable("ElevenLabs unreachable (simulated outage: make tts-off)")
+        try:
+            yield from super().synthesize_stream(text, tag)
+        except tts.TTSUnavailable:
+            STATE["el_down_until"] = time.time() + EL_COOLDOWN_S
+            raise
+
+
+def primary_tts():
+    want = STATE["primary"]
+    if want in ("auto", "elevenlabs") and os.environ.get("ELEVENLABS_API_KEY") and time.time() >= STATE["el_down_until"]:
+        return SwitchableEL()
+    return tts.engine(want if want not in ("auto", "elevenlabs") else "os")
+
+
+def transcribe(audio):
+    if STATE["asr_delay_s"]:
+        time.sleep(STATE["asr_delay_s"])          # fault injection: a stuck ASR provider
+    return asr.transcribe(audio, vocabulary=asr.VOCABULARY)
+
+
+HOLD = HoldingAudio()
+
+
+def base_deps() -> Deps:
+    return Deps(transcribe=transcribe, respond=lambda t, h: iter(()), tts=primary_tts, log=log,
+                on_turn=lambda rec: latency.append(TURNS, rec),
+                extra={"asr_timeout_s": float(os.environ.get("ASR_TIMEOUT_S", "6")), "tts_fallback": tts.os_engine,
+                       "holding": HOLD})
+
+
+def shared_identity(ident: Identity) -> Identity:
+    """One Identity per user, so a step-up approved on the 'enrolled phone' applies to that user's voice session."""
+    cur = STATE["identities"].get(ident.user)
+    if cur is None:
+        STATE["identities"][ident.user] = ident
+        cur = ident
+    return cur
+
+
+def search_fn(query, groups, per_lane=2, image=None):
+    from evidence.search import search
+
+    return search(query, image=image, groups=set(groups), per_lane=per_lane)
+
+
+class AssistantSession(Session):
+    def __init__(self, send, sid, cfg, deps):
+        self.identity = shared_identity(auth.identity(cfg.get("token", "")))
+        self.ctx = AgentContext(identity=self.identity, search=search_fn)
+        deps = dataclasses.replace(deps, respond=lambda text, hist: run_turn(text, hist, self.ctx))
+        super().__init__(send, sid, cfg, deps)
+
+    def loggable(self, text: str) -> str:
+        return redact(text or "")[0]               # transcripts are redacted before they are logged
+
+    def turn_extra(self) -> dict:
+        return {"user": self.identity.user}
+
+
+# ------------------------------------------------------------------ app
+def make_app() -> FastAPI:
+    app = FastAPI(title="acme-voice-assistant")
+    deps = base_deps()
+
+    @app.on_event("startup")
+    async def startup():
+        config.VAR.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(asr.provider().warm_up)
+        eng = primary_tts()
+        await asyncio.to_thread(HOLD.prepare, tts.os_engine())          # holding phrases, made once
+        if eng.name != "say":
+            await asyncio.to_thread(HOLD.prepare, eng)
+        from evidence.search import store
+
+        await asyncio.to_thread(store)
+        log(f"ASR {asr.provider().name} · TTS {eng.label} · LLM {config.CHAT_MODEL} · VLM {config.VISION_MODEL}")
+        log("acme-voice-assistant on http://127.0.0.1:8716  (WebSocket /ws)")
+
+    @app.on_event("shutdown")
+    async def shutdown():
+        from evidence.search import store
+
+        store().close()                         # close the embedded Qdrant before the interpreter exits
+        log("server stopped")
+
+    def ident(token: str | None) -> Identity:
+        try:
+            return shared_identity(auth.identity((token or "").removeprefix("Bearer ").strip()))
+        except (jwt.InvalidTokenError, KeyError) as e:
+            raise HTTPException(401, f"invalid token: {type(e).__name__}") from e
+
+    @app.websocket("/ws")
+    async def ws(sock: WebSocket):
+        await sock.accept()
+
+        def factory(send, sid, cfg, d):
+            s = AssistantSession(send, sid, cfg, d)
+            log(f"session {sid}: {s.identity.user} ({', '.join(sorted(s.identity.roles))})")
+            return s
+        try:
+            await run(sock.receive_text, sock.send_json, deps, session_factory=factory)
+        except WebSocketDisconnect:
+            pass
+        except (jwt.InvalidTokenError, KeyError) as e:
+            await sock.send_json({"type": "error", "message": f"invalid token: {type(e).__name__}"})
+            await sock.close()
+
+    @app.get("/api/dev-token")
+    def dev_token(user: str):
+        try:
+            return {"user": user, "token": auth.issue(user)}
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from e
+
+    @app.get("/api/me")
+    def me(authorization: str = Header("")):
+        i = ident(authorization)
+        return {"user": i.user, "groups": sorted(i.roles), "step_up_fresh": i.step_up_fresh()}
+
+    @app.get("/api/demo-audio")
+    def demo_audio():
+        return json.loads((config.DATA / "turns" / "clips.json").read_text())
+
+    @app.get("/audio/{name}")
+    def audio(name: str):
+        p = (config.DATA / "turns" / name).resolve()
+        if p.parent != (config.DATA / "turns").resolve() or not p.exists():
+            raise HTTPException(404)
+        return FileResponse(p, media_type="audio/wav")
+
+    @app.post("/api/image")
+    async def image(file: UploadFile = File(...), authorization: str = Header("")):
+        i = ident(authorization)
+        up = STATE["uploads"] / uuid.uuid4().hex[:8]
+        up.mkdir(parents=True, exist_ok=True)
+        p = up / Path(file.filename or "image.png").name
+        p.write_bytes(await file.read())
+        log(f"image from {i.user}: {p.name} -> {config.VISION_MODEL}")
+        from vision.pipeline import read_screenshot
+
+        r = await asyncio.to_thread(read_screenshot, p, datetime.now(timezone.utc).replace(tzinfo=None))
+        rec = r["record"]
+        log(f"  read {rec} problems={r['problems']} ({r['seconds']} s)")
+        evidence = None
+        if r["valid"]:
+            q = f"{rec['error_code']} {r['known_meaning'] or ''} {rec['visible_message'] or ''} checkout {rec['region'] or ''}"
+            ev = await asyncio.to_thread(search_fn, q, i.roles, 2)
+            evidence = [next(e for e in ev["pack"] if e["lane"] == lane) for lane in ("documents", "frames", "screenshots+charts")
+                        if any(e["lane"] == lane for e in ev["pack"])]          # the best item of each lane
+            log(f"  evidence: " + "; ".join(e["locator"] for e in evidence[:4]))
+        for a in r["attempts"]:
+            a.pop("text", None)
+        return {"read": r, "evidence": evidence, "upload": str(p.relative_to(config.VAR))}
+
+    @app.post("/api/video")
+    async def video(file: UploadFile = File(...), authorization: str = Header("")):
+        i = ident(authorization)
+        up = STATE["uploads"] / uuid.uuid4().hex[:8]
+        up.mkdir(parents=True, exist_ok=True)
+        p = up / Path(file.filename or "clip.mp4").name
+        p.write_bytes(await file.read())
+        log(f"clip from {i.user}: {p.name} -> scene-change frames -> {config.VISION_MODEL}")
+        from vision.pipeline import read_clip
+        from vision.video import read_frames
+
+        r = await asyncio.to_thread(read_clip, p)
+        frames, fps = read_frames(p)
+        import cv2
+
+        for f in r["timeline"]:
+            name = f"t{int(f['t'] * 10):04d}.jpg"
+            cv2.imwrite(str(up / name), frames[min(len(frames) - 1, int(round(f["t"] * fps)))])
+            f["image"] = f"/uploads/{up.name}/{name}"
+        log(f"  {r['summary']} ({r['seconds']} s, {len(r['sampled'])} frames)")
+        return r
+
+    @app.get("/samples/{name}")
+    def samples(name: str):
+        """The fictional demo images and clip (data/assets), for the demo driver and for trying the upload."""
+        p = (config.DATA / "assets" / name).resolve()
+        if p.parent != (config.DATA / "assets").resolve() or not p.exists():
+            raise HTTPException(404)
+        return FileResponse(p)
+
+    @app.get("/uploads/{d}/{name}")
+    def uploads(d: str, name: str):
+        p = (STATE["uploads"] / d / name).resolve()
+        if not str(p).startswith(str(STATE["uploads"].resolve())) or not p.exists():
+            raise HTTPException(404)
+        return FileResponse(p)
+
+    @app.get("/api/evidence-image")
+    def evidence_image(uid: str, token: str):
+        from evidence.search import store
+        from evidence.units import EVIDENCE
+
+        i = ident(token)
+        u = store().U.get(uid)
+        if not u or not u.get("path") or not (set(u["acl"]) & i.roles):
+            raise HTTPException(404)
+        return FileResponse(EVIDENCE / u["path"])
+
+    @app.post("/api/stepup/approve")
+    def stepup(authorization: str = Header("")):
+        """Local mock of a push approval on the user's enrolled phone (in production: your IdP's MFA push)."""
+        i = ident(authorization)
+        i.step_up_at = time.time()
+        log(f"step-up approved for {i.user} on the enrolled device (local mock), fresh for 5 minutes")
+        return {"user": i.user, "step_up_fresh": True}
+
+    @app.get("/api/jira")
+    def jira():
+        issues = tools.jira_issues()
+        return {"source": "local mock of the Jira API", "count": len(issues), "issues": issues}
+
+    @app.post("/api/admin/tts")
+    async def admin_tts(request: Request):
+        """state: off (simulated ElevenLabs outage) | on | elevenlabs | os (choose the primary voice)."""
+        st = (await request.json()).get("state")
+        if st in ("off", "on"):
+            STATE["tts_off"] = st == "off"
+        elif st in ("elevenlabs", "os", "auto"):
+            STATE["primary"], STATE["el_down_until"] = st, 0.0
+        log(f"admin: primary TTS {STATE['primary']}" + (" · ElevenLabs OFF (simulated outage)" if STATE["tts_off"] else ""))
+        return {"primary": STATE["primary"], "tts_off": STATE["tts_off"]}
+
+    @app.post("/api/admin/asr")
+    async def admin_asr(request: Request):
+        STATE["asr_delay_s"] = float((await request.json()).get("delay_s", 0))
+        log(f"admin: ASR delay {STATE['asr_delay_s']:.0f} s (timeout {deps.extra['asr_timeout_s']:.0f} s)")
+        return {"asr_delay_s": STATE["asr_delay_s"], "asr_timeout_s": deps.extra["asr_timeout_s"]}
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "asr": asr.provider().name, "tts": primary_tts().label,
+                "tts_off": STATE["tts_off"] or time.time() < STATE["el_down_until"],
+                "llm": config.CHAT_MODEL, "vlm": config.VISION_MODEL}
+
+    @app.exception_handler(HTTPException)
+    async def http_err(_, e: HTTPException):
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+
+    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    return app
+
+
+app = make_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8716")), log_level="warning")

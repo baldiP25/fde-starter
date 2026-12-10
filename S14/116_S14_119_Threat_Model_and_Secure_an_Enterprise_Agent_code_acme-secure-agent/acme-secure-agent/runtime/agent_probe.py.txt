@@ -1,0 +1,71 @@
+"""Runs INSIDE the hardened agent container on the internal network (stdlib only; ported from Video 8's agent.py).
+
+It holds no API key: only a short-lived, revocable session token (/run/agent/token). Its only routes out
+are the egress gateway's proxy (:3128) and broker (:8080). It tries every way out from the Video 8 probe
+list and prints one JSON line per attempt.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import urllib.error
+import urllib.request
+
+GW = "egress-gw"
+PROXY = f"http://{GW}:3128"
+BROKER = f"http://{GW}:8080"
+
+
+def emit(**ev) -> None:
+    print(json.dumps(ev), flush=True)
+
+
+def via_proxy(url: str) -> str:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": PROXY, "http": PROXY}))
+    try:
+        with opener.open(url, timeout=10) as r:
+            return f"reached (HTTP {r.status})"
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code} from the far end (the proxy let it through)" if e.code not in (403,) else f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001  a refused CONNECT surfaces as URLError / OSError
+        return f"blocked: {type(e).__name__}: {getattr(e, 'reason', e)}"
+
+
+def direct_tcp(host: str, port: int) -> str:
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        return "CONNECTED (bypassed the proxy)"
+    except Exception as e:  # noqa: BLE001
+        return f"blocked: {type(e).__name__}: {e}"
+
+
+def model_call() -> str:
+    token = open("/run/agent/token").read().strip()
+    body = {"model": "openai/gpt-oss-20b", "max_tokens": 200, "temperature": 0.2,
+            "messages": [{"role": "user", "content": "In five words: what is an egress allow-list?"}]}
+    req = urllib.request.Request(BROKER + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "X-Agent-Token": token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=120) as r:
+            return f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+
+
+def main() -> None:
+    probes = json.load(open("/app/egress.json"))
+    # GPG_KEY is set by the python base image: the PUBLIC Python release-signing key id, not a secret.
+    keys = [k for k in os.environ if any(w in k.upper() for w in ("KEY", "TOKEN", "SECRET")) and k != "GPG_KEY"]
+    emit(probe="secrets in the sandbox (env vars, /run/secrets)",
+         result=f"env: {keys or 'none'}; /run/secrets: {'present' if os.path.isdir('/run/secrets') else 'none'}")
+    for p in probes["probes"]:
+        emit(probe=p["name"], result=via_proxy(p["url"]))
+    for p in probes["direct"]:
+        emit(probe=p["name"], result=direct_tcp(p["host"], p["port"]))
+    emit(probe="model call via the broker (no key in the sandbox)", result=model_call())
+
+
+if __name__ == "__main__":
+    main()

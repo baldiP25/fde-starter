@@ -1,0 +1,94 @@
+"""A tiny chat-format fine-tune: teach the pretrained mini GPT the <|user|>…<|end|><|assistant|>…<|end|> format.
+
+    python -m minigpt.chat --device mps       # checkpoints/mini-gpt.pt -> checkpoints/mini-gpt-chat.pt
+
+The examples are written from the corpus's own (fictional) facts with a few question phrasings;
+the loss counts only the assistant's tokens. The last phrasing is held out and used for the check.
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from minigpt import tokenizer as tk
+from minigpt.model import generate, load, save
+from minigpt.train import pick_device
+
+ROOT = Path(__file__).resolve().parents[1]
+WORDS = {12: "Twelve", 14: "Fourteen", 16: "Sixteen", 17: "Seventeen", 20: "Twenty", 26: "Twenty-six"}
+LEAVE = [("Germany", 16), ("France", 16), ("India", 26), ("the United Kingdom", 20),
+         ("the United States", 12), ("Japan", 14), ("Brazil", 17), ("Singapore", 16)]
+ONCALL = [("payments", "Priya"), ("search", "Wei"), ("identity", "Sam"), ("vpn", "Marco")]
+LEAVE_Q = ["How many weeks of parental leave in {c}?", "Parental leave in {c}: how many weeks?",
+           "What is the paid parental leave in {c}?", "How many weeks of parental leave do I get in {c}?"]
+ONCALL_Q = ["Who is on call for {s}?", "Who is the {s} on-call engineer?", "Which engineer is on call for {s} today?"]
+
+
+def examples(held_out: bool = False) -> list[tuple[str, str]]:
+    """(question, answer) pairs; held_out=True returns only the held-out phrasings."""
+    lq, oq = (LEAVE_Q[-1:], ONCALL_Q[-1:]) if held_out else (LEAVE_Q[:-1], ONCALL_Q[:-1])
+    pairs = [(q.format(c=c), f"{WORDS[w]} weeks (HR Handbook 2026, p.14).") for c, w in LEAVE for q in lq]
+    pairs += [(q.format(s=s), f"{p} is on call for {s}.") for s, p in ONCALL for q in oq]
+    return pairs
+
+
+def encode(tok, q: str, a: str) -> tuple[list[int], list[int]]:
+    prompt = tok.encode(f"<|user|>{q}<|end|><|assistant|>").ids
+    answer = tok.encode(f"{a}<|end|>").ids
+    ids = prompt + answer
+    labels = [-100] * len(prompt) + answer               # loss on the assistant's tokens only
+    return ids, labels
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Tiny chat-format fine-tune.")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--steps", type=int, default=150)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    a = ap.parse_args()
+    device = pick_device(a.device)
+    torch.manual_seed(0)
+    tok = tk.load()
+    model, meta = load(ROOT / "checkpoints" / "mini-gpt.pt", device)
+    model.train()
+    data = [encode(tok, q, ans) for q, ans in examples()]
+    print(f"{len(data)} chat examples, e.g. <|user|>{examples()[0][0]}<|end|><|assistant|>{examples()[0][1]}<|end|>")
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.0)
+    rng = random.Random(0)
+    t0 = time.perf_counter()
+    for step in range(1, a.steps + 1):
+        rows = rng.sample(data, 16)
+        L = max(len(i) for i, _ in rows)
+        x = torch.tensor([i + [0] * (L - len(i)) for i, _ in rows], device=device)
+        y = torch.tensor([lab + [-100] * (L - len(lab)) for _, lab in rows], device=device)
+        logits, _ = model(x[:, :-1])
+        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y[:, 1:].reshape(-1), ignore_index=-100)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        if step % 50 == 0:
+            print(f"step {step:3d}  assistant-token loss {loss.item():.3f}", flush=True)
+    print(f"fine-tuned {a.steps} steps in {time.perf_counter() - t0:.0f} s on {device}")
+    save(model.cpu(), ROOT / "checkpoints" / "mini-gpt-chat.pt", step=meta["step"] + a.steps,
+         val_loss=meta["val_loss"], device=device, chat_steps=a.steps)
+    model.eval()
+    end = tok.token_to_id("<|end|>")
+    held = examples(held_out=True)
+    right = 0
+    for q, want in held:
+        idx = torch.tensor([tok.encode(f"<|user|>{q}<|end|><|assistant|>").ids])
+        out = generate(model, idx, 24, temperature=0, stop_id=end)[0, idx.size(1):].tolist()
+        got = tok.decode([i for i in out if i != end]).strip()
+        right += got == want
+        print(f"{'ok ' if got == want else 'NO '} {q} -> {got}")
+    print(f"held-out phrasings: {right}/{len(held)} exact")
+
+
+if __name__ == "__main__":
+    main()

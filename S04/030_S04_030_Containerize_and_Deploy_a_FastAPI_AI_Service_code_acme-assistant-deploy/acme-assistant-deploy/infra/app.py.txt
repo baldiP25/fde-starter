@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""CDK app: the assistant's AWS infrastructure. Reference -- not run in this course (needs an AWS account).
+
+    cd infra && pip install -r requirements.txt
+    npx aws-cdk@2 synth -c image_digest=sha256:<digest> -c certificate_arn=arn:aws:acm:...
+    npx aws-cdk@2 deploy --all -c image_digest=sha256:<digest> ...       (with an account: not run here)
+
+cdk.json holds placeholders so `cdk synth` works offline; a real deploy passes the real values.
+"""
+import aws_cdk as cdk
+
+from stacks.budgets import BudgetStack
+from stacks.network import NetworkStack
+from stacks.registry import RegistryStack
+from stacks.service import ServiceStack
+
+app = cdk.App()
+digest = app.node.try_get_context("image_digest")          # deploy BY DIGEST, never by a moving tag
+certificate_arn = app.node.try_get_context("certificate_arn")
+
+network = NetworkStack(app, "AcmeAssistantNetwork")
+registry = RegistryStack(app, "AcmeAssistantRegistry")     # CI pushes here before the service exists
+ServiceStack(app, "AcmeAssistantService",
+             vpc=network.vpc, alb_sg=network.alb_sg, api_sg=network.api_sg,
+             repo=registry.repo, image_digest=digest, certificate_arn=certificate_arn)
+BudgetStack(app, "AcmeAssistantBudget")
+cdk.Tags.of(app).add("project", "acme-assistant")   # cost allocation tags (activate them in Billing)
+cdk.Tags.of(app).add("env", "dev")
+cdk.Tags.of(app).add("owner", "fde-team")
+app.synth()

@@ -1,0 +1,44 @@
+"""Start-up checks and graceful shutdown."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from acme_docs.lifecycle import env_file_problem
+from acme_docs.pipeline import Pipeline
+from acme_docs.sinks import JsonlSink
+from acme_docs.sources import LocalFolderSource
+from acme_docs.summarise import FakeSummariser
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_env_must_be_owner_only(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("NVIDIA_API_KEY=x\n")
+    env.chmod(0o640)
+    msg = env_file_problem(env)
+    assert msg is not None and "mode 640" in msg and f"chmod 600 {env}" in msg
+    env.chmod(0o600)
+    assert env_file_problem(env) is None
+    assert env_file_problem(tmp_path / "missing") is None
+
+
+async def test_stop_event_drains_in_flight_and_returns(tmp_path: Path) -> None:
+    (tmp_path / "in" / "hr").mkdir(parents=True)
+    for i in range(40):
+        (tmp_path / "in" / "hr" / f"{i:02d}.md").write_text(f"# doc {i}", encoding="utf-8")
+    stop = asyncio.Event()
+    with JsonlSink(tmp_path / "r.jsonl", mode="w") as sink, JsonlSink(tmp_path / "q.jsonl", mode="w") as q:
+        pipe = Pipeline(LocalFolderSource(tmp_path / "in"), FakeSummariser(latency=0.2), sink, q,
+                        concurrency=4, stop=stop)
+        task = asyncio.create_task(pipe.run())
+        await asyncio.sleep(0.3)                  # some documents are mid-call now
+        stop.set()                                # what the SIGTERM handler does
+        stats = await asyncio.wait_for(task, timeout=2)
+    lines = (tmp_path / "r.jsonl").read_text().splitlines()
+    assert 0 < stats.processed < 40 and len(lines) == stats.processed   # in-flight ones were written
+    assert pipe.in_flight == 0

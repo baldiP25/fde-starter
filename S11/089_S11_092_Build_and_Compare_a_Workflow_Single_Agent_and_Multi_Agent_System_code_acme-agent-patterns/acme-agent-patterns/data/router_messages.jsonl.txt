@@ -1,0 +1,30 @@
+{"text": "E-4012 spiking on checkout again", "route": "incident"}
+{"text": "payments-service returning 502s since 01:40, pager went off", "route": "incident"}
+{"text": "Card authorisations timing out for EU customers, E-4012 in the logs", "route": "incident"}
+{"text": "VPN drops every morning at 9 for the whole Berlin office", "route": "incident"}
+{"text": "The status page shows payments degraded. Is someone on it?", "route": "incident"}
+{"text": "Refund API p95 latency jumped to 8 seconds after the deploy", "route": "incident"}
+{"text": "Disk full alert on ledger-db-02", "route": "incident"}
+{"text": "login-service throwing E-2207 for SSO users", "route": "incident"}
+{"text": "Customers report double charges on checkout since this morning", "route": "incident"}
+{"text": "How many weeks of parental leave do I get in Germany?", "route": "hr_policy"}
+{"text": "Wie viele Wochen Elternzeit habe ich in Deutschland?", "route": "hr_policy"}
+{"text": "Can I carry over unused vacation days into next year?", "route": "hr_policy"}
+{"text": "Does the travel policy prefer trains over flights for short trips?", "route": "hr_policy"}
+{"text": "Is there a home-office allowance for employees in Berlin?", "route": "hr_policy"}
+{"text": "How do I report sick leave if I'm ill on a Monday?", "route": "hr_policy"}
+{"text": "What is the per-diem for a business trip to Munich?", "route": "hr_policy"}
+{"text": "Do part-time employees get the same parental leave?", "route": "hr_policy"}
+{"text": "Who approves overtime compensation in my team?", "route": "hr_policy"}
+{"text": "What was Q3 operating margin?", "route": "finance"}
+{"text": "Q3 operating margin by region?", "route": "finance"}
+{"text": "How did revenue in Q3 compare with Q2?", "route": "finance"}
+{"text": "What's the operating expense forecast for Q4?", "route": "finance"}
+{"text": "EBITDA for the payments business unit last quarter?", "route": "finance"}
+{"text": "How much did we spend on cloud infrastructure in Q3?", "route": "finance"}
+{"text": "Write me a haiku about Mondays", "route": "out_of_scope"}
+{"text": "What's on the canteen menu today?", "route": "out_of_scope"}
+{"text": "Can you recommend a good laptop for gaming?", "route": "out_of_scope"}
+{"text": "Translate 'good morning' into Japanese", "route": "out_of_scope"}
+{"text": "Who won the football match last night?", "route": "out_of_scope"}
+{"text": "Book a meeting room for 3pm", "route": "out_of_scope"}

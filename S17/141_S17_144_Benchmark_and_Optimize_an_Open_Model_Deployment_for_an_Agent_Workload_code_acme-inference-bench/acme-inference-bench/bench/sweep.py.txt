@@ -1,0 +1,124 @@
+"""Concurrency sweep against any OpenAI-compatible base URL (closed loop), written as a CSV + an SVG chart.
+
+  python -m bench.sweep --base-url http://127.0.0.1:8080/v1 --conc 1,2,4,8,16 --out results/sweep.csv
+  python -m bench.sweep --base-url ... --conc 1,4,8 --label parallel=8 --append    # overlay server settings
+
+Per point: n = max(8, 2C) requests (or --n), unique request ids at the top of every prompt (no prefix
+reuse), max_tokens 128. Failed requests and 429s are counted, never hidden. Goodput uses slo.yaml.
+Prints one line per point:   C=<c>  out <tok/s> tok/s  TTFT p50 <s> s  ITL p50 <ms> ms
+Writes results/sweep.csv (+ raw timings in results/sweep.json and the chart in results/sweep.svg).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import json
+import time
+from pathlib import Path
+
+import yaml
+
+from bench import client, metrics, svgplot, workloads
+
+ROOT = Path(__file__).resolve().parents[1]
+COLUMNS = ["label", "concurrency", "requests", "failed", "out_tok_s", "req_s", "ttft_p50", "ttft_p95",
+           "itl_p50", "itl_p95", "e2e_p50", "goodput"]
+
+
+def row(label: str, c: int, s: dict) -> dict:
+    """One CSV row from a metrics.summarize() summary."""
+    g = lambda k, q: round(metrics.get(s, k, q), 4)  # noqa: E731
+    return {"label": label, "concurrency": c, "requests": s["requests"], "failed": s["failed"],
+            "out_tok_s": round(s["output_tok_s"], 2), "req_s": round(s["req_s"], 4),
+            "ttft_p50": g("ttft", "p50"), "ttft_p95": g("ttft", "p95"), "itl_p50": g("itl", "p50"),
+            "itl_p95": g("itl", "p95"), "e2e_p50": g("e2e", "p50"), "goodput": round(s["goodput_req_s"], 4)}
+
+
+def write_csv(path: Path, rows: list[dict], append: bool = False) -> list[dict]:
+    """Write rows; with append=True keep the rows of other labels already in the file. Returns all rows."""
+    old: list[dict] = []
+    if append and path.exists():
+        labels = {r["label"] for r in rows}
+        old = [r for r in csv.DictReader(path.open()) if r["label"] not in labels]
+    allrows = old + rows
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=COLUMNS)
+        w.writeheader()
+        w.writerows(allrows)
+    return allrows
+
+
+def read_csv(path: Path) -> list[dict]:
+    rows = list(csv.DictReader(path.open()))
+    for r in rows:
+        for k in COLUMNS[1:]:
+            r[k] = float(r[k])
+    return rows
+
+
+def chart(rows: list[dict], title: str) -> str:
+    """Throughput (x) vs ITL p50 (y), one line per label, points labelled C=..."""
+    series = {}
+    for r in rows:
+        series.setdefault(r["label"], []).append((float(r["out_tok_s"]), 1000 * float(r["itl_p50"]),
+                                                  f"C={int(float(r['concurrency']))}"))
+    return svgplot.lines(series, title=title, xlabel="output tokens/s (all requests)", ylabel="ITL p50 (ms)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    ap.add_argument("--model", default="default_model")
+    ap.add_argument("--conc", default="1,2,4,8,16")
+    ap.add_argument("--n", type=int, default=None, help="requests per point (default max(8, 2C))")
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--label", default="server")
+    ap.add_argument("--slo", default="laptop")
+    ap.add_argument("--workload-file", default=None, help="e.g. workloads/agent.jsonl; default: chat prompts")
+    ap.add_argument("--append", action="store_true", help="keep other labels already in --out")
+    ap.add_argument("--out", default="results/sweep.csv")
+    ap.add_argument("--title", default="Concurrency sweep · local server")
+    a = ap.parse_args()
+    slo = yaml.safe_load((ROOT / "slo.yaml").read_text())[a.slo]
+    out = ROOT / a.out
+    levels = [int(x) for x in a.conc.split(",")]
+
+    async def go() -> list[dict]:
+        await client.closed_loop(a.base_url, a.model, workloads.make("chat", 2, start=900, max_tokens=16), 2, "warmup")
+        pts, nxt = [], 0
+        for rnd in range(a.rounds):
+            for c in levels:
+                n = a.n or max(8, 2 * c)
+                reqs = workloads.make("chat", n, start=nxt, max_tokens=a.max_tokens)
+                if a.workload_file:
+                    reqs = workloads.from_jsonl(ROOT / a.workload_file, n, start=nxt, max_tokens=a.max_tokens)
+                nxt += n
+                raw, dur = await client.closed_loop(a.base_url, a.model, reqs, c, "sweep")
+                raw_j = [r.to_json() for r in raw]
+                s = metrics.summarize(raw_j, dur, slo)
+                pts.append({"round": rnd, "concurrency": c, "summary": s, "raw": raw_j})
+                print(f"C={c:<3} out {s['output_tok_s']:6.1f} tok/s  TTFT p50 {metrics.get(s, 'ttft'):.2f} s  "
+                      f"ITL p50 {1000 * metrics.get(s, 'itl'):.0f} ms  good {s['good']}/{s['requests']}"
+                      + (f"  failed {s['failed']}" if s["failed"] else ""), flush=True)
+        return pts
+
+    pts = asyncio.run(go())
+    # with several rounds, the CSV keeps the round whose throughput is the median per point
+    rows = []
+    for c in levels:
+        cand = sorted((p for p in pts if p["concurrency"] == c), key=lambda p: p["summary"]["output_tok_s"])
+        rows.append(row(a.label, c, cand[len(cand) // 2]["summary"]))
+    allrows = write_csv(out, rows, a.append)
+    raw_path = out.with_suffix(".json")
+    old = json.loads(raw_path.read_text()) if (a.append and raw_path.exists()) else {}
+    old[a.label] = {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "base_url": a.base_url, "slo": slo, "points": pts}
+    raw_path.write_text(json.dumps(old, indent=1))
+    out.with_suffix(".svg").write_text(chart(allrows, a.title))
+    print(f"wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

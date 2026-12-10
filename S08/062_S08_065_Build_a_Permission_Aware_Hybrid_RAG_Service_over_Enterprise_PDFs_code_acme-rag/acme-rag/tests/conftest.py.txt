@@ -1,0 +1,74 @@
+"""Offline fixtures: an in-memory Qdrant and a fake embedder, so `make test` needs no API key."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+os.environ.setdefault("JWT_SECRET", "pytest-only-secret-0123456789abcdef")
+os.environ["ACME_DEV_TOKENS"] = "0"
+
+import pytest  # noqa: E402
+from qdrant_client import QdrantClient  # noqa: E402
+
+from app.config import ROOT, settings  # noqa: E402
+from app.index.bm25 import tokenize  # noqa: E402
+from app.index.store import Store  # noqa: E402
+from app.ingest.pipeline import ingest_all  # noqa: E402
+
+DIM = 256
+
+
+def fake_vector(text: str) -> list[float]:
+    """Deterministic bag-of-words hashing: similar words -> similar vectors. No network."""
+    v = [0.0] * DIM
+    for tok in tokenize(text):
+        h = int(hashlib.md5(tok.encode()).hexdigest(), 16)
+        v[h % DIM] += 1.0 if (h >> 8) & 1 else -1.0
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v] if any(v) else [1.0 / math.sqrt(DIM)] * DIM
+
+
+class CountingEmbedder:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.texts = 0
+
+    def __call__(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        self.texts += len(texts)
+        return [fake_vector(t) for t in texts]
+
+
+@pytest.fixture(scope="session")
+def corpus() -> Path:
+    if not any(settings.pdf_dir.glob("*.pdf")):
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "make_corpus.py")], check=True)
+    return settings.pdf_dir
+
+
+@pytest.fixture()
+def store() -> Store:
+    return Store(QdrantClient(":memory:"), "test_chunks")
+
+
+@pytest.fixture(scope="session")
+def loaded_store(corpus: Path) -> Store:
+    s = Store(QdrantClient(":memory:"), "test_chunks")
+    ingest_all(corpus, settings.manifest, s, CountingEmbedder(), log=lambda _: None)
+    return s
+
+
+PERMISSION_CHECKS = {"results": 0, "leaks": 0, "queries": 0}
+
+
+def pytest_terminal_summary(terminalreporter) -> None:  # noqa: ANN001 - pytest hook
+    c = PERMISSION_CHECKS
+    if c["queries"]:
+        terminalreporter.write_line(
+            f"permission probes: {c['queries']} user x query x mode searches, "
+            f"{c['results']} results checked, {c['leaks']} leaks")

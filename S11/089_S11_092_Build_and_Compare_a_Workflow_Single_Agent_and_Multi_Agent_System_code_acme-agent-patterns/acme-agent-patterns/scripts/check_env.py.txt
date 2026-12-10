@@ -1,0 +1,45 @@
+"""`make check`: the key is set (shown masked), acme-rag answers, and the model really returns tool_calls.
+
+Never prints the key: only its prefix and the last 4 characters are replaced by stars.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from acme_agents import basic_tools, rag_client  # noqa: E402
+from acme_agents.llm import MODEL, Meter, augmented_call, make_client  # noqa: E402
+
+
+def masked(key: str) -> str:
+    return (key[:6] + "****…****") if key.startswith("nvapi-") else "****"
+
+
+def main() -> int:
+    key = os.environ.get("NVIDIA_API_KEY", "")
+    print(f"NVIDIA_API_KEY: {masked(key) if key else 'MISSING (cp .env.example .env, then set -a; . ./.env; set +a)'}")
+    if not key:
+        return 1
+    print(f"model:          {MODEL}")
+    try:
+        import httpx
+        ok = httpx.get(f"{rag_client.URL}/healthz", timeout=3).json().get("ok")
+        print(f"acme-rag:       {rag_client.URL} healthz ok={ok}")
+    except Exception as e:  # noqa: BLE001
+        print(f"acme-rag:       {rag_client.URL} not reachable ({type(e).__name__}); policy questions need it")
+    meter, t0 = Meter(), time.time()
+    turn = augmented_call(make_client(), [{"role": "user", "content": "Who is on call for payments-service?"}],
+                          tools=[t for t in basic_tools.TOOLS if t["function"]["name"] == "lookup_oncall"], meter=meter)
+    calls = ", ".join(f"{c.name}({c.arguments})" for c in turn.tool_calls) or "none"
+    print(f"tool-call probe: finish_reason={turn.finish_reason}  tool_calls={calls}  "
+          f"tokens {meter.prompt_tokens}+{meter.completion_tokens}  {time.time() - t0:.1f} s")
+    print("tool calling: OK" if turn.tool_calls else "tool calling: NOT returned -- try ACME_MODEL=nvidia/nemotron-3-super-120b-a12b")
+    return 0 if turn.tool_calls else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

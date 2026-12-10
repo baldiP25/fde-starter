@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Rebuild a workspace's repo state from scratch: base repo on main + a linked worktree on the task branch
+with the exported patches applied. This is the reviewer's fresh checkout: nothing is shared with the
+author's working directory.
+
+    python tools/rebuild.py solution /tmp/review-solution
+"""
+
+from __future__ import annotations
+
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gitutil import git, make_base_repo  # noqa: E402
+
+
+@dataclass
+class Rebuilt:
+    repo: Path        # main checkout (stays on main)
+    worktree: Path    # linked worktree on the task branch
+    branch: str
+    base: str
+    head: str
+    meta: dict
+
+
+def read_meta(ws: Path) -> dict:
+    meta = ws / "commits" / "META.toml"
+    if not meta.exists():
+        raise FileNotFoundError(f"{meta} missing: export your commits with tools/export_commits.py")
+    return tomllib.loads(meta.read_text())
+
+
+def rebuild(ws: Path, dest: Path) -> Rebuilt:
+    meta = read_meta(ws)
+    patches = sorted((ws / "commits").glob("*.patch"))
+    if not patches:
+        raise FileNotFoundError(f"no patches in {ws / 'commits'}")
+    repo = dest / "acme-ticket-router"
+    base = make_base_repo(repo)
+    wt = dest / "review-wt"
+    git(repo, "worktree", "add", "-q", "-b", meta["branch"], str(wt), "main")
+    git(wt, "am", "-q", "--committer-date-is-author-date", *map(str, patches))
+    head = git(wt, "rev-parse", "HEAD").strip()
+    return Rebuilt(repo, wt, meta["branch"], base, head, meta)
+
+
+if __name__ == "__main__":
+    r = rebuild(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    print(f"base {r.base[:12]}  head {r.head[:12]}  branch {r.branch}\nworktree {r.worktree}")

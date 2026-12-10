@@ -1,0 +1,60 @@
+"""Offline tests: validation layers, local repair, the single-turn re-ask, idempotent ticket creation."""
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+from acme_prompt_kit.faults import Faults
+from acme_prompt_kit.repair import feedback, local_repair, validate
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+from ticket_sink import TicketSink, idempotency_key, relay  # noqa: E402
+
+PRIYA = "E-4012 spiking on checkout since 09:10, customers can't pay"
+GOOD = {"service": "payments", "error_code": "E-4012", "severity": "SEV-2", "customer_impact": True,
+        "next_action": "fail over to the secondary payment gateway, page payments on-call"}
+
+
+def test_local_repair_strips_fences_and_chatter():
+    raw = "Sure! Here's the JSON:\n```json\n" + json.dumps(GOOD) + "\n```"
+    text, fixes = local_repair(raw)
+    assert json.loads(text) == GOOD and fixes == ["stripped code fence"]
+    v = validate(raw, PRIYA)
+    assert v.layer == "ok" and v.repairs == ["stripped code fence"]
+
+
+def test_each_layer_reports_its_own_errors():
+    assert validate('{"service": "payments", ', PRIYA).layer == "parse"
+    v = validate(json.dumps({**GOOD, "severity": "critical"}), PRIYA)
+    assert v.layer == "schema" and v.errors[0].startswith("severity:")
+    v = validate(json.dumps({**GOOD, "service": "checkout"}), PRIYA)
+    assert v.layer == "rules" and "belongs to 'payments'" in v.errors[0]
+    v = validate(json.dumps({**GOOD, "next_action": "call Priya on +49 30 1234 5678"}), PRIYA)
+    assert v.layer == "policy"
+
+
+def test_reask_quotes_the_errors_and_asks_for_json_only():
+    v = validate(json.dumps({**GOOD, "severity": "critical"}), PRIYA)
+    text = feedback(v, '{"severity": "critical"}')
+    assert "- severity:" in text and text.endswith("Return only the corrected JSON object, with no other text.")
+
+
+def test_simulated_faults_are_deterministic():
+    a, b = Faults(), Faults()
+    assert [a.corrupt((i, 0), "{}")[1] for i in range(30)] == [b.corrupt((i, 0), "{}")[1] for i in range(30)]
+
+
+def test_same_incident_same_key_one_ticket(tmp_path):
+    from acme_prompt_kit.schemas import Incident
+    inc = Incident(**GOOD)
+    t0 = dt.datetime(2026, 10, 5, 9, 10)
+    key = idempotency_key(inc, t0)
+    assert key == idempotency_key(inc, t0 + dt.timedelta(minutes=15))      # same 30-minute window
+    assert key != idempotency_key(inc, t0 + dt.timedelta(days=1))           # next morning: a new incident
+    db = str(tmp_path / "tickets.db")
+    sink = TicketSink(db)
+    body = inc.model_dump_json().encode()
+    first, second = sink.create(body, key), sink.create(body, key)
+    assert first == (201, 1, False) and second == (201, 1, True)            # replayed, not re-created
+    assert sink.create(Incident(**{**GOOD, "severity": "SEV-1"}).model_dump_json().encode(), key)[0] == 422
+    assert relay(db) == 1 and relay(db) == 0

@@ -1,0 +1,105 @@
+"""Run extract_incident 2.0.0 over the 30 golden incident messages and print real repair counts.
+
+python -m acme_prompt_kit.fault_demo --mode json_schema --faults   # + SIMULATED 429s and corrupted replies
+python -m acme_prompt_kit.fault_demo --mode json_schema            # natural run, no injected faults
+python -m acme_prompt_kit.fault_demo --mode prompt                 # ask-nicely mode (Video 4's weakest mode)
+
+Writes runs/<name>.json (every attempt) and prints the summary.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+from .config import ROOT
+from .faults import Faults
+from .render import load_golden
+from .repair import MAX_REASKS, extract_incident
+
+MESSAGES = [{"text": c["message"], "expect": c["expect"]} for c in load_golden("incidents")["cases"]]
+
+
+def outcome(res):
+    first = res.attempts[0]
+    if res.status == "fallback":
+        return "fallback (human triage)"
+    if len(res.attempts) > 1:
+        return f"ok after re-ask ({len(res.attempts) - 1})"
+    return "ok, local repair" if first.get("repairs") else "ok first try"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", default="json_schema", choices=["prompt", "json_schema"])
+    ap.add_argument("--faults", action="store_true")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--name", default=None)
+    a = ap.parse_args()
+    name = a.name or f"{a.mode}{'_faults' if a.faults else ''}"
+    faults = Faults() if a.faults else None
+    started = dt.datetime.now().isoformat(timespec="seconds")
+
+    def run(i):
+        return i, extract_incident(MESSAGES[i]["text"], mode=a.mode, faults=faults, idx=i)
+
+    with ThreadPoolExecutor(a.workers) as ex:
+        results = dict(ex.map(run, range(len(MESSAGES))))
+
+    rows, outcomes, first_layer = [], collections.Counter(), collections.Counter()
+    reasks = reask_ok = calls = transport_retries = ptok = ctok = 0
+    correct = collections.Counter()
+    for i in range(len(MESSAGES)):
+        res, exp = results[i], MESSAGES[i]["expect"]
+        outcomes[outcome(res)] += 1
+        first_layer[res.attempts[0]["layer"]] += 1
+        for k, at in enumerate(res.attempts):
+            calls += at["layer"] != "transport"
+            transport_retries += at.get("transport_retries", 0)
+            ptok += at.get("prompt_tokens", 0)
+            ctok += at.get("completion_tokens", 0)
+            if k > 0:
+                reasks += 1
+                reask_ok += at["layer"] == "ok"
+        if res.incident:
+            for f in ("service", "error_code", "severity", "customer_impact"):
+                correct[f] += getattr(res.incident, f) == exp[f]
+        rows.append({"i": i, "message": MESSAGES[i]["text"], "status": res.status, "outcome": outcome(res),
+                     "incident": res.incident.model_dump() if res.incident else None, "expect": exp,
+                     "attempts": res.attempts})
+
+    ok = sum(1 for r in results.values() if r.incident)
+    failed_first = len(MESSAGES) - first_layer["ok"]
+    rescued = sum(1 for r in results.values() if r.incident and r.attempts[0]["layer"] != "ok")
+    summary = {
+        "name": name, "started": started, "mode": a.mode, "faults": bool(a.faults), "messages": len(MESSAGES),
+        "max_reasks": MAX_REASKS, "model_calls": calls, "transport_retries": transport_retries,
+        "injected": faults.injected if faults else None, "first_try_layer": dict(first_layer),
+        "outcomes": dict(outcomes), "valid_at_end": ok, "failed_first_try": failed_first,
+        "rescued_by_reask": rescued, "reasks": reasks, "reasks_that_validated": reask_ok,
+        "field_correct_among_valid": dict(correct), "prompt_tokens": ptok, "completion_tokens": ctok,
+    }
+    out = ROOT / "runs"
+    out.mkdir(exist_ok=True)
+    (out / f"{name}.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=1, default=str))
+
+    print(f"run {name}  {started}  model=openai/gpt-oss-20b  mode={a.mode}  messages={len(MESSAGES)}"
+          f"  max re-asks={MAX_REASKS}{'  faults=SIMULATED' if a.faults else ''}")
+    if faults:
+        print("  injected (simulated):", ", ".join(f"{k} {v}" for k, v in faults.injected.items()))
+    print("  first try, failing layer:", ", ".join(f"{k} {v}" for k, v in sorted(first_layer.items())))
+    for k in ["ok first try", "ok, local repair", "ok after re-ask (1)", "ok after re-ask (2)", "fallback (human triage)"]:
+        print(f"  {k:26s} {outcomes.get(k, 0):3d}")
+    print(f"  valid at the end           {ok:3d} / {len(MESSAGES)}")
+    print(f"  re-asks {reasks}, of which validated {reask_ok};  rescued {rescued} of {failed_first} first-try failures")
+    print(f"  model calls {calls}, transport retries {transport_retries}, tokens {ptok} in / {ctok} out")
+    print("  correct among valid:", ", ".join(f"{k} {v}/{ok}" for k, v in correct.items()))
+    for r in rows:
+        for at in r["attempts"]:
+            if at["layer"] != "ok":
+                err = (at["errors"] or [""])[0]
+                print(f"   #{r['i']:2d} try {at['n']} {at['layer']:9s} {('[' + at['injected'] + '] ') if at.get('injected') else ''}{err[:110]}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+# route_request
+
+## 1.0.0 (2026-10-04, Section 7 Video 2)
+- Zero-shot router: label definitions plus the on-call boundary rule; "Reply with the label only."
+- temperature 0, reasoning_effort low (the endpoint honours it: 17 vs 63 completion tokens on the probe).
+- Video 2: 96.9% on the 64-message golden set (63/61/62 over 3 runs).

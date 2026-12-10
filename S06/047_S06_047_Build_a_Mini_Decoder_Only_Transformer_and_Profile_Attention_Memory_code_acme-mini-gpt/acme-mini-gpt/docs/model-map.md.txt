@@ -1,0 +1,22 @@
+# Model map: which Transformer family does each part of Acme's assistant use?
+
+Section 6, Video 4. One building block (attention + MLP), three wirings. A production RAG
+assistant usually uses all three.
+
+| Component | Family | Model (example) | Why |
+|---|---|---|---|
+| Embedder | encoder | BGE-M3 | fast, multilingual vectors (Lena asks in German and English) |
+| Reranker | encoder (cross-encoder) | bge-reranker-v2-m3 | reads question and passage together |
+| Generator | decoder | gpt-oss-20b | writes answers, calls tools |
+| Voice notes | encoder-decoder | Whisper-style ASR | audio in, text out |
+
+Notes
+
+- Encoder = bidirectional attention (no causal mask); decoder = causal attention, next-token
+  prediction; encoder-decoder = a bidirectional encoder plus a causal decoder with cross-attention.
+- In this repo the same blocks can be either: `MiniGPT(GPTConfig(causal=True))` is the mini GPT,
+  `causal=False` turns it into a mini encoder (`tests/test_causal_flag.py`).
+- Configs (layers, hidden size, heads) come from each model's official `config.json`; re-check them
+  before you quote them to a customer.
+- The boundaries blur: decoder-based embedders (e.g. NV-Embed, arXiv:2405.17428) exist. Choose by
+  task, latency, cost, licence, context length and deployment target, then measure on Acme's own eval.

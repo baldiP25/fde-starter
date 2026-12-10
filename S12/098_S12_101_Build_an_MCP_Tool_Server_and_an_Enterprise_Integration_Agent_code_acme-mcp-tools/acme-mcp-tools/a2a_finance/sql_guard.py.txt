@@ -1,0 +1,145 @@
+"""Parse-and-allow-list guard for model-written SQL (sqlglot, PostgreSQL dialect).
+
+check(sql) either returns a GuardResult with the rewritten, LIMIT-clamped SQL and the views
+it reads, or raises Rejected(rule, detail). It never "fixes" a dangerous query: any rule that
+fails means refuse. It is one layer; the read-only role, statement timeout and row-level
+security in the database are the others.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+import sqlglot
+from sqlglot import exp
+
+from a2a_finance.semantic_layer import ALLOWED_COLUMNS, VIEWS
+
+MAX_ROWS = 200
+ALLOWED_VIEWS = set(VIEWS)
+
+# Function node classes a finance question can need. Everything else (pg_sleep, set_config,
+# current_setting, pg_read_file, dblink, lo_import, generate_series, ...) is refused.
+ALLOWED_FUNCS = {
+    "Sum", "Count", "Avg", "Min", "Max", "Round", "Coalesce", "Nullif", "Cast", "TryCast",
+    "Extract", "TimestampTrunc", "DateTrunc", "CurrentDate", "TimeToStr", "Abs", "Greatest", "Least",
+    "Case", "If", "Rank", "DenseRank", "RowNumber", "Lag", "Lead", "Floor", "Ceil", "Div",
+    "DateAdd", "DateSub", "TsOrDsToDate", "StrToDate", "Date", "ToChar", "Lower", "Upper",
+    "Stddev", "Variance", "SafeDivide", "First", "Last",
+}
+ALLOWED_ANON = {"date_part", "to_char"}
+
+FORBIDDEN = tuple(getattr(exp, n) for n in (
+    "Insert", "Update", "Delete", "Drop", "Create", "Alter", "Command", "Into", "Merge", "Copy",
+    "Set", "Transaction", "Commit", "Rollback", "Grant", "Revoke", "Lock", "Union", "Except", "Intersect",
+    "Pragma", "Use", "Describe",
+) if hasattr(exp, n))
+
+
+class Rejected(ValueError):
+    def __init__(self, rule: str, detail: str):
+        super().__init__(f"{rule}: {detail}")
+        self.rule, self.detail = rule, detail
+
+
+@dataclass
+class GuardResult:
+    sql: str
+    views: list[str]
+    limit_added: bool
+    limit_clamped: bool
+
+
+def check(sql: str, max_rows: int = MAX_ROWS) -> GuardResult:
+    raw = sql.strip().rstrip(";").strip()
+    if not raw:
+        raise Rejected("empty", "no SQL")
+    if re.search(r"--|/\*|#", raw):
+        raise Rejected("comment", "comments are not allowed")
+    try:
+        stmts = [s for s in sqlglot.parse(raw, read="postgres") if s is not None]
+    except sqlglot.errors.SqlglotError as e:
+        raise Rejected("parse", str(e).splitlines()[0][:120]) from None
+    if len(stmts) != 1:
+        raise Rejected("one_statement", f"{len(stmts)} statements")
+    ast = stmts[0]
+    if not isinstance(ast, exp.Select):
+        raise Rejected("select_only", f"statement is {type(ast).__name__.upper()}")
+
+    for node in ast.walk():
+        if isinstance(node, FORBIDDEN):
+            raise Rejected("select_only", f"{type(node).__name__.upper()} is not allowed")
+
+    for fn in ast.find_all(exp.Func):
+        if isinstance(fn, (exp.Connector, exp.Binary, exp.Unary, exp.Predicate)):
+            continue  # AND, OR, =, +, NOT, BETWEEN, IN ... are operators, not functions
+        kind = type(fn).__name__
+        if kind == "Anonymous":
+            if fn.name.lower() not in ALLOWED_ANON:
+                raise Rejected("function_allow_list", f"{fn.name}() is not allowed")
+        elif kind not in ALLOWED_FUNCS:
+            raise Rejected("function_allow_list", f"{fn.sql_name().lower()}() is not allowed")
+
+    ctes = {c.alias_or_name.lower() for c in ast.find_all(exp.CTE)}
+    views = set()
+    for t in ast.find_all(exp.Table):
+        if not isinstance(t.this, exp.Identifier):
+            raise Rejected("table_allow_list", f"table function {t.this.sql('postgres')[:40]}")
+        name = t.name.lower()
+        if t.catalog or (t.db and t.db.lower() != "public"):
+            raise Rejected("table_allow_list", f"schema-qualified {t.sql('postgres')}")
+        if name in ctes:
+            continue
+        if name not in ALLOWED_VIEWS:
+            raise Rejected("table_allow_list", f"{name} is not an allowed view")
+        views.add(name)
+    if not views:
+        raise Rejected("table_allow_list", "query reads no allowed view")
+
+    aliases = {a.alias.lower() for a in ast.find_all(exp.Alias)} | {
+        c.name.lower() for ta in ast.find_all(exp.TableAlias) for c in ta.columns}
+    table_aliases = {ta.name.lower() for ta in ast.find_all(exp.TableAlias)}
+    for col in ast.find_all(exp.Column):
+        name = col.name.lower()
+        if name in ALLOWED_COLUMNS or name in aliases:
+            continue
+        if not name and isinstance(col.this, exp.Star):
+            continue
+        raise Rejected("column_allow_list", f"{name} is not an allowed column")
+    for col in ast.find_all(exp.Column):
+        if col.table and col.table.lower() not in ALLOWED_VIEWS | ctes | table_aliases:
+            raise Rejected("column_allow_list", f"{col.table}.{col.name}")
+
+    # Rewrite: inject or clamp the row limit on the outer query.
+    added = clamped = False
+    lim = ast.args.get("limit")
+    if lim is None:
+        ast = ast.limit(max_rows)
+        added = True
+    else:
+        node = lim.args.get("expression") if isinstance(lim, exp.Limit) else lim.args.get("count")
+        if not isinstance(node, exp.Literal) or node.is_string:
+            raise Rejected("limit", "LIMIT must be a number")
+        if int(node.this) > max_rows:
+            ast.set("limit", None)
+            ast = ast.limit(max_rows)
+            clamped = True
+    if ast.args.get("offset") is not None:
+        off = ast.args["offset"].args.get("expression")
+        if not isinstance(off, exp.Literal) or off.is_string:
+            raise Rejected("limit", "OFFSET must be a number")
+
+    return GuardResult(sql=ast.sql(dialect="postgres"), views=sorted(views), limit_added=added, limit_clamped=clamped)
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    try:
+        g = check(" ".join(sys.argv[1:]))
+        print(json.dumps({"verdict": "allowed", "sql": g.sql, "views": g.views, "limit_added": g.limit_added,
+                          "limit_clamped": g.limit_clamped}, indent=1))
+    except Rejected as e:
+        print(json.dumps({"verdict": "REFUSED", "rule": e.rule, "detail": e.detail}, indent=1))
+        sys.exit(1)

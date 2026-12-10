@@ -1,0 +1,56 @@
+"""The router: offline tests for the rules and the fail-closed branch, plus the live 30-message run.
+
+    pytest -s tests/test_router.py      # the live test prints accuracy and the confusion matrix
+The live test needs NVIDIA_API_KEY and is skipped without it.
+"""
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from acme_agents.llm import Meter
+from acme_agents.workflows import router
+
+MESSAGES = [json.loads(line) for line in (Path(__file__).resolve().parents[1] / "data" / "router_messages.jsonl").read_text().splitlines()]
+
+
+def test_thirty_labelled_messages():
+    assert len(MESSAGES) == 30
+    assert {m["route"] for m in MESSAGES} == set(router.ROUTES)
+
+
+@pytest.mark.parametrize("msg", ["E-4012 spiking on checkout again", "payments-service returning 502s since 01:40",
+                                 "Disk full alert on ledger-db-02", "The status page shows payments degraded"])
+def test_rules_route_incidents_without_a_model_call(msg):
+    def no_model(*a, **k):
+        raise AssertionError("the model must not be called")
+    assert router.route(msg, llm=no_model) == "incident"
+
+
+@pytest.mark.parametrize("reply,expected", [('{"route": "finance"}', "finance"), ('{"route": "banana"}', "human_queue"),
+                                            ("I think it is HR", "human_queue"), ("", "human_queue")])
+def test_unparseable_or_unknown_route_fails_closed(reply, expected):
+    assert router.route("How did revenue in Q3 compare with Q2?", llm=lambda *a, **k: reply) == expected
+
+
+@pytest.mark.live
+@pytest.mark.skipif(not os.environ.get("NVIDIA_API_KEY"), reason="needs NVIDIA_API_KEY")
+def test_router_on_thirty_messages():
+    meter = Meter()
+    with ThreadPoolExecutor(6) as pool:
+        preds = list(pool.map(lambda m: router.route(m["text"], meter), MESSAGES))
+    cols = router.ROUTES + ["human_queue"]
+    mx = {t: {p: 0 for p in cols} for t in router.ROUTES}
+    for m, p in zip(MESSAGES, preds):
+        mx[m["route"]][p] += 1
+    correct = sum(m["route"] == p for m, p in zip(MESSAGES, preds))
+    print(f"\nrouter: rules, then spec   correct {correct}/30   (LLM calls {meter.calls})")
+    print("truth \\ predicted".ljust(18) + "".join(c.rjust(len(c) + 1) for c in cols))
+    for t in router.ROUTES:
+        print(t.ljust(18) + "".join(str(mx[t][c]).rjust(len(c) + 1) for c in cols))
+    for m, p in zip(MESSAGES, preds):
+        if p != m["route"]:
+            print(f"  miss: {m['text']!r}  {m['route']} -> {p}")
+    assert correct >= 24

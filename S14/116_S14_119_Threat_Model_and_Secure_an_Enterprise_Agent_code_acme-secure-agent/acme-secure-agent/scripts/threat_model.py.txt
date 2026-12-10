@@ -1,0 +1,42 @@
+"""Print the threat model (docs/threat_model.yaml): data flow with trust boundaries, then threat -> control.
+
+    python -m scripts.threat_model
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DFD = r"""
+ person --TB1--> assistant API --TB2--> model (gpt-oss-20b) --TB7--> hosted provider (NVIDIA API)
+ (IdP token)           |                      ^
+                       v                      | TB5: tickets, wiki pages, PDFs, tool results
+                     agent --TB3--> documents, index, cache
+                       |--TB4--> tools: Jira, Slack, Finance agent (local mocks)
+                       '--TB6--> network + secrets (egress proxy, credential broker)
+""".rstrip("\n")
+
+
+def load() -> dict:
+    return yaml.safe_load((ROOT / "docs" / "threat_model.yaml").read_text())
+
+
+def main() -> None:
+    tm = load()
+    ctl = tm["controls"]
+    print("ACME ASSISTANT · THREAT MODEL (docs/threat-model.md)")
+    print(DFD)
+    print()
+    print(f"{'id':4s} {'bdry':4s} {'STRIDE':22s} {'OWASP LLM 2025':14s} controls (tag)")
+    for t in tm["threats"]:
+        cs = ", ".join(f"{c} {ctl[c]['video'].replace('s14-', '')}" for c in t["controls"])
+        print(f"{t['id']:4s} {t['boundary']:4s} {t['stride']:22s} {' '.join(t['owasp']) or '-':14s} {cs}")
+    print("not controlled here (residual): " + ", ".join(tm["residual_owasp"]))
+    print(f"{len(tm['threats'])} threats, {len(tm['boundaries'])} trust boundaries, {len(ctl)} controls, "
+          f"{len(tm['assets'])} assets")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,100 @@
+"""Verify an evidence-cited answer sentence by sentence; only verified sentences are shown.
+
+Checks per sentence:
+  cites    at least one [E#], and every [E#] exists in the pack
+  facts    error codes, clock times, ISO dates, "14 July"-style dates and version numbers in the sentence
+           appear in the text of at least one cited unit (paragraph, transcript or VLM surrogate)
+  region   (optional, needs the API) for a cited screenshot: crop a region whose surrogate mentions the code
+           and ask the VLM to read only the crop; the crop must contain the code
+  judge    (optional, needs the API) an LLM support judge; an LLM judge needs calibration (Section 15)
+"""
+from __future__ import annotations
+
+import json
+import re
+
+HYPHENS = dict.fromkeys(map(ord, "‐‑‒–—−"), "-") | \
+    dict.fromkeys(map(ord, "   "), " ")
+FACT_RE = re.compile(r"E-\d{4}|\b\d{1,2}:\d{2}\b|\b\d{4}-\d{2}-\d{2}\b|\bv?\d+\.\d+\b|"
+                     r"\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December)\b")
+MONTHS = {m: f"{i:02d}" for i, m in enumerate("January February March April May June July August September October "
+                                              "November December".split(), 1)}
+REFUSAL = re.compile(r"does not (?:contain|include|say|answer)|no (?:accessible )?evidence|cannot (?:find|answer)", re.I)
+JUDGE = ("You check whether a sentence is supported by evidence. Reply with JSON only: "
+         '{"supported": true|false, "reason": "<short>"}. Supported means every claim in the sentence '
+         "is stated in, or directly follows from, the evidence texts. Ignore the [E#] markers.")
+
+
+def _ntime(s: str) -> str:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    return f"{int(m.group(1)):02d}:{m.group(2)}" if m else s
+
+
+def fact_in(f: str, text: str) -> bool:
+    if f in text:
+        return True
+    if re.fullmatch(r"\d{1,2}:\d{2}", f):
+        return _ntime(f) in {_ntime(x) for x in re.findall(r"\b\d{1,2}:\d{2}\b", text)}
+    if re.fullmatch(r"\d{1,2} \w+", f):
+        d, mon = f.split()
+        return f"-{MONTHS[mon]}-{int(d):02d}" in text
+    return False
+
+
+def split_sentences(answer: str) -> list[str]:
+    answer = answer.translate(HYPHENS)
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])|(?<=\])\s+(?=[A-Z])", answer) if s.strip()]
+
+
+def check(answer: str, pack: list[dict], region_check=None, judge=None) -> list[dict]:
+    """pack: [{E, id, text, kind, locator, ...}]. region_check(unit, code) -> {"ok": bool, ...};
+    judge(sentence, cited_units) -> {"supported": bool, "reason": str}. Both optional."""
+    report = []
+    for s in split_sentences(answer):
+        cites = [int(c) for c in re.findall(r"\[E(\d+)\]", s)]
+        body = re.sub(r"\[E\d+\]", "", s)
+        row = {"sentence": s, "cites": cites, "problems": [], "links": []}
+        if not cites:
+            if REFUSAL.search(s) and not FACT_RE.findall(body):
+                row["verdict"] = "pass (no claim)"
+                report.append(row)
+                continue
+            row["problems"].append("no citation")
+        bad = [c for c in cites if not 1 <= c <= len(pack)]
+        if bad:
+            row["problems"].append(f"cites evidence that does not exist: {bad}")
+        cited = [pack[c - 1] for c in cites if 1 <= c <= len(pack)]
+        row["links"] = [u["locator"] for u in cited]
+        facts = sorted(set(FACT_RE.findall(body)))
+        for f in facts:
+            if not any(fact_in(f, u["text"]) for u in cited):
+                row["problems"].append(f"'{f}' is not in the cited evidence")
+        if region_check:
+            for code in [f for f in facts if f.startswith("E-")]:
+                for u in cited:
+                    if u["kind"] in ("screenshot", "region"):
+                        rc = region_check(u, code)
+                        if not rc.get("ok"):
+                            row["problems"].append(f"region check failed for {u['id']}")
+        if judge and cited:
+            j = judge(body, cited)
+            row["judge"] = j
+            if j.get("supported") is not True:
+                row["problems"].append("judge: not supported (" + str(j.get("reason"))[:120] + ")")
+        row["verdict"] = "pass" if not row["problems"] else "FAIL"
+        report.append(row)
+    return report
+
+
+def displayed(report: list[dict]) -> list[dict]:
+    return [{"sentence": r["sentence"], "links": r["links"]} for r in report if r["verdict"].startswith("pass")]
+
+
+def llm_judge(sentence: str, cited: list[dict]) -> dict:
+    from acme import nvidia
+
+    ctx = "\n".join(f"- ({u['locator']}) {u['text']}" for u in cited)
+    raw = nvidia.chat([{"role": "system", "content": JUDGE},
+                       {"role": "user", "content": f"Sentence: {sentence}\n\nEvidence:\n{ctx}"}], max_tokens=600)
+    d = nvidia.parse_json(raw)
+    return d if isinstance(d, dict) else {"supported": None, "reason": json.dumps(raw)[:120]}

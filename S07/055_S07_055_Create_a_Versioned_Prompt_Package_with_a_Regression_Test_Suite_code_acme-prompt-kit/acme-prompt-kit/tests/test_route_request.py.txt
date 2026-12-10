@@ -1,0 +1,35 @@
+"""Offline tests for route_request: golden set, few-shot rendering, the label parser."""
+from acme_prompt_kit.labels import LABELS, parse_label
+from acme_prompt_kit.render import load_golden, load_prompt, render
+
+GOLDEN = load_golden("route_request")
+
+
+def test_golden_set_has_64_labelled_messages():
+    cases = GOLDEN["cases"]
+    assert len(cases) == 64 and len({c["id"] for c in cases}) == 64
+    assert {c["label"] for c in cases} == set(LABELS)
+    assert next(c for c in cases if c["id"] == "marco")["label"] == "payments-oncall"
+
+
+def test_few_shot_examples_are_not_in_the_golden_set():
+    examples = {text for text, _ in load_prompt("route_request", "1.1.0")["examples"]}
+    assert examples.isdisjoint(c["message"] for c in GOLDEN["cases"])
+
+
+def test_examples_render_as_earlier_turns():
+    zero = render(load_prompt("route_request", "1.0.0"), message="my mouse died")
+    few = render(load_prompt("route_request", "1.1.0"), message="my mouse died")
+    assert [m["role"] for m in zero] == ["system", "user"]
+    assert len(few) == 2 + 16 and few[1:3] == [
+        {"role": "user", "content": "Is anyone covering the payments pager this weekend? Jonas is away"},
+        {"role": "assistant", "content": "payments-oncall"}]
+    assert few[-1] == {"role": "user", "content": "my mouse died"}
+
+
+def test_parse_label():
+    assert parse_label("hr") == "hr"
+    assert parse_label("`payments-oncall`.") == "payments-oncall"
+    assert parse_label("The label is: finance") == "finance"
+    assert parse_label("hr or it?") == "INVALID"
+    assert parse_label("") == "INVALID"

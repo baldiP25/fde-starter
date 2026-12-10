@@ -1,0 +1,101 @@
+"""Retry policies. NaiveRetry is GIVEN (it is the bug); BudgetedRetry is yours.
+
+Video 5 of Section 15 taught retries per call: retry only what is safe, full jitter, honour Retry-After,
+respect the deadline, and keep retries inside a budget of about 10 % extra load. Here the policy is shared by
+every request that goes to one endpoint, so its budget bounds the load the whole fleet can add.
+
+A policy is asked once per user request (on_request) and once per failed attempt (on_failure).
+All times are SIMULATED seconds.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+RETRYABLE = frozenset({"timeout", "overloaded", "server_error"})
+
+
+@dataclass(frozen=True)
+class Decision:
+    retry: bool
+    delay_s: float = 0.0
+    reason: str = ""
+
+
+class NaiveRetry:
+    """GIVEN, and deliberately bad: retry every failure at once, up to 4 attempts, ignore the deadline,
+    Retry-After and any budget. This is the policy that turns a partial outage into a retry storm."""
+
+    name = "naive"
+
+    def __init__(self, max_attempts: int = 4, rng: random.Random | None = None):
+        self.max_attempts = max_attempts
+
+    def on_request(self) -> None:
+        pass
+
+    def on_failure(self, attempt_no: int, kind: str, now: float, deadline: float,
+                   retry_after_s: float | None = None) -> Decision:
+        if attempt_no >= self.max_attempts:
+            return Decision(False, reason="max attempts")
+        return Decision(True, 0.0, "naive")
+
+
+class BudgetedRetry:
+    """Bounded retries: retryable kinds only, max attempts, full jitter, Retry-After as a minimum wait,
+    no retry that cannot finish before the deadline, and a token-bucket retry budget.
+
+    Retry budget (this lab's own token-bucket rule; the same family as gRPC's retryThrottling with
+    maxTokens/tokenRatio, Finagle's RetryBudget, and the Google SRE book's per-client "retries below 10 % of
+    requests"): the bucket starts full with `max_tokens`; every new user request deposits `ratio` tokens (capped
+    at `max_tokens`); every retry spends one whole token. So over N requests the policy can never add more than
+    max_tokens + ratio * N retries, whatever the provider does. Defaults follow the SRE book: up to three
+    attempts, about 10 % extra load.
+    """
+
+    name = "budgeted"
+
+    def __init__(self, max_attempts: int = 3, base_s: float = 0.25, cap_s: float = 4.0, ratio: float = 0.1,
+                 max_tokens: float = 10.0, rng: random.Random | None = None):
+        self.max_attempts, self.base_s, self.cap_s = max_attempts, base_s, cap_s
+        self.ratio, self.max_tokens = ratio, max_tokens
+        self.tokens = max_tokens
+        self.rng = rng or random.Random(0)
+        self.denied_by_budget = 0
+
+    def on_request(self) -> None:
+        # TODO 5: deposit `ratio` tokens for this new request, never above `max_tokens`.
+        self.tokens = min(self.max_tokens, self.tokens + self.ratio)
+
+    def on_failure(self, attempt_no: int, kind: str, now: float, deadline: float,
+                   retry_after_s: float | None = None) -> Decision:
+        """attempt_no is the number of the attempt that just failed (1 = the first attempt)."""
+        # TODO 6: decide, in this order, and return Decision(False, reason=...) with these exact reasons:
+        #   kind not in RETRYABLE           -> "not retryable"
+        #   attempt_no >= max_attempts      -> "max attempts"
+        #   fewer than 1 token left         -> "retry budget"   (also count self.denied_by_budget += 1)
+        #   delay = full jitter: uniform(0, min(cap_s, base_s * 2 ** (attempt_no - 1))) from self.rng,
+        #           then at least retry_after_s when the provider sent one
+        #   now + delay >= deadline         -> "deadline"
+        # Otherwise spend one token and return Decision(True, delay, "retry").
+        if kind not in RETRYABLE:
+            return Decision(False, reason="not retryable")
+        if attempt_no >= self.max_attempts:
+            return Decision(False, reason="max attempts")
+        # (broken) the retry budget is never checked
+        delay = self.rng.uniform(0.0, min(self.cap_s, self.base_s * 2 ** (attempt_no - 1)))
+        if retry_after_s is not None:
+            delay = max(delay, retry_after_s)
+        if now + delay >= deadline:
+            return Decision(False, reason="deadline")
+        self.tokens -= 1.0
+        return Decision(True, delay, "retry")
+
+
+def make_policy(name: str, seed: int = 0):
+    if name == "naive":
+        return NaiveRetry(rng=random.Random(seed))
+    if name == "budgeted":
+        return BudgetedRetry(rng=random.Random(seed))
+    raise ValueError(f"unknown retry policy {name!r} (naive | budgeted)")

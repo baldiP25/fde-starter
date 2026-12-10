@@ -1,0 +1,54 @@
+"""Role-based access control for the Acme assistant API.
+
+Identity comes only from a token that auth/validate.py accepted. Roles come from the token's
+`roles` claim (the IdP maps directory groups to app roles); their meaning, the permissions,
+comes from policy/roles.yaml, the one place where roles get meaning. Nothing in the request body
+or headers can add a role.
+
+    permissions(claims) -> {"docs:read:hr", ...}
+    allowed(claims, "finance:query") -> bool
+    @app.get(...)  def route(c = Depends(require("finance:query"))): ...     # 401 / 403
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+from fastapi import Depends, Header, HTTPException
+
+from auth import validate
+
+ROLES_FILE = Path(__file__).resolve().parents[1] / "policy" / "roles.yaml"
+
+
+@lru_cache(maxsize=1)
+def policy() -> dict[str, list[str]]:
+    return yaml.safe_load(ROLES_FILE.read_text())["roles"]
+
+
+def permissions(claims: dict) -> set[str]:
+    return {p for role in claims.get("roles", []) for p in policy().get(role, [])}
+
+
+def allowed(claims: dict, permission: str) -> bool:
+    return permission in permissions(claims)
+
+
+def caller(authorization: str = Header(default="")) -> dict:
+    """FastAPI dependency: the verified claims of the bearer token, or 401."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer token")
+    try:
+        return validate.validate(authorization.removeprefix("Bearer "))
+    except validate.Rejected as e:
+        raise HTTPException(401, f"invalid token: {e}") from e
+
+
+def require(permission: str):
+    """FastAPI dependency factory: 401 without a valid token, 403 without the permission."""
+    def check(claims: dict = Depends(caller)) -> dict:
+        if not allowed(claims, permission):
+            raise HTTPException(403, f"{claims.get('preferred_username', claims.get('sub'))} lacks {permission}")
+        return claims
+    return check

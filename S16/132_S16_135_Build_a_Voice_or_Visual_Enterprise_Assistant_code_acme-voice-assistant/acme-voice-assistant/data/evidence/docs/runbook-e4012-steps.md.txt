@@ -1,0 +1,6 @@
+# Runbook E-4012 (card authorization timed out)
+
+1. Check the gateway status page and the card processor latency panel first.
+2. Escalate: if E-4012 is above 5% of authorisations for 5 minutes, page the payments on-call engineer and switch traffic to the backup acquirer with the flag payments.acquirer=backup.
+3. Rollback: if a payments-service deploy went out in the 30 minutes before the spike, roll it back with the deploy tool, and keep the incident open until the error rate stays below 1% for 15 minutes.
+4. Single failures: retry once after 30 seconds with the same idempotency key; never retry without it.

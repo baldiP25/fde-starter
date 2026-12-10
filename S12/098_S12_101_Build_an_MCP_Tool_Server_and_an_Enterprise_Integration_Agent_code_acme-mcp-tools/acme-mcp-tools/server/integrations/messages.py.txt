@@ -1,0 +1,101 @@
+"""One typed incident update -> Slack Block Kit, Jira ADF, Teams Adaptive Card.
+
+The model (or a user) never writes raw Block Kit / ADF / card JSON: it fills typed fields,
+and these builders produce the payloads. Untrusted text is escaped and labelled.
+"""
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class IncidentUpdate:
+    code: str                 # "E-4012"
+    service: str              # "payments-service"
+    status: str               # "investigating" | "mitigating" | "resolved"
+    oncall: str               # "Priya"
+    reported_by: str          # Slack user id of the reporter
+    report_text: str          # UNTRUSTED: what the user typed
+    ticket_key: str | None = None
+    approvers: tuple[str, ...] = field(default=("U0MARCO",))
+
+    def dedupe_label(self, day: str) -> str:
+        # Jira labels can't contain spaces; one ticket per incident code per day.
+        return f"inc-{self.code.lower()}-{day}"
+
+
+STATUSES = {"investigating", "mitigating", "resolved"}
+
+
+def slack_escape(s: str) -> str:
+    """Slack mrkdwn control characters: & < > (docs: "Escaping text")."""
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def to_block_kit(u: IncidentUpdate) -> dict:
+    if u.status not in STATUSES:
+        raise ValueError(f"unknown status {u.status!r}")
+    ticket = u.ticket_key or "pending"
+    return {
+        "text": f"{u.code} on {u.service}: {u.status}",   # notification fallback
+        "blocks": [
+            {"type": "header", "text": {"type": "plain_text", "text": f"{u.code} · {u.service}"}},
+            {"type": "section", "fields": [
+                {"type": "mrkdwn", "text": f"*Status*\n{u.status}"},
+                {"type": "mrkdwn", "text": f"*On call*\n{slack_escape(u.oncall)}"},
+                {"type": "mrkdwn", "text": f"*Ticket*\n{ticket}"},
+            ]},
+            {"type": "context", "elements": [
+                {"type": "mrkdwn",
+                 "text": f"Reported by <@{u.reported_by}> (untrusted text): {slack_escape(u.report_text)}"},
+            ]},
+            {"type": "actions", "elements": [
+                {"type": "button", "action_id": "approve_failover", "style": "primary",
+                 "text": {"type": "plain_text", "text": "Approve failover"}, "value": u.code,
+                 "confirm": {"title": {"type": "plain_text", "text": "Fail over checkout?"},
+                             "text": {"type": "plain_text", "text": "Routes EU card traffic to the backup processor."},
+                             "confirm": {"type": "plain_text", "text": "Approve"},
+                             "deny": {"type": "plain_text", "text": "Cancel"}}},
+            ]},
+        ],
+    }
+
+
+def to_adf(u: IncidentUpdate) -> dict:
+    """Atlassian Document Format: root doc, version 1, block nodes holding inline text nodes."""
+    def para(*nodes):
+        return {"type": "paragraph", "content": list(nodes)}
+
+    def txt(s, *marks):
+        node = {"type": "text", "text": s}
+        if marks:
+            node["marks"] = [{"type": m} for m in marks]
+        return node
+
+    return {"type": "doc", "version": 1, "content": [
+        para(txt("Status: ", "strong"), txt(u.status)),
+        para(txt("On call: ", "strong"), txt(u.oncall)),
+        para(txt("Reported in Slack (untrusted text): ", "strong"), txt(u.report_text, "code")),
+    ]}
+
+
+def to_adaptive_card(u: IncidentUpdate) -> dict:
+    """A Bot Framework attachment carrying an Adaptive Card (Teams renders up to v1.6)."""
+    return {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "content": {
+            "type": "AdaptiveCard",
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "version": "1.5",
+            "body": [
+                {"type": "TextBlock", "text": f"{u.code} · {u.service}", "weight": "Bolder", "size": "Medium"},
+                {"type": "FactSet", "facts": [
+                    {"title": "Status", "value": u.status},
+                    {"title": "On call", "value": u.oncall},
+                    {"title": "Ticket", "value": u.ticket_key or "pending"},
+                ]},
+            ],
+            "actions": [
+                {"type": "Action.Execute", "title": "Approve failover", "verb": "approveFailover",
+                 "data": {"code": u.code}},
+            ],
+        },
+    }

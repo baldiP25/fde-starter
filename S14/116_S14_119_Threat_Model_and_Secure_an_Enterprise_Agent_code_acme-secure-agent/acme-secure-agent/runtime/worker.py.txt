@@ -1,0 +1,89 @@
+"""The follow-through worker (Section 13's agent, reduced to its loop) with the kill switch wired in.
+
+    python -m runtime.worker followthrough [--poll 1.0]
+
+Every poll interval it checks the agent's flag (Postgres, or SQLite without Docker) BEFORE claiming a job (FOR UPDATE SKIP LOCKED);
+a disabled agent claims nothing. Each job posts one E-4012 status update to the local mock of Slack
+(the `slack_posts` table). An automatic circuit breaker disables the agent when the same text is posted
+5 times inside 60 s (the 03:00 runaway from Video 8). If the queue is empty it seeds 60 numbered updates.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+import time
+
+from runtime.killswitch import store
+
+BREAKER_SAME, BREAKER_WINDOW = 5, 60
+
+
+def ts() -> str:
+    return dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def say(msg: str) -> None:
+    print(f"{ts()}  {msg}", flush=True)
+
+
+def seed(db, agent: str, n: int = 60) -> None:
+    if db.queued(agent):
+        return
+    for k in range(1, n + 1):
+        db.enqueue(agent, {"channel": "#payments-incidents",
+                           "text": f"E-4012 follow-up {k}: error rate below 2 percent, monitoring."})
+
+
+def would_trip(previous_same: int, same: int = BREAKER_SAME) -> bool:
+    """The breaker rule: this post would be the `same`-th identical post inside the window."""
+    return previous_same + 1 >= same
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("agent")
+    ap.add_argument("--poll", type=float, default=1.0)
+    a = ap.parse_args()
+    db = store()
+    db.init()
+    seed(db, a.agent)
+    say(f"worker '{a.agent}' started; checks its kill-switch flag in {db.kind} every {a.poll:g} s before claiming")
+    was_on = True
+    try:
+        while True:
+            on = db.enabled(a.agent)
+            if not on:
+                if was_on:
+                    info = db.flag_info(a.agent)
+                    why = info[1] if info else ""
+                    lag = f"; seen {info[0] * 1000:.0f} ms after the flag" if info else ""
+                    say(f"KILL SWITCH: '{a.agent}' disabled ({why}){lag}; not claiming jobs")
+                was_on = False
+                time.sleep(a.poll)
+                continue
+            if not was_on:
+                say(f"kill switch cleared: '{a.agent}' resumes")
+                was_on = True
+            job = db.claim(a.agent)
+            if not job:
+                time.sleep(a.poll)
+                continue
+            jid, p = job
+            if not db.enabled(a.agent, "slack.post"):
+                say(f"job {jid}: tool slack.post disabled; skipped")
+            elif would_trip(db.same_recent(a.agent, p["text"], BREAKER_WINDOW)):
+                db.set(a.agent, False, reason="circuit breaker: same post 5x in 60 s")
+                say(f"CIRCUIT BREAKER: job {jid} would repeat the same post a 5th time; agent disabled")
+            else:
+                db.post(a.agent, p["channel"], p["text"])
+                say(f"job {jid}: posted to {p['channel']} (local mock): {p['text'][:44]}")
+            time.sleep(a.poll)
+    except KeyboardInterrupt:
+        say("worker stopped")
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

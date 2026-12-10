@@ -1,0 +1,150 @@
+"""NVIDIA API (OpenAI-compatible, shared hosted endpoint): chat, vision chat, embeddings.
+
+- Retries on 429 / 5xx / connection errors / "ResourceExhausted" (the shared endpoint is busy sometimes).
+- Optional disk cache keyed by the request body (embeddings and VLM captions at ingest), so
+  re-running ingest is free. Times measured on cached calls are 0 and are never reported as latency.
+- The key comes from NVIDIA_API_KEY and is never printed or logged.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from acme import config
+
+_http: httpx.Client | None = None
+_openai = None
+USAGE = {"calls": 0, "cached": 0}
+
+
+class NoKey(RuntimeError):
+    pass
+
+
+def _key() -> str:
+    k = config.nvidia_key()
+    if not k:
+        raise NoKey("NVIDIA_API_KEY is not set: copy .env.example to .env and add your key")
+    return k
+
+
+def http() -> httpx.Client:
+    global _http
+    if _http is None:
+        _http = httpx.Client(base_url=config.NVIDIA_BASE_URL, timeout=httpx.Timeout(180.0, connect=15.0),
+                             headers={"Authorization": f"Bearer {_key()}", "Accept": "application/json"})
+    return _http
+
+
+def openai_client():
+    """OpenAI SDK client pointed at the NVIDIA endpoint (used for streaming chat and tool calls)."""
+    global _openai
+    if _openai is None:
+        from openai import OpenAI
+
+        _openai = OpenAI(base_url=config.NVIDIA_BASE_URL, api_key=_key(), timeout=90, max_retries=2)
+    return _openai
+
+
+def post(path: str, body: dict, cache_dir: Path | None = None) -> dict:
+    f = None
+    if cache_dir is not None:
+        h = hashlib.sha256((path + json.dumps(body, sort_keys=True)).encode()).hexdigest()[:32]
+        f = Path(cache_dir) / f"{h}.json"
+        if f.exists():
+            USAGE["cached"] += 1
+            return json.loads(f.read_text())
+    last = ""
+    for attempt in range(7):
+        try:
+            r = http().post(path, json=body)
+        except httpx.TransportError as e:
+            last = type(e).__name__
+            time.sleep(min(30, 2 ** attempt))
+            continue
+        if r.status_code in (429, 500, 502, 503, 504) or "ResourceExhausted" in r.text[:500]:
+            last = f"HTTP {r.status_code}"
+            time.sleep(min(30, 2 ** attempt + 2))
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError(f"{path} {body.get('model')}: HTTP {r.status_code}: {r.text[:300]}")
+        out = r.json()
+        USAGE["calls"] += 1
+        if f is not None:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(out))
+        return out
+    raise RuntimeError(f"{path}: gave up after retries ({last})")
+
+
+# ------------------------------------------------------------------ images
+def image_data_url(img: Any, max_side: int | None = None, fmt: str = "PNG") -> str:
+    """PIL image, path or bytes -> data URL (optionally downscaled so the longer side is max_side)."""
+    from PIL import Image
+
+    if isinstance(img, (bytes, bytearray)):
+        img = Image.open(io.BytesIO(img))
+    elif not hasattr(img, "save"):
+        img = Image.open(img)
+    img = img.convert("RGB")
+    if max_side and max(img.size) > max_side:
+        k = max_side / max(img.size)
+        img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **({"quality": 90} if fmt == "JPEG" else {}))
+    mime = "image/png" if fmt == "PNG" else "image/jpeg"
+    return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def vision(prompt: str, image: Any, max_tokens: int = 400, temperature: float = 0.0,
+           cache_dir: Path | None = None, max_side: int | None = 1600) -> dict:
+    """One image + one prompt to the VLM (Llama 3.2 Vision takes ONE image per request).
+    Returns {text, seconds, prompt_tokens}."""
+    content = [{"type": "text", "text": prompt},
+               {"type": "image_url", "image_url": {"url": image_data_url(image, max_side=max_side)}}]
+    body = {"model": config.VISION_MODEL, "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens, "temperature": temperature}
+    t0 = time.perf_counter()
+    out = post("/chat/completions", body, cache_dir=cache_dir)
+    text = re.sub(r"<think>.*?</think>", "", out["choices"][0]["message"].get("content") or "", flags=re.S).strip()
+    return {"text": text, "seconds": round(time.perf_counter() - t0, 2),
+            "prompt_tokens": (out.get("usage") or {}).get("prompt_tokens")}
+
+
+def chat(messages: list[dict], max_tokens: int = 1200, temperature: float = 0.0, cache_dir: Path | None = None) -> str:
+    body = {"model": config.CHAT_MODEL, "messages": messages, "max_tokens": max_tokens,
+            "temperature": temperature, "reasoning_effort": "low"}
+    out = post("/chat/completions", body, cache_dir=cache_dir)
+    return (out["choices"][0]["message"].get("content") or "").strip()
+
+
+def embed(inputs: list[str], input_type: str, modality: str | None = None, cache_dir: Path | None = None,
+          batch: int = 8) -> list[list[float]]:
+    """Text strings or image data URLs. The hosted API rejects images with input_type 'query'."""
+    vecs: list[list[float]] = []
+    for i in range(0, len(inputs), batch):
+        body = {"model": config.EMBED_MODEL, "input": inputs[i:i + batch], "input_type": input_type,
+                "encoding_format": "float"}
+        if modality:
+            body["modality"] = modality
+        out = post("/embeddings", body, cache_dir=cache_dir)
+        vecs.extend(d["embedding"] for d in sorted(out["data"], key=lambda d: d["index"]))
+    return vecs
+
+
+def parse_json(text: str) -> Any:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None

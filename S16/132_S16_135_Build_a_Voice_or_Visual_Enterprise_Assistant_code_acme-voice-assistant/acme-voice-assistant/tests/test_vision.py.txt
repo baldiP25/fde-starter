@@ -1,0 +1,102 @@
+"""Offline tests (no key, no network): the validator's rules, box units, and the frame sampler."""
+from datetime import datetime
+
+import cv2
+import numpy as np
+import pytest
+
+from vision.extract import to_pixels, validate
+from vision.video import cap, read_frames, scene_changes, storyboard, uniform
+
+ARRIVED = datetime(2026, 10, 5, 3, 15)
+GOOD = {"error_code": "E-4012", "region": "EU (Frankfurt)", "timestamp": "2026-10-05 03:12:44 UTC",
+        "visible_message": "Payment failed"}
+
+
+def test_good_record_passes():
+    assert validate(GOOD, "", ARRIVED) == []
+
+
+def test_not_json():
+    assert validate(None) == ["not JSON"]
+
+
+def test_code_format():
+    assert any("bad code format" in p for p in validate({**GOOD, "error_code": "E4012"}))
+
+
+def test_unknown_code():
+    assert any("unknown code: E-9999" in p for p in validate({**GOOD, "error_code": "E-9999"}))
+
+
+def test_code_in_raw_but_null():
+    raw = 'The banner says E-4012 but {"error_code": null}'
+    probs = validate({**GOOD, "error_code": None}, raw)
+    assert any("in the reply but error_code is null" in p for p in probs)
+
+
+def test_year_2020_is_not_tonight():
+    probs = validate({**GOOD, "timestamp": "2020-10-05 03:12:44"}, "", ARRIVED)
+    assert any("not within a day" in p for p in probs)
+
+
+def test_all_null_record_needs_its_own_rule():
+    rec = dict.fromkeys(GOOD)
+    probs = validate(rec, "", ARRIVED)
+    assert "required field error_code is null" in probs and "required field visible_message is null" in probs
+
+
+def test_missing_key():
+    rec = dict(GOOD)
+    del rec["region"]
+    assert "missing key region" in validate(rec)
+
+
+@pytest.mark.parametrize("units,box,want", [
+    ("pixels", [240, 182, 316, 210], (240, 182, 316, 210)),
+    ("fraction", [0.15, 0.182, 0.1975, 0.21], (240, 182, 316, 210)),
+    ("grid1000", [150, 182, 197.5, 210], (240, 182, 316, 210)),
+])
+def test_box_units_are_explicit(units, box, want):
+    assert to_pixels(box, (1600, 1000), units) == want
+
+
+def test_unknown_units_raise():
+    with pytest.raises(ValueError):
+        to_pixels([0, 0, 1, 1], (10, 10), "guess")
+
+
+def _clip(path, fps=10, seconds=6):
+    """A 6-second clip: grey screen; at 2 s a new 'page' (white); at 3.5 s a small typing change; at 4 s an error (red)."""
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (160, 100))
+    for i in range(fps * seconds):
+        t = i / fps
+        f = np.full((100, 160, 3), 90, np.uint8)
+        if t >= 2:
+            f[:] = 235
+        if t >= 3.5:
+            f[45:50, 20:30] = 0          # typing: tiny change, allowed to be missed
+        if t >= 4:
+            f[:, :, :2] = 30             # error page (red in BGR)
+        w.write(f)
+    w.release()
+
+
+def test_scene_changes_on_generated_clip(tmp_path):
+    p = tmp_path / "clip.avi"
+    _clip(p)
+    frames, fps = read_frames(p)
+    assert len(frames) == 60 and fps == pytest.approx(10, abs=0.5)
+    ts = [round(t, 1) for t, _ in scene_changes(frames, fps)]
+    assert ts[0] == 0.0 and 2.0 in ts and 4.0 in ts
+    assert len(uniform(frames, fps, every_s=1.0)) == 6
+
+
+def test_cap_and_storyboard(tmp_path):
+    p = tmp_path / "clip.avi"
+    _clip(p)
+    frames, fps = read_frames(p)
+    s = cap(uniform(frames, fps, 0.5), 4)
+    assert len(s) == 4 and s[0][0] == 0.0
+    board = storyboard(s, cols=2, width=400)
+    assert board.size[0] == 400

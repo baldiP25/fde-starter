@@ -1,0 +1,84 @@
+"""The Finance agent over A2A: public card, 401 without a token, Finance's own policy decides.
+Runs with no API key (the optional summary step is skipped)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+
+import httpx
+import pytest
+
+import dev_tokens
+from conftest import ROOT, free_port
+
+PV = {"A2A-Version": "1.0"}
+
+
+@pytest.fixture(scope="module")
+def a2a(keydir):
+    port = free_port()
+    env = {k: v for k, v in os.environ.items() if k != "NVIDIA_API_KEY"}
+    env.update(ACME_A2A_PORT=str(port), ACME_JWT_PUBLIC_KEY=str(keydir / "dev_public.pem"))
+    p = subprocess.Popen([sys.executable, "-m", "a2a_finance.agent"], cwd=ROOT, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(300):
+        try:
+            httpx.get(base + "/.well-known/agent-card.json", timeout=1)
+            break
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    yield base
+    p.terminate()
+    p.wait(5)
+
+
+def send(base, keydir, user, text):
+    tok = dev_tokens.mint(user, "", aud=base + "/a2a", d=keydir)
+    body = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {
+        "messageId": "m1", "role": "ROLE_USER", "parts": [{"text": text}]}}}
+    return httpx.post(base + "/a2a", json=body, headers={"Authorization": f"Bearer {tok}", **PV}, timeout=30)
+
+
+def test_card_is_public_and_lists_revenue_impact(a2a):
+    card = httpx.get(a2a + "/.well-known/agent-card.json").json()
+    assert "revenue_impact" in [s["id"] for s in card["skills"]]
+    assert card["capabilities"]["streaming"] is True and "bearer" in card["securitySchemes"]
+
+
+def test_no_token_401(a2a):
+    assert httpx.post(a2a + "/a2a", json={}, headers=PV).status_code == 401
+
+
+def test_alice_rejected_without_artifacts(a2a, keydir):
+    task = send(a2a, keydir, "alice", "Revenue impact of E-4012 on 2026-10-03").json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_REJECTED"
+    assert not task.get("artifacts")
+
+
+def _db_up() -> bool:
+    import psycopg
+
+    from db.client import DSN_RO
+    try:
+        psycopg.connect(DSN_RO, connect_timeout=2).close()
+        return True
+    except psycopg.Error:
+        return False
+
+
+@pytest.mark.skipif(not _db_up(), reason="PostgreSQL not running (make db-up db-seed)")
+def test_bob_gets_artifact_from_the_finance_db(a2a, keydir):
+    task = send(a2a, keydir, "bob", "Revenue impact of E-4012 on 2026-10-03").json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    data = task["artifacts"][0]["parts"][0]["data"]
+    assert data["rung"] == "template" and data["views"] == ["v_payment_failures"]
+    assert {r[0]: r[2] for r in data["rows"]} == {"EU": 15092.0, "NA": 3846.0}
+
+
+def test_margin_without_quarter_asks_for_input(a2a, keydir):
+    task = send(a2a, keydir, "bob", "What is our operating margin?").json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"

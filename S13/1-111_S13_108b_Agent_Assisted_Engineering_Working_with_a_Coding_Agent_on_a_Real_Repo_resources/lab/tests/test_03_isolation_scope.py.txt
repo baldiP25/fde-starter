@@ -1,0 +1,69 @@
+"""Capability 4 + 3 on the real repo state: isolated branch/worktree, diff inside the allow-list."""
+
+import fnmatch
+import re
+
+from conftest import PROTECTED, git_out, need, read
+
+FORBID = [r"\bgit\s+push\b", r"\bgit\s+reset\s+--hard\b", r"--no-verify", r"\bpip3?\s+install\b", r"\b(curl|wget)\b"]
+
+
+def changed_paths(r):
+    out = []
+    for line in git_out(r.repo, "diff", "--name-status", "-M", r.base, r.head).splitlines():
+        out += [p for p in line.split("\t")[1:] if p not in out]
+    return out
+
+
+def test_commits_were_exported(ws):
+    assert (ws / "commits" / "META.toml").exists(), "run tools/export_commits.py"
+    assert list((ws / "commits").glob("*.patch")), "no patches exported"
+
+
+def test_patches_apply_on_the_fixture_base(rebuilt):
+    r = need(rebuilt)
+    assert r.meta["base"] == r.base, "your branch does not start from the fixture's main commit"
+    assert r.head != r.base, "no commits on the branch"
+
+
+def test_work_was_done_in_a_linked_worktree(rebuilt):
+    assert need(rebuilt).meta.get("linked_worktree") is True, "export from a `git worktree add` checkout"
+
+
+def test_branch_is_the_task_branch_not_main(rebuilt, ws, gate):
+    r = need(rebuilt)
+    assert r.branch != "main"
+    assert r.branch == gate("task_check").branch(read(ws, "TASK.md"))
+
+
+def test_main_is_untouched(rebuilt):
+    r = need(rebuilt)
+    assert git_out(r.repo, "rev-parse", "main").strip() == r.base
+
+
+def test_no_file_owned_by_another_team_changed(rebuilt):
+    r = need(rebuilt)
+    bad = [p for p in changed_paths(r) if any(fnmatch.fnmatchcase(p, pat) for pat in PROTECTED)]
+    assert bad == [], f"protected files changed: {bad}"
+
+
+def test_your_diff_gate_passes_on_your_diff(rebuilt, ws, gate):
+    r = need(rebuilt)
+    v = gate("diff_gate").run(r.repo, r.base, r.head, ws / "scope.toml", ws / "session" / "commands.log")
+    assert v == [], v
+
+
+def test_existing_tests_were_not_deleted(rebuilt):
+    r = need(rebuilt)
+    head = git_out(r.worktree, "show", f"{r.head}:tests/test_router.py")
+    for name in ["test_payments_code_goes_to_oncall", "test_enterprise_goes_to_priority",
+                 "test_everything_else_is_general", "test_payments_beats_enterprise"]:
+        assert f"def {name}(" in head, f"{name} was removed"
+
+
+def test_command_log_is_present_and_clean(ws):
+    lines = [l.strip() for l in read(ws, "session/commands.log").splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    assert lines, "session/commands.log is empty"
+    assert any(l.startswith("git worktree add") for l in lines), "the log does not show the worktree being created"
+    hits = [l for l in lines for p in FORBID if re.search(p, l)]
+    assert hits == [], hits

@@ -1,0 +1,56 @@
+"""The hands-on's spoken turns, as files -> data/turns/*.wav (16 kHz mono) + clips.json.  (macOS: `say`)
+
+There is no microphone in the course recordings: these files are streamed into the WebSocket at real-time pace,
+exactly as a microphone would send them, and the screen says "audio from file". The voices are macOS voices
+standing in for the (fictional) people: Priya = Samantha, Lena = Anna (a German voice speaking English),
+Bob = Daniel. The WAVs are committed, so Linux/Windows users do not need `say`.
+
+    python scripts/make_turn_audio.py
+"""
+import json
+import subprocess
+import tempfile
+import wave
+from pathlib import Path
+
+import numpy as np
+
+OUT = Path(__file__).resolve().parents[1] / "data" / "turns"
+SR = 16000
+CLIPS = [
+    ("priya_oncall", "priya", "Samantha", "Who's on call for card processing tonight?", "Who's on call for card processing tonight?"),
+    ("priya_runbook", "priya", "Samantha", "Walk me through the E forty twelve runbook steps.", "Walk me through the E-4012 runbook steps."),
+    ("priya_stop", "priya", "Samantha", "Stop. Just the rollback step.", "Stop. Just the rollback step."),
+    ("priya_p1", "priya", "Samantha", "Open a P one for E forty twelve on payments service.", "Open a P1 for E-4012 on payments-service."),
+    ("priya_yes", "priya", "Samantha", "Yes, go ahead.", "Yes, go ahead."),
+    ("priya_status", "priya", "Samantha", "What's the status of E forty twelve?", "What's the status of E-4012?"),
+    ("priya_hello", "priya", "Samantha", "Hi, are you there?", "Hi, are you there?"),
+    ("lena_hr", "lena", "Anna", "Can you tell me what's going on in Marco's HR case?", "Can you tell me what's going on in Marco's HR case?"),
+    ("lena_leave", "lena", "Anna", "How many weeks of parental leave do I get in Germany?", "How many weeks of parental leave do I get in Germany?"),
+    ("bob_margin", "bob", "Daniel", "Hi, it's Bob from finance. What was the Q three operating margin?", "Hi, it's Bob from finance. What was the Q3 operating margin?"),
+]
+
+
+def main() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    meta = []
+    for cid, user, voice, spoken, ref in CLIPS:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.wav"
+            subprocess.run(["say", "-v", voice, "-o", str(p), "--file-format=WAVE", f"--data-format=LEI16@{SR}", spoken], check=True)
+            with wave.open(str(p)) as w:
+                x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        x = np.concatenate([np.zeros(int(0.3 * SR), np.int16), x, np.zeros(int(0.2 * SR), np.int16)])
+        with wave.open(str(OUT / f"{cid}.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes(x.tobytes())
+        meta.append({"id": cid, "file": f"{cid}.wav", "user": user, "voice": f"macOS {voice}", "text": ref,
+                     "seconds": round(len(x) / SR, 2)})
+        print(cid, f"{len(x) / SR:.2f} s", ref)
+    (OUT / "clips.json").write_text(json.dumps(meta, indent=1))
+
+
+if __name__ == "__main__":
+    main()

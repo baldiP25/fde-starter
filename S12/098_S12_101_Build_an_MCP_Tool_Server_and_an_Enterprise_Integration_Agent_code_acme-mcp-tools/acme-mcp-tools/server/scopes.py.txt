@@ -1,0 +1,46 @@
+"""Per-tool scopes, enforced after authentication and before the tool runs.
+
+The 2026-07-28 Streamable HTTP transport mirrors the method and target in the `Mcp-Method` /
+`Mcp-Name` headers, and the SDK rejects a request whose headers don't match its body
+(HTTP 400, JSON-RPC -32020). So this ASGI wrapper can decide from the headers alone, without
+re-parsing the body. A tools/call without the tool's scopes gets HTTP 403 insufficient_scope.
+"""
+
+from __future__ import annotations
+
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+
+from server.audit import log_event
+from server.auth import PRM_URL
+
+TOOL_SCOPES: dict[str, set[str]] = {
+    "find_oncall": {"incidents:read"},
+    "get_processor_status": {"incidents:read"},
+    "create_or_update_ticket": {"tickets:write"},
+    "post_incident_update": {"incidents:write"},
+}
+
+
+class ToolScopes:
+    """Runs after authentication: a tools/call needs that tool's scopes, else 403 insufficient_scope."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        user = scope.get("user")
+        h = Headers(scope=scope)
+        if scope["type"] == "http" and hasattr(user, "scopes") and h.get("mcp-method") == "tools/call":
+            tool = h.get("mcp-name", "")
+            missing = sorted(TOOL_SCOPES.get(tool, set()) - set(user.scopes))
+            if missing:
+                log_event({"event": "scope_denied", "who": user.access_token.subject, "tool": tool, "missing": missing})
+                resp = JSONResponse(
+                    {"error": "insufficient_scope", "error_description": f"{tool} requires {' '.join(missing)}"},
+                    status_code=403,
+                    headers={"WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{" ".join(missing)}", '
+                                                 f'resource_metadata="{PRM_URL}"'},
+                )
+                return await resp(scope, receive, send)
+        await self.app(scope, receive, send)

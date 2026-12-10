@@ -1,0 +1,123 @@
+"""LOCAL MOCK of the Jira Cloud REST API v3 (not Jira). Subset:
+
+  POST /rest/api/3/issue                 create; description must be an ADF doc -> 201 {id, key, self}
+  POST /rest/api/3/issue/{key}/comment   add a comment (ADF body) -> 201
+  GET|POST /rest/api/3/search/jql        enhanced JQL search; tiny JQL subset; token paging fields
+  GET|POST /rest/api/3/search            410 Gone (Atlassian removed it; use /search/jql)
+
+Auth: Basic base64(email:api_token) with a dev-only fake token. Not implemented: OAuth 2.0
+(3LO), real JQL, permissions, workflows/transitions, webhooks, rate limits.
+"""
+import base64
+import json
+import re
+import threading
+
+from server.integrations.httpkit import JSONHandler
+
+USERS = {"acme-bot@example.com": "mock-api-token-not-real"}
+PROJECTS = {"OPS"}
+ISSUE_TYPES = {"Incident", "Task", "Bug"}
+
+
+def is_adf(doc) -> bool:
+    return isinstance(doc, dict) and doc.get("type") == "doc" and doc.get("version") == 1 \
+        and isinstance(doc.get("content"), list)
+
+
+# project = OPS AND labels = "x" [AND statusCategory != Done]
+JQL = re.compile(r'^project\s*=\s*(\w+)\s+AND\s+labels\s*=\s*"([^"\s]+)"(\s+AND\s+statusCategory\s*!=\s*Done)?$')
+
+
+class JiraAPI(JSONHandler):
+    def _authed(self) -> bool:
+        h = self.headers.get("Authorization") or ""
+        if not h.startswith("Basic "):
+            return False
+        try:
+            email, _, token = base64.b64decode(h[6:]).decode().partition(":")
+        except Exception:
+            return False
+        return USERS.get(email) == token
+
+    def _route(self, method):
+        if not self._authed():
+            return self.send_json(401, {"errorMessages": ["Client must be authenticated to access this resource."]})
+        body = self.raw_body() if method == "POST" else b""
+        path = self.path.split("?")[0]
+        if path in ("/rest/api/3/search", "/rest/api/2/search"):
+            return self.send_json(410, {"errorMessages": ["(mock) This endpoint was removed. Use /rest/api/3/search/jql."]})
+        if path == "/rest/api/3/search/jql":
+            if method == "POST":
+                q = json.loads(body or b"{}")
+            else:
+                from urllib.parse import parse_qs, urlsplit
+                q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            return self._search(q)
+        if path == "/rest/api/3/issue" and method == "POST":
+            return self._create(json.loads(body or b"{}"))
+        m = re.fullmatch(r"/rest/api/3/issue/([A-Z]+-\d+)/comment", path)
+        if m and method == "POST":
+            return self._comment(m.group(1), json.loads(body or b"{}"))
+        self.send_json(404, {"errorMessages": ["(mock) not implemented"]})
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _create(self, req):
+        f = req.get("fields", {})
+        errors = {}
+        if f.get("project", {}).get("key") not in PROJECTS:
+            errors["project"] = "valid project is required"
+        if f.get("issuetype", {}).get("name") not in ISSUE_TYPES:
+            errors["issuetype"] = "valid issue type is required"
+        if not isinstance(f.get("summary"), str) or not f["summary"].strip() or len(f["summary"]) > 255:
+            errors["summary"] = "summary is required (max 255 characters)"
+        if "description" in f and not is_adf(f["description"]):
+            errors["description"] = "(mock) description must be an Atlassian Document Format doc"
+        for lab in f.get("labels", []):
+            if " " in lab:
+                errors["labels"] = "(mock) labels cannot contain spaces"
+        if errors:
+            return self.send_json(400, {"errorMessages": [], "errors": errors})
+        srv = self.server
+        with srv.lock:
+            srv.next_id += 1
+            n = len(srv.issues) + 1
+            key, iid = f"{f['project']['key']}-{n}", str(srv.next_id)
+            srv.issues[key] = {"id": iid, "key": key, "fields": {**f, "status": {"name": "Open", "statusCategory": {"key": "new"}}},
+                               "comments": []}
+        base = f"http://{self.headers.get('Host')}"
+        self.send_json(201, {"id": iid, "key": key, "self": f"{base}/rest/api/3/issue/{iid}"})
+
+    def _comment(self, key, req):
+        srv = self.server
+        if key not in srv.issues:
+            return self.send_json(404, {"errorMessages": ["Issue does not exist or you do not have permission to see it."]})
+        if not is_adf(req.get("body")):
+            return self.send_json(400, {"errorMessages": [], "errors": {"comment": "(mock) body must be ADF"}})
+        with srv.lock:
+            c = {"id": str(10000 + sum(len(i["comments"]) for i in srv.issues.values()) + 1), "body": req["body"]}
+            srv.issues[key]["comments"].append(c)
+        self.send_json(201, c)
+
+    def _search(self, q):
+        m = JQL.match((q.get("jql") or "").strip())
+        if not m:
+            return self.send_json(400, {"errorMessages": ["(mock) only: project = X AND labels = \"y\" [AND statusCategory != Done]"]})
+        proj, label, open_only = m.group(1), m.group(2), bool(m.group(3))
+        hits = [i for i in self.server.issues.values()
+                if i["key"].startswith(proj + "-") and label in i["fields"].get("labels", [])
+                and (not open_only or i["fields"]["status"]["statusCategory"]["key"] != "done")]
+        fields = q.get("fields") or ["id"]
+        if isinstance(fields, str):
+            fields = fields.split(",")
+        out = [{"id": i["id"], "key": i["key"], "fields": {k: i["fields"].get(k) for k in fields if k != "id"}} for i in hits]
+        self.send_json(200, {"issues": out, "isLast": True})
+
+
+def make_state():
+    return {"lock": threading.Lock(), "issues": {}, "next_id": 10000}

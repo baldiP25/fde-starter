@@ -1,0 +1,92 @@
+# Quiz: Release-Safety Drill · Section 15 · Video 8b
+
+Choose one answer per question. Video S15 8b and its lab (lab/). Terminal excerpts in questions 1, 3 and 5 are copied from real runs of the lab simulation (casts/05-storm.json, casts/04-falsealarm.json, and a run of the broken-costs workspace on 2026-11-03). All drill times are SIMULATED; prices are illustrative.
+
+## 1. (output-interpretation)
+
+Your release drill prints (excerpt, simulated clock):
+
+```
+[sim 25:00] FAULT         v2 endpoint: 50% of attempts hang (until 35:00)
+[sim 25:30] HALT          rule=amplification: 350 attempts / 155 requests = 2.26x > 1.5x
+[sim 25:30] ROLLBACK      flag assistant-version -> 0% (v1 for everyone), shadow off
+  v2:   74 requests   269 attempts (3.64x)   63 bad
+```
+
+The team retries every failure immediately, up to 4 attempts. Before the next release attempt, what should you change first (besides fixing v2's endpoint)?
+
+- **A.** Raise max_amplification to 4x so a few retries never halt a canary again.
+- **B.** Shrink the canary to 1 % so a storm can only hurt 1 % of users.
+- **C.** Put retries on a budget: retry only retryable kinds, with full jitter, Retry-After and the deadline, and spend from a token bucket so retries stay near 10 % of requests.
+- **D.** Add a fifth attempt, so that more v2 requests eventually succeed and the canary looks healthier.
+
+## 2. (scenario)
+
+In the shadow phase, the candidate answered 1,166 copied requests: candidate ok 99.0 %, while the control's user-visible good rate over the same pairs is 99.9 % and the SLO is 99.5 %. Shadow copies are single attempts and are never retried. A colleague wants to block the release because 99.0 % < 99.5 %. What is the best response?
+
+- **A.** Don't compare a single-attempt rate with a retried, user-visible SLO: gate the shadow on a single-attempt threshold (the lab uses 98 %), then let the canary judge real user impact.
+- **B.** Agree and block: if the candidate misses the SLO in shadow, it will miss it in production.
+- **C.** Retry each shadow copy up to 4 times so the numbers are comparable.
+- **D.** Skip the comparison: user impact was 0, so shadow results never block a release.
+
+## 3. (output-interpretation)
+
+You test your canary rule on 100 seeds where v2 is identical to v1 (no fault). The baseline bad rate is 0.22 %, the 5 % step sees about 150 canary requests per window, and the rule is checked every 30 s (about 60 looks per release):
+
+```
+100 seeds (1..100) per experiment · alpha 0.01 · min_bad_events 0 · retry=budgeted · all SIMULATED
+A/A: candidate == control, no fault
+  false alarms: 22/100 = 22% (95% CI 15%-31%) · halt:worse_than_control 22 promoted 43 still-ramping 35
+```
+
+Which change addresses the actual causes?
+
+- **A.** Raise alpha to 0.05 to give the test more power.
+- **B.** Drop the statistical comparison and keep only the burn guard (3 %).
+- **C.** Keep the rule; 22 % false alarms is the price of a safe release process.
+- **D.** Require at least 5 bad canary requests before the z-test may halt (its normal approximation is invalid with fewer), set alpha to 0.001 per look for about 60 looks, and re-measure over 100 seeds.
+
+## 4. (scenario)
+
+At 25:30 (simulated) the canary halted and the flag rolled back to 0 %. At 26:00 the recovery check prints: `not yet  no_amplification: 1.18x (<= 1.1x)`. The incident commander wants to close the incident because "everyone is on v1 now". What do you do?
+
+- **A.** Close it: the flag is at 0 %, so new requests go to v1 and the incident is over.
+- **B.** Keep it open: requests that started before the rollback are still retrying. Wait until all six recovery checks pass (flag off, v2 drained, control meets the SLO, no amplification, ledger reconciled, caps respected), then close and record the time to recover.
+- **C.** Roll back v1 as well, because the amplification is now visible on the control.
+- **D.** Remove the amplification check from recovery; it is noisy right after a rollback.
+
+## 5. (output-interpretation)
+
+Bob's finance team compares the per-tenant ledger with the provider's invoice for the same simulated 40 minutes:
+
+```
+account          requests attempts att/req retries     EUR
+finance-batch       6,539    6,539   1.000       0    6.40
+hr-assistant        9,404    9,404   1.000       0    3.15
+ledger EUR 13.6861 vs provider invoice EUR 13.7534 -> MISMATCH · over cap: none
+```
+
+What is the most likely explanation?
+
+- **A.** Shadow costs should have been split across the tenants, which would close the gap.
+- **B.** Floating-point rounding in the price calculation.
+- **C.** The ledger does not charge retry attempts (retries 0, 1.000 attempts per request), so billed retries and timeouts are missing; that also means the budget guard under-counts spend.
+- **D.** The provider is over-billing; the ledger is the source of truth.
+
+## 6. (scenario)
+
+it-incident has budget left for exactly 5 more attempts in this window, and 8 attempts are about to start at the same moment (none has finished yet). Your guard reserves each attempt's worst-case cost at admission and settles the real cost when it finishes. What happens?
+
+- **A.** 5 attempts are admitted and 3 are denied; recorded spend can never cross the cap, even with attempts in flight.
+- **B.** All 8 are admitted, because no cost has been recorded yet; the cap is exceeded by 3 attempts, which is acceptable.
+- **C.** None are admitted, because the tenant is above its soft limit.
+- **D.** It depends on the retry jitter, which decides the order of admission.
+
+## 7. (scenario)
+
+A new prompt raises the bad-request rate from 0.22 % to 1.0 %. The canary runs at 5 % of 10 requests per second and judges a 300-second window, with alpha 0.001 and 80 % power. The lab's thresholds command reports that the 5 % step can only catch bad rates of about 2.45 % or more, and the 25 % step about 1.05 % or more. What should you expect?
+
+- **A.** The burn guard halts within 30 simulated seconds, because 1.0 % is twice the error budget.
+- **B.** The 5 % step will probably not detect it; the 25 % step is borderline. Small regressions like this one belong to the offline release gate (Video 8) or need a larger step or a longer window.
+- **C.** The amplification guard halts it, because the new prompt makes more retries.
+- **D.** Any increase is significant with 150 requests, so the canary halts at the first check.

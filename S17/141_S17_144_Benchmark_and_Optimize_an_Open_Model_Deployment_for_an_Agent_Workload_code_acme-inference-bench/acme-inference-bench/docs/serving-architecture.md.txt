@@ -1,0 +1,31 @@
+# Acme serving architecture (Section 17, Video 6)
+
+## What Acme runs today
+
+One **aggregated** pool: every replica does both prefill and decode for its requests.
+
+- **Prefix caching** for the shared agent prefix (system prompt, policy notes, 14 tool schemas: about 2,400 tokens). Stable text first, per-call text last (`bench/prefix_cache.py`).
+- **Chunked prefill**, so a long prompt cannot freeze the token streams of everyone else (Video 3).
+- **KV-aware routing** across replicas: send a call to the replica that already holds its prefix, unless that replica is overloaded (Video 6; Dynamo's router weighs prefill blocks against decode load).
+
+## When Acme would revisit disaggregation
+
+Separate prefill and decode pools pay off only when the single pool cannot meet the SLO. Revisit when **any** of these holds. The thresholds are ILLUSTRATIVE and get replaced by measurements (Video 9's `reports/bench.md`):
+
+| Trigger | Illustrative threshold | Measured by |
+|---|---|---|
+| TTFT p90 misses the SLO at target load, after tuning the single pool | TTFT p90 > SLO (`slo.yaml`) | `bench/sweep.py`, `bench/run.py` |
+| ITL p90 spikes while long prefills run | ITL p90 > 2 x ITL p50 under mixed traffic | `bench/sweep.py` with a long-prompt mix |
+| Long prompts are a large share of traffic | prompts > 8k tokens are > 20% of calls | `make workload` token statistics |
+| Moving the KV cache is cheap compared with the budget | KV transfer < 10% of the TTFT budget | `python -m calc.kv --transfer-gbps ...` |
+
+Example (arithmetic, not a measurement): Qwen2.5-72B, a 12,000-token RAG prompt is 3.932 GB of KV; at 50 GB/s that is 78.6 ms, at 12.5 GB/s 314.6 ms (`python -m calc.kv --config calc/configs/Qwen2.5-72B-Instruct.config.json --prefix 12000 --transfer-gbps 50,12.5,400`).
+
+## Sources
+
+- Zhong et al., "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving", OSDI 2024, arXiv:2401.09670.
+- Patel et al., "Splitwise: Efficient generative LLM inference using phase splitting", ISCA 2024, arXiv:2311.18677.
+- Qin et al., "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving", arXiv:2407.00079 (2024).
+- NVIDIA Dynamo documentation (disaggregated serving, KV-aware router, NIXL): docs.nvidia.com/dynamo.
+
+Nothing in this file was run on a GPU; disaggregated serving is theory in this course (no NVIDIA GPU on the course machine).

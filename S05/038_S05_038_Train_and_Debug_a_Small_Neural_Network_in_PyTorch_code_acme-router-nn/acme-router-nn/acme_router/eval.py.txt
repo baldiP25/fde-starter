@@ -1,0 +1,67 @@
+"""Evaluate models/router.pt on the TEST split it was trained against (touch it once, report it).
+
+    python -m acme_router.eval      # per-class precision/recall/F1, confusion matrix,
+                                    # reports/confusion_matrix.png and reports/test_metrics.json
+"""
+import json
+import sys
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+from acme_router.data import TicketDataset, load_split, load_tickets, rows_of
+from acme_router.features import LABELS
+from acme_router.predict import MODEL_PATH, model_kwargs
+from acme_router.model import RouterMLP
+from acme_router.train import evaluate
+
+
+def plot_confusion(cm, path="reports/confusion_matrix.png"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(5.2, 4.4))
+    ax.imshow(cm, cmap="Blues")
+    for i in range(len(LABELS)):
+        for j in range(len(LABELS)):
+            ax.text(j, i, int(cm[i][j]), ha="center", va="center", color="black" if cm[i][j] < cm.max() / 2 else "white")
+    ax.set(xticks=range(len(LABELS)), yticks=range(len(LABELS)), xticklabels=LABELS, yticklabels=LABELS,
+           xlabel="predicted", ylabel="true", title="test confusion matrix")
+    plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def main(path: str = MODEL_PATH) -> dict:
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    model = RouterMLP(**model_kwargs(ck["config"]))
+    model.load_state_dict(ck["model"])
+    split = ck["config"]["split"]
+    df = load_tickets()
+    _, _, te = load_split(split)
+    loader = DataLoader(TicketDataset(rows_of(df, te), ck["keep"]), batch_size=256)
+    m = evaluate(model, loader, torch.device("cpu"))
+    cm = m["cm"]
+    print(f"test split ({split}): {int(cm.sum())} messages · model from epoch {ck['epoch']} "
+          f"(val macro-F1 {ck['val_macro_f1']:.3f})")
+    print(f"accuracy {m['acc']:.3f}   macro-F1 {m['macro_f1']:.3f}")
+    print(f"{'':16}{'precision':>10}{'recall':>8}{'f1':>7}{'support':>9}")
+    for i, c in enumerate(LABELS):
+        print(f"{c:16}{m['precision'][i]:10.3f}{m['recall'][i]:8.3f}{m['f1'][i]:7.3f}{int(cm[i].sum()):9d}")
+    print("confusion matrix (rows = true, columns = predicted)")
+    print(" " * 16 + "".join(f"{c[:8]:>9}" for c in LABELS))
+    for i, c in enumerate(LABELS):
+        print(f"{c:16}" + "".join(f"{int(v):9d}" for v in cm[i]))
+    Path("reports").mkdir(exist_ok=True)
+    plot_confusion(cm.numpy())
+    out = {k: m[k] for k in ("acc", "macro_f1", "precision", "recall", "f1")}
+    Path("reports/test_metrics.json").write_text(json.dumps({**out, "labels": LABELS, "split": split,
+                                                             "confusion": cm.tolist()}, indent=1))
+    return out
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

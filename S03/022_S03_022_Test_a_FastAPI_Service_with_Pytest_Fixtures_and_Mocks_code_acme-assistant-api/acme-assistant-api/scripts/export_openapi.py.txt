@@ -1,0 +1,15 @@
+"""Write openapi.v1.json, the committed /v1 contract. Run it ONLY when you change /v1 on purpose.
+
+    python scripts/export_openapi.py
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.contract import SNAPSHOT, dumps, v1_spec  # noqa: E402
+from app.main import app  # noqa: E402
+
+SNAPSHOT.write_text(dumps(v1_spec(app)))
+print(f"wrote {SNAPSHOT.name}: {len(v1_spec(app)['paths'])} /v1 paths")

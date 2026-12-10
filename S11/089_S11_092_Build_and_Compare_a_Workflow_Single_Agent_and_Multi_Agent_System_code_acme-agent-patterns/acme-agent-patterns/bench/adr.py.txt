@@ -1,0 +1,56 @@
+"""`make adr`: write the measured bench into docs/adr/0001-agent-architecture.md (between the bench markers).
+
+Per task family, the "pick" is the architecture with the most successes; ties go to the one with fewer
+tokens per task. Then the ADR's own test from Video 9: does the team match the single agent's accuracy
+at no more than 1.2x its tokens? The numbers decide; read them before you accept the pick.
+"""
+from __future__ import annotations
+
+import json
+import re
+import statistics
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ADR = ROOT / "docs" / "adr" / "0001-agent-architecture.md"
+FAMILIES = ["incident", "policy", "finance", "multi-part", "out-of-scope"]
+
+
+def main() -> None:
+    b = json.loads((ROOT / "reports" / "bench.json").read_text())
+    rows, ov = b["rows"], b["scorecard"]["overall"]
+    archs = [a for a in ("workflow", "agent", "multi") if a in ov]
+    lines = [f"Measured on {b['date']} with `make bench` ({len(rows)} runs, `{b['model']}`; full report: "
+             "`reports/compare.md`). Per family: successes, mean tokens per task.", "",
+             "| family | " + " | ".join(archs) + " | pick |", "|---|" + "---|" * (len(archs) + 1)]
+    for f in FAMILIES:
+        cells, score = [], {}
+        for a in archs:
+            rs = [r for r in rows if r["arch"] == a and r["family"] == f]
+            if not rs:
+                cells.append("-")
+                continue
+            ok = sum(r["success"] for r in rs)
+            tok = statistics.mean(r["prompt_tokens"] + r["completion_tokens"] for r in rs)
+            cells.append(f"{ok}/{len(rs)} · {tok:,.0f} tok")
+            score[a] = (ok, -tok)
+        pick = max(score, key=score.get) if score else "-"
+        lines.append(f"| {f} | " + " | ".join(cells) + f" | **{pick}** |")
+    s, m = ov.get("agent"), ov.get("multi")
+    if s and m:
+        ratio = (m["mean_input_tokens"] + m["mean_output_tokens"]) / max(1, s["mean_input_tokens"] + s["mean_output_tokens"])
+        held = m["success"] >= s["success"] and ratio <= 1.2
+        lines += ["", f"Overall: " + ", ".join(f"{a} {ov[a]['success']}/{ov[a]['n']}" for a in archs) + ".",
+                  f"Video 9's test, team accuracy >= single agent at <= 1.2x tokens: team {m['success']}/{m['n']} vs single "
+                  f"{s['success']}/{s['n']} at {ratio:.1f}x tokens -> **{'met: revisit the split' if held else 'not met: keep the single agent'}**."]
+    text = ADR.read_text()
+    block = "<!-- bench:start -->\n" + "\n".join(lines) + "\n<!-- bench:end -->"
+    text = re.sub(r"<!-- bench:start -->.*?<!-- bench:end -->", block, text, flags=re.S)
+    text = re.sub(r"^Status: .*$", f"Status: accepted (s11-final, bench of {b['date']})", text, flags=re.M)
+    ADR.write_text(text)
+    print("\n".join(lines))
+    print(f"\nupdated {ADR.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

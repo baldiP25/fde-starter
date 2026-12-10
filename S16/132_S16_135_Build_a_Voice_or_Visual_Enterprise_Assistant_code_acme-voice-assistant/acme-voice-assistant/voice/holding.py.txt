@@ -1,0 +1,36 @@
+"""Holding phrases: fixed, human-written, no facts. Synthesised once at startup, played the moment the model
+picks a slow tool, so the caller does not sit in silence. Plus an optional end-of-turn earcon."""
+from __future__ import annotations
+
+import numpy as np
+
+HOLDING = {
+    "find_oncall": "Checking the on-call schedule.",
+    "search_runbook": "Looking that up.",
+    "search_evidence": "Looking that up.",
+}
+SR = 16000
+
+
+class HoldingAudio:
+    """Audio for every phrase, made once with the given TTS engine (cache per engine name)."""
+
+    def __init__(self):
+        self.cache: dict[tuple[str, str], np.ndarray] = {}
+
+    def prepare(self, eng) -> None:
+        for phrase in set(HOLDING.values()):
+            self.get(eng, phrase)
+
+    def get(self, eng, phrase: str) -> np.ndarray:
+        key = (eng.name, phrase)
+        if key not in self.cache:
+            self.cache[key] = np.concatenate(list(eng.synthesize_stream(phrase, tag="holding")))
+        return self.cache[key]
+
+
+def earcon(ms: int = 120, hz: float = 880.0) -> np.ndarray:
+    """A short soft tone with a fade in/out (end of the assistant's turn)."""
+    t = np.arange(int(SR * ms / 1000)) / SR
+    env = np.minimum(1, np.minimum(t, t[::-1]) / 0.02)
+    return (0.15 * 32767 * env * np.sin(2 * np.pi * hz * t)).astype(np.int16)

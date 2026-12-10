@@ -1,0 +1,50 @@
+"""Audit log: one JSON line per event on stdout (who, which tool, args hash, result size).
+
+Never logs tokens or raw arguments: only a short SHA-256 of the canonical arguments.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import sys
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from pydantic import BaseModel
+
+_log = logging.getLogger("acme.audit")
+# stderr by default: over stdio, stdout carries the MCP protocol itself. The HTTP server calls to_stdout().
+_handler = logging.StreamHandler(sys.stderr)
+_handler.setFormatter(logging.Formatter("%(message)s"))
+_log.addHandler(_handler)
+_log.setLevel(logging.INFO)
+_log.propagate = False
+
+
+def to_stdout() -> None:
+    _handler.setStream(sys.stdout)
+
+
+def log_event(event: dict) -> None:
+    _log.info(json.dumps(event))
+
+
+def caller() -> str:
+    """The verified subject of the bearer token (HTTP), or 'local-stdio' (credentials from the environment)."""
+    tok = get_access_token()
+    return tok.subject if tok and tok.subject else "local-stdio"
+
+
+def args_hash(args: dict) -> str:
+    return hashlib.sha256(json.dumps(args, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def audit(tool: str, args: dict, result: BaseModel | dict | str) -> None:
+    if isinstance(result, BaseModel):
+        body = result.model_dump_json()
+    elif isinstance(result, dict):
+        body = json.dumps(result, default=str)
+    else:
+        body = str(result)
+    log_event({"event": "tool_call", "who": caller(), "tool": tool, "args_sha256": args_hash(args), "result_bytes": len(body)})

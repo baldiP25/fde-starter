@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Maintainer tool: regenerate starter/ from solution/ (learners do not need to run it).
+
+Every function whose body starts with a "# TODO N: ..." comment block keeps its signature, docstring and that
+comment block; the rest of its body becomes `raise NotImplementedError("TODO N: <name>")`. Modules without
+TODOs (data, model, cli, __init__, __main__) and the GIVEN functions are copied unchanged.
+
+    python tools/make_starter.py
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import shutil
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parents[1]
+SRC, DST = LAB / "solution" / "numdbg", LAB / "starter" / "numdbg"
+TODO = re.compile(r"^\s*# TODO (\d+):")
+
+
+def strip(text: str) -> tuple[str, int]:
+    lines = text.splitlines(keepends=True)
+    tree = ast.parse(text)
+    cuts = []   # (first_line_to_drop, last_line_to_drop, indent, todo, name), 1-based inclusive
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for i in range(node.lineno, node.end_lineno + 1):
+            m = TODO.match(lines[i - 1])
+            if m:
+                j = i
+                while j + 1 <= node.end_lineno and lines[j].lstrip().startswith("#"):
+                    j += 1
+                indent = lines[i - 1][: len(lines[i - 1]) - len(lines[i - 1].lstrip())]
+                cuts.append((j + 1, node.end_lineno, indent, m.group(1), node.name))
+                break
+    for first, last, indent, n, name in sorted(cuts, reverse=True):
+        lines[first - 1:last] = [f'{indent}raise NotImplementedError("TODO {n}: {name}")\n']
+    return "".join(lines), len(cuts)
+
+
+def main() -> None:
+    DST.mkdir(parents=True, exist_ok=True)
+    total = 0
+    for f in sorted(SRC.glob("*.py")):
+        out, n = strip(f.read_text())
+        (DST / f.name).write_text(out)
+        total += n
+        print(f"starter/numdbg/{f.name}: {n} TODO(s)" if n else f"starter/numdbg/{f.name}: copied")
+    print(f"{total} TODOs")
+    shutil.rmtree(DST / "__pycache__", ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,146 @@
+"""Offline tests for the Globex SOAP client against the LOCAL MOCK (no network beyond localhost, no key)."""
+from __future__ import annotations
+
+import random
+
+import pytest
+import requests
+
+import os
+
+os.environ.setdefault("GLOBEX_PASSWORD", "test-only-globex-password")
+
+from mocks.globex_soap import app as mock  # noqa: E402
+from server.integrations import globex_client as gt  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def url():
+    srv, base = mock.serve()
+    yield base
+    srv.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def reset(url):
+    requests.post(f"{url}/_chaos", json={"mode": "none", "count": 0}, timeout=5)
+    yield
+
+
+def tool(url, **kw):
+    return gt.GlobexTool(f"{url}/globex?wsdl", mock.TEST_USER, mock.TEST_PASSWORD, rng=random.Random(1), **kw)
+
+
+def chaos(url, mode, count=-1, delay=0.0):
+    requests.post(f"{url}/_chaos", json={"mode": mode, "count": count, "delay": delay}, timeout=5)
+
+
+@pytest.mark.parametrize("soap12", [False, True])
+def test_typed_result_both_soap_versions(url, soap12):
+    r = tool(url, soap12=soap12).get_processor_status("eu")
+    assert isinstance(r, gt.ProcessorStatus)
+    assert (r.state, r.auth_error_rate) == ("DEGRADED", 0.083)
+    assert "Düsseldorf" in r.notice  # ISO-8859-1 body decoded from its XML declaration
+
+
+@pytest.mark.parametrize("soap12,status", [(False, 500), (True, 500)])
+def test_glx503_maps_to_retryable_vendor_busy(url, soap12, status):
+    chaos(url, "locked")
+    r = tool(url, soap12=soap12).get_processor_status("EU")
+    assert isinstance(r, gt.ToolError)
+    assert (r.error_code, r.retryable, r.retry_after_s) == ("VENDOR_BUSY", True, 30)
+    assert mock.STATE.calls[-1]["status"] == status
+
+
+@pytest.mark.parametrize("soap12,status", [(False, 500), (True, 400)])
+def test_sender_fault_http_status_differs_by_version(url, soap12, status):
+    _, svc = gt.make_client(f"{url}/globex?wsdl", mock.TEST_USER, mock.TEST_PASSWORD, soap12=soap12)
+    with pytest.raises(Exception) as e:
+        svc.GetProcessorStatus(region="MARS")
+    assert gt.map_error(e.value).error_code == "INVALID_REGION"
+    assert gt.map_error(e.value).retryable is False
+    assert mock.STATE.calls[-1]["status"] == status
+
+
+def test_bad_region_never_reaches_vendor(url):
+    n = len(mock.STATE.calls)
+    r = tool(url).get_processor_status("Mars")
+    assert r.error_code == "INVALID_REGION" and len(mock.STATE.calls) == n
+
+
+def test_wrong_password_is_not_retried(url):
+    t = gt.GlobexTool(f"{url}/globex?wsdl", mock.TEST_USER, "wrong", rng=random.Random(1))
+    r = t.get_processor_status("EU")
+    assert (r.error_code, r.retryable, len(t.last.attempts)) == ("VENDOR_AUTH_FAILED", False, 1)
+
+
+def test_timeout_then_retry_succeeds(url):
+    chaos(url, "slow", 1, 1.5)
+    t = tool(url, op_timeout=0.5, base_delay=0.1)
+    r = t.get_processor_status("US")
+    assert isinstance(r, gt.ProcessorStatus)
+    assert [a["outcome"] for a in t.last.attempts] == ["VENDOR_TIMEOUT", "ok"]
+
+
+def test_retry_after_longer_than_budget_returns_at_once(url):
+    chaos(url, "locked")
+    t = tool(url)
+    r = t.get_processor_status("EU")
+    assert r.error_code == "VENDOR_BUSY" and len(t.last.attempts) == 1
+
+
+def test_hostile_dtd_in_response_is_rejected(url):
+    chaos(url, "entity", 1)
+    r = tool(url).get_processor_status("EU")
+    assert (r.error_code, r.retryable) == ("VENDOR_BAD_RESPONSE", False)
+
+
+def test_cache_serves_second_call(url):
+    t = tool(url)
+    t.get_processor_status("APAC")
+    n = len(mock.STATE.calls)
+    assert t.get_processor_status("APAC").cached is True and len(mock.STATE.calls) == n
+
+
+def test_breaker_opens_after_three_failures(url):
+    chaos(url, "slow", 3, 0.6)
+    t = tool(url, op_timeout=0.3, base_delay=0.05)
+    assert t.get_processor_status("US").error_code == "VENDOR_TIMEOUT"
+    n = len(mock.STATE.calls)
+    assert t.get_processor_status("US").error_code == "VENDOR_CIRCUIT_OPEN"
+    assert len(mock.STATE.calls) == n
+
+
+def test_redact_hides_password_and_nonce():
+    env = '<wsse:Password Type="x">c2VjcmV0</wsse:Password><wsse:Nonce>bm9uY2U=</wsse:Nonce>'
+    out = gt.redact(env)
+    assert "c2VjcmV0" not in out and "bm9uY2U=" not in out
+
+
+def test_mock_rejects_request_with_dtd(url):
+    body = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>'
+    r = requests.post(f"{url}/globex/soap11", data=body, headers={"Content-Type": "text/xml"}, timeout=5)
+    assert r.status_code == 500 and b"Rejected XML" in r.content
+
+
+def test_replayed_signed_request_is_rejected(url):
+    """Same signed bytes twice: the nonce cache refuses the second (wsse:FailedAuthentication)."""
+    from zeep.plugins import HistoryPlugin
+
+    hist = HistoryPlugin()
+    _, svc = gt.make_client(f"{url}/globex?wsdl", mock.TEST_USER, mock.TEST_PASSWORD, plugins=[hist])
+    svc.GetProcessorStatus(region="US")
+    sent = hist.last_sent
+    from lxml import etree
+
+    body = etree.tostring(sent["envelope"])
+    r = requests.post(f"{url}/globex/soap11", data=body, timeout=5,
+                      headers={"Content-Type": "text/xml; charset=utf-8", "SOAPAction": sent["http_headers"].get("SOAPAction", "")})
+    assert r.status_code == 500 and b"FailedAuthentication" in r.content
+
+
+def test_xxe_request_is_rejected(url):
+    body = (b'<?xml version="1.0"?><!DOCTYPE e [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+            b'<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>&x;</soapenv:Body></soapenv:Envelope>')
+    r = requests.post(f"{url}/globex/soap11", data=body, headers={"Content-Type": "text/xml"}, timeout=5)
+    assert r.status_code == 500 and b"Rejected XML" in r.content and b"root:" not in r.content

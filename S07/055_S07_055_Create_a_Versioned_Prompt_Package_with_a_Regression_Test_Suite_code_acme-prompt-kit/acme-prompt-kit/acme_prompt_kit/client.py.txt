@@ -1,0 +1,150 @@
+"""Chat completions on the NVIDIA API (OpenAI-compatible), with the prompt's own parameters.
+
+Transport retries (Section 7 Video 5): 429, 5xx, timeouts and connection errors are retried with
+exponential backoff and full jitter, honouring Retry-After, for at most 4 attempts or 60 s. That is
+safe because a model call has no side effects. The SDK's own retries are off (max_retries=0), so
+this policy is the only retry layer. Content repair is a separate loop (repair.py).
+
+The key comes from NVIDIA_API_KEY (.env or the environment) and is never printed.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import openai
+from openai import OpenAI
+from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, stop_after_delay, wait_random_exponential
+
+from . import config
+
+# Parameters the OpenAI SDK accepts as keyword arguments; anything else goes in extra_body.
+SDK_PARAMS = {"temperature", "max_tokens", "top_p", "reasoning_effort", "seed", "stop"}
+RETRYABLE = (openai.RateLimitError, openai.InternalServerError, openai.APITimeoutError, openai.APIConnectionError)
+
+_clients: dict[float, OpenAI] = {}
+
+
+def client(timeout: float = 120.0) -> OpenAI:
+    if timeout not in _clients:
+        _clients[timeout] = OpenAI(base_url=config.BASE_URL, api_key=config.api_key(), timeout=timeout, max_retries=0)
+    return _clients[timeout]
+
+
+def retry_after(exc) -> float | None:
+    """Seconds from a Retry-After header (RFC 9110 §10.2.3, delta-seconds form), if any."""
+    resp = getattr(exc, "response", None)
+    value = resp.headers.get("retry-after") if resp is not None else None
+    return float(value) if value and value.strip().isdigit() else None
+
+
+_jitter = wait_random_exponential(multiplier=0.5, max=8)  # full jitter: uniform(0, min(8, 0.5 * 2^n))
+
+
+def wait_policy(state) -> float:
+    ra = retry_after(state.outcome.exception())
+    return min(ra, 30) if ra is not None else _jitter(state)
+
+
+@dataclass
+class Reply:
+    content: str
+    finish: str | None
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_s: float
+    reasoning_chars: int = 0
+    transport_retries: int = 0
+    waits: list = field(default_factory=list)
+
+
+def split_params(params: dict) -> tuple[dict, dict]:
+    kw = {k: v for k, v in params.items() if k in SDK_PARAMS}
+    extra = {k: v for k, v in params.items() if k not in SDK_PARAMS}
+    return kw, extra
+
+
+def create(kw: dict, timeout: float = 120.0, attempts: int = 4, deadline: float = 60.0, faults=None, key=None):
+    """One completion with the transport retry policy. Returns (response, seconds, waits)."""
+    waits: list = []
+    retrying = Retrying(
+        retry=retry_if_exception_type(RETRYABLE), wait=wait_policy,
+        stop=stop_after_attempt(attempts) | stop_after_delay(deadline), reraise=True,
+        before_sleep=lambda s: waits.append((type(s.outcome.exception()).__name__, round(s.upcoming_sleep, 2))))
+    t0 = time.perf_counter()
+    for attempt in retrying:
+        with attempt:
+            if faults is not None:  # SIMULATED faults for demos (faults.py) may raise a 429 here
+                faults.before_call(key, attempt.retry_state.attempt_number)
+            r = client(timeout).chat.completions.create(**kw)
+    return r, time.perf_counter() - t0, waits
+
+
+def _reply(r, model: str, dt: float, waits: list) -> Reply:
+    msg = r.choices[0].message
+    return Reply(content=(msg.content or "").strip(), finish=r.choices[0].finish_reason, model=model,
+                 prompt_tokens=r.usage.prompt_tokens if r.usage else 0,
+                 completion_tokens=r.usage.completion_tokens if r.usage else 0, latency_s=round(dt, 3),
+                 reasoning_chars=len(getattr(msg, "reasoning_content", None) or ""),
+                 transport_retries=len(waits), waits=waits)
+
+
+def chat(messages: list[dict], model: str = config.PRIMARY_MODEL, params: dict | None = None,
+         timeout: float = 120.0, attempts: int = 4, deadline: float = 60.0) -> Reply:
+    kw, extra = split_params(params or {})
+    r, dt, waits = create(dict(model=model, messages=messages, extra_body=extra or None, **kw),
+                          timeout=timeout, attempts=attempts, deadline=deadline)
+    return _reply(r, model, dt, waits)
+
+
+# ---------------------------------------------------------------- structured outputs (Section 7 Video 4)
+MODES = ("prompt", "json_object", "json_schema", "tool")   # guided_json is probed too (probe.py)
+
+
+@dataclass
+class Structured:
+    raw: str              # the text that was validated (content, or the tool call's arguments)
+    how: str              # "content" | "tool_call" | "content (no tool call)"
+    parsed: object        # the validated Pydantic object, or None
+    error: str            # first validation error lines ("" if valid)
+    reply: Reply
+
+
+def structure_kwargs(mode: str, schema_model, name: str | None = None) -> dict:
+    """Request arguments for one structure mode. The schema comes from the Pydantic model."""
+    schema = schema_model.model_json_schema()
+    name = name or schema_model.__name__.lower()
+    if mode == "prompt":
+        return {}
+    if mode == "json_object":
+        return {"response_format": {"type": "json_object"}}
+    if mode == "json_schema":
+        return {"response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": True}}}
+    if mode == "guided_json":  # NIM-style guided decoding parameter (vLLM / NIM self-hosted)
+        return {"extra_body": {"nvext": {"guided_json": schema}}}
+    if mode == "tool":
+        tool = {"type": "function", "function": {"name": f"record_{name}", "description": schema_model.__doc__ or name,
+                                                 "parameters": schema}}
+        return {"tools": [tool], "tool_choice": {"type": "function", "function": {"name": f"record_{name}"}}}
+    raise ValueError(f"unknown mode {mode!r}")
+
+
+def call_structured(messages: list[dict], schema_model, mode: str = "json_schema", model: str = config.PRIMARY_MODEL,
+                    params: dict | None = None, timeout: float = 120.0, faults=None, key=None,
+                    attempts: int = 4, deadline: float = 60.0) -> Structured:
+    kw, extra = split_params(params or {})
+    sk = structure_kwargs(mode, schema_model)
+    extra = {**extra, **sk.pop("extra_body", {})}
+    r, dt, waits = create(dict(model=model, messages=messages, extra_body=extra or None, **kw, **sk),
+                          timeout=timeout, attempts=attempts, deadline=deadline, faults=faults, key=key)
+    reply = _reply(r, model, dt, waits)
+    if mode == "tool":
+        calls = r.choices[0].message.tool_calls or []
+        raw, how = (calls[0].function.arguments, "tool_call") if calls else (reply.content, "content (no tool call)")
+    else:
+        raw, how = reply.content, "content"
+    try:
+        return Structured(raw, how, schema_model.model_validate_json(raw), "", reply)
+    except Exception as e:  # noqa: BLE001 - JSON or schema error, reported verbatim
+        return Structured(raw, how, None, " | ".join(str(e).splitlines()[:3]) or type(e).__name__, reply)

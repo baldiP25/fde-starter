@@ -1,0 +1,61 @@
+# acme-mini-gpt: build, train and profile a mini decoder-only Transformer on Acme text.
+# Windows (PowerShell): run the python commands in README.md with .venv\Scripts\python.
+PY ?= .venv/bin/python
+DEVICE ?= auto
+PROMPT ?= Parental leave in Germany is
+QUESTION ?= How many weeks of parental leave do I get in Germany?
+
+.PHONY: setup corpus tokenizer test train sample chat ask profile-attn profile-kv profile-step moe overlap \
+        tokens tool-call long-context clean
+
+setup:                 ## virtual environment + pinned dependencies
+	python3.12 -m venv .venv
+	$(PY) -m pip install -r requirements.txt
+
+corpus:                ## data/corpus.txt (+ train/val split), about 1.2 MB of fictional Acme text
+	$(PY) scripts/make_corpus.py
+
+tokenizer:             ## byte-level BPE, vocab 2,048 -> data/tokenizer.json
+	$(PY) -m minigpt.tokenizer --train
+
+test:                  ## shapes, causal mask, naive == SDPA, GQA cache, MoE, overfit one batch
+	$(PY) -m pytest -v tests
+
+train:                 ## make train DEVICE=mps|cuda|cpu -> checkpoints/mini-gpt.pt
+	$(PY) -m minigpt.train --device $(DEVICE)
+
+sample:                ## make sample PROMPT="..."
+	$(PY) -m minigpt.generate --prompt "$(PROMPT)"
+
+chat:                  ## tiny chat-format fine-tune -> checkpoints/mini-gpt-chat.pt
+	$(PY) -m minigpt.chat --device $(DEVICE)
+
+ask:                   ## make ask QUESTION="..." (after make chat)
+	$(PY) -m minigpt.generate --chat "$(QUESTION)" --samples 1
+
+profile-attn:          ## naive vs SDPA attention memory/time -> reports/attn_memory.{csv,png}
+	$(PY) -m minigpt.profile attn
+
+profile-kv:            ## decode with/without KV cache; cache bytes vs formula -> reports/kv_cache.csv
+	$(PY) -m minigpt.profile kv
+
+profile-step:          ## torch.profiler: top ops of one training step (CPU)
+	$(PY) -m minigpt.profile step
+
+moe:                   ## expert usage with and without the load-balancing loss
+	$(PY) -m scripts.run_moe
+
+overlap:               ## how much of the validation split is already in training?
+	$(PY) scripts/ngram_overlap.py data/train.txt data/val.txt
+
+tokens:                ## real token counts from the NVIDIA API (needs NVIDIA_API_KEY in .env)
+	$(PY) scripts/count_tokens.py
+
+tool-call:             ## a real tool-call round trip (needs NVIDIA_API_KEY in .env)
+	$(PY) scripts/tool_call_demo.py
+
+long-context:          ## 30 API calls at ~1K/16K/64K tokens (needs NVIDIA_API_KEY in .env)
+	$(PY) scripts/long_context_probe.py
+
+clean:
+	rm -f data/corpus.txt data/train.txt data/val.txt data/tokenizer.json checkpoints/mini-gpt-chat.pt

@@ -1,0 +1,12 @@
+id: TRV-01
+title: Acme Travel Policy
+owner: Travel-Desk
+
+## Getting there
+Take the train when the journey is under four hours. Fly economy for flights under six hours; business class for longer flights needs VP approval.
+
+## Hotels and per diems
+The nightly hotel limit is 180 euros, or 220 pounds in London. Per diems for a full day: Germany 28 euros, France 40 euros, United Kingdom 45 pounds.
+
+## Booking problems
+Book through the travel portal. If a booking fails and you travel within 48 hours, call the Travel-Desk hotline; it is P2.

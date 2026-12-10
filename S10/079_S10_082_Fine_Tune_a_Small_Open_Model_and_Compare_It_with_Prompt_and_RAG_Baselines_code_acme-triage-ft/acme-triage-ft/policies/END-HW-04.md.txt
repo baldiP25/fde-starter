@@ -1,0 +1,12 @@
+id: END-HW-04
+title: Laptops, peripherals and printers
+owner: IT-Endpoint
+
+## Broken laptops
+A laptop that does not boot or has a damaged screen is replaced within 3 business days; a loaner is available the same day from the IT desk.
+
+## Batteries
+Batteries that last under 2 hours are replaced under warranty; it is a P3 request.
+
+## Printers
+Floor printers are managed by IT-Endpoint. Paper jams and toner are P3; include the printer's asset tag (on the front panel).

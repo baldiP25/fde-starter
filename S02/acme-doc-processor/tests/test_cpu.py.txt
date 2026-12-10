@@ -1,0 +1,39 @@
+"""The CPU stage: whole-file statistics, dedup, and errors that survive a process boundary."""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+
+from acme_docs.cpu import MAX_TEXT_CHARS, hash_and_extract
+from acme_docs.errors import DocumentDecodeError
+from acme_docs.models import Department
+from acme_docs.pipeline import Pipeline
+from acme_docs.sinks import JsonlSink
+from acme_docs.sources import LocalFolderSource
+from acme_docs.summarise import FakeSummariser
+
+
+def test_stats_cover_the_whole_file_but_text_is_capped(tmp_path: Path) -> None:
+    log = tmp_path / "gw.log"
+    line = "2026-09-01T00:00:00Z ERROR payments-gateway E-4012 card-network timeout\n"
+    log.write_text(line * 5000, encoding="utf-8")            # ~370 KB, several chunks of text
+    doc = hash_and_extract(tmp_path, log, Department.OTHER)
+    assert doc.stats["lines"] == 5000 and doc.stats["codes"] == {"E-4012": 5000}
+    assert doc.stats["levels"] == {"ERROR": 5000}
+    assert len(doc.text) == MAX_TEXT_CHARS and doc.truncated and doc.size == len(line) * 5000
+
+
+def test_document_errors_pickle_with_their_details() -> None:
+    err = DocumentDecodeError("misc/x.txt", "byte 0xfc at offset 3")
+    back = pickle.loads(pickle.dumps(err))                    # what a worker process sends back
+    assert (type(back), back.doc_id, back.detail) == (DocumentDecodeError, "misc/x.txt", "byte 0xfc at offset 3")
+
+
+async def test_duplicates_are_skipped_once(tmp_path: Path) -> None:
+    (tmp_path / "in" / "hr").mkdir(parents=True)
+    for name in ("a.md", "a-copy.md", "b.md"):
+        (tmp_path / "in" / "hr" / name).write_text("same" if name != "b.md" else "other", encoding="utf-8")
+    with JsonlSink(tmp_path / "r.jsonl", mode="w") as sink, JsonlSink(tmp_path / "q.jsonl", mode="w") as q:
+        stats = await Pipeline(LocalFolderSource(tmp_path / "in"), FakeSummariser(), sink, q, concurrency=2).run()
+    assert (stats.processed, stats.duplicates, stats.quarantined) == (2, 1, 0)

@@ -1,0 +1,16 @@
+# CONTEXT pack: acme-ticket-router
+
+The smallest set of facts the coding session needs. Read the repo (AGENTS.md, router.py, tests) and
+fixtures/review-notes.md, then fill this in. Leave everything else out of the agent's context.
+
+## Relevant files
+- TODO path: why it matters for this task
+
+## Conventions
+- TODO
+
+## How to run tests
+- TODO the exact command, from where, and how many tests pass on main today
+
+## Known pitfalls
+- TODO what went wrong in earlier sessions, and traps for this task

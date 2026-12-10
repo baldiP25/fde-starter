@@ -1,0 +1,16 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+
+from app.db import Document
+from app.deps import DB, User, require_group
+
+router = APIRouter(prefix="/finance", tags=["finance"])
+FinanceUser = Annotated[User, Depends(require_group("finance"))]
+
+
+@router.get("/reports", summary="Finance reports (finance group only)")
+def finance_reports(user: FinanceUser, db: DB) -> list[dict[str, str]]:
+    q = select(Document).where(Document.department == "finance", Document.deleted_at.is_(None))
+    return [{"id": d.id, "title": d.title, "summary": d.summary} for d in db.scalars(q.order_by(Document.id))]

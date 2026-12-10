@@ -1,0 +1,45 @@
+"""The registry tools (Video 6) as LangChain tools, for LangGraph's bind_tools / ToolNode.
+
+The schema the model sees is the same Pydantic model; the call still goes through registry.execute
+(strict validation, safety classes, audit). The Session (who is calling, which Jira) is NOT a tool
+argument: it travels in the run config, config["configurable"]["session"], set by our code.
+"""
+from __future__ import annotations
+
+import json
+
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import StructuredTool
+
+from acme_agents.tools import REGISTRY, Session, execute
+from acme_agents.tools.tickets import LocalJira
+
+_default: Session | None = None
+
+
+def session_of(config: RunnableConfig | None) -> Session:
+    """The run's session; tests without one get a local in-memory desk as priya."""
+    global _default
+    s = ((config or {}).get("configurable") or {}).get("session")
+    if s is not None:
+        return s
+    if _default is None:
+        from acme_agents.tools.tickets import TicketStore
+        _default = Session("priya", LocalJira(TicketStore(world="existing")))
+    return _default
+
+
+def lc_tool(name: str) -> StructuredTool:
+    t = REGISTRY[name]
+
+    def run(config: RunnableConfig, **kwargs) -> str:
+        ctx = session_of(config)
+        call_id = (config or {}).get("metadata", {}).get("tool_call_id", "")
+        key = f"{ctx.run_id}:{name}:{call_id}" if t.safety == "write" else None
+        return json.dumps(execute(ctx, name, kwargs, idempotency_key=key), ensure_ascii=False)
+
+    return StructuredTool.from_function(func=run, name=name, description=t.description, args_schema=t.args)
+
+
+def lc_tools(names: list[str]) -> list[StructuredTool]:
+    return [lc_tool(n) for n in names]

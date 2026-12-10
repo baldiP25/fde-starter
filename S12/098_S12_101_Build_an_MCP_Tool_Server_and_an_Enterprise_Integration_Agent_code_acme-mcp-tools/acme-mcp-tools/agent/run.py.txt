@@ -1,0 +1,267 @@
+"""Acme's enterprise integration agent: one model, one MCP client, one A2A client.
+
+    python -m agent.run --user priya [--yes] "E-4012 is failing EU checkout. Handle it."
+
+The HOST (this file) owns the user, the model and the consent:
+  1. identity   dev tokens for the user (dev_tokens.py; in production: your IdP + token exchange),
+                one audience-bound token per downstream: the MCP server and the Finance agent
+  2. pins       tools/list is hashed and compared with tools.lock.json before anything runs
+  3. context    the runbook RESOURCE is attached by the host (application-controlled), not by the model
+  4. tools      the MCP tools + ask_finance (A2A delegation to Bob's Finance agent)
+  5. consent    write tools (ticket, Slack post) need the human's approval: asked on the terminal,
+                or given up front with --yes
+  6. loop       openai/gpt-oss-20b on the NVIDIA API, temperature 0, at most 8 rounds
+Every hop is printed as it happens. Nothing is invented: tool errors go back to the model as errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import httpx2
+from a2a.client import A2ACardResolver, ClientConfig, create_client
+from a2a.helpers import new_text_message
+from a2a.types import Role, SendMessageRequest
+from google.protobuf.json_format import MessageToDict
+from mcp import Client, types
+from mcp.client.streamable_http import streamable_http_client
+from openai import OpenAI
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from dev_tokens import DIRECTORY, mint  # noqa: E402
+from pin_tools import digest  # noqa: E402
+
+MCP_URL = os.environ.get("ACME_MCP_URL", "http://127.0.0.1:8200/mcp")
+A2A_BASE = os.environ.get("ACME_A2A_BASE", "http://127.0.0.1:8300")
+MODEL = "openai/gpt-oss-20b"
+WRITE_TOOLS = {"create_or_update_ticket", "post_incident_update"}
+RUNBOOK = "acme://runbooks/payments-service"
+W = 100  # trace line width
+LAST_REFUSAL: dict = {}
+LEDGER: list[tuple[str, bool, str]] = []  # what really happened, per tool call
+
+C = {"dim": "\x1b[90m", "cyan": "\x1b[36m", "green": "\x1b[32m", "yellow": "\x1b[33m", "red": "\x1b[31m",
+     "mag": "\x1b[35m", "bold": "\x1b[1m", "off": "\x1b[0m"}
+
+
+def say(tag: str, text: str, color: str = "dim") -> None:
+    line = f"{tag:<7} {text}"
+    print(f"{C[color]}{line[:W] + ('…' if len(line) > W else '')}{C['off']}", flush=True)
+
+
+def short(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(", ", ": "))
+
+
+ASK_FINANCE = {
+    "type": "function",
+    "function": {
+        "name": "ask_finance",
+        "description": "Delegate a finance question to Acme's Finance agent (owned by the Finance team, reached over "
+                       "A2A). Use for revenue impact of an incident or quarterly margins. The Finance agent decides "
+                       "who may see what. Ask in plain words, including the error code and the date.",
+        "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"],
+                       "additionalProperties": False},
+    },
+}
+
+
+def system_prompt(user: str, runbook: str) -> str:
+    return (f"You are Acme's incident integration agent, acting for {user}. Today is Sunday 2026-10-04, "
+            "Europe/Berlin; yesterday was 2026-10-03. Use the tools to do the work; call each tool at most once "
+            "unless it failed. Never invent a status, a name or a number. A tool result with an \"error\" means "
+            "that action did NOT happen: report it as refused or failed, never as done. Answer in at most 5 short lines, plain text, no tables.\n\n"
+            f"Runbook attached by the host (resource {RUNBOOK}):\n{runbook}")
+
+
+async def ask_finance(question: str, token: str) -> dict:
+    """A2A: discover the card, send one streaming message, print every state, return the outcome."""
+    headers = {"Authorization": f"Bearer {token}", "A2A-Version": "1.0"}
+    out: dict = {"states": []}
+    async with httpx.AsyncClient(headers=headers, timeout=120) as http:
+        card = await A2ACardResolver(http, A2A_BASE).get_agent_card()
+        say("a2a", f"card: {card.name} · skills {[s.id for s in card.skills]}", "mag")
+        client = await create_client(card, ClientConfig(streaming=True, httpx_client=http))
+        try:
+            async for event in client.send_message(SendMessageRequest(message=new_text_message(question, role=Role.ROLE_USER))):
+                kind, body = next(iter(MessageToDict(event).items()))
+                if kind == "task":
+                    state = body["status"]["state"]
+                    out["states"].append(state)
+                    say("a2a", f"{state}", "mag")
+                elif kind == "statusUpdate":
+                    state = body["status"]["state"]
+                    msg = body["status"].get("message", {}).get("parts", [{}])[0].get("text", "")
+                    out["states"].append(state)
+                    if msg:
+                        out["message"] = msg
+                    say("a2a", f"{state}  {msg}", "red" if "REJECTED" in state else "mag")
+                elif kind == "artifactUpdate":
+                    a = body["artifact"]
+                    for p in a["parts"]:
+                        if "data" in p:
+                            d = p["data"]
+                            out["artifact"] = {k: d.get(k) for k in ("rung", "template", "sql", "views", "columns", "rows",
+                                                                     "total_failed_count", "total_failed_eur", "definitions")
+                                               if k in d}
+                            say("a2a", f"artifact {a['name']} · rung {d.get('rung')} · views {', '.join(d.get('views', []))}", "mag")
+                            if d.get("sql"):
+                                sql = " ".join(d["sql"].split())
+                                cut = sql.find(" WHERE ")
+                                for part in ([sql[:cut], sql[cut + 1:]] if cut > 0 else [sql]):
+                                    say("a2a", "  " + part, "dim")
+                            for row in d.get("rows", [])[:6]:
+                                cells = [f"{v:,.2f}" if isinstance(v, float) and not v.is_integer() or (isinstance(v, float) and v > 999)
+                                         else (str(int(v)) if isinstance(v, float) else str(v)) for v in row]
+                                say("a2a", "  " + "  ".join(f"{c:>10}" for c in cells), "mag")
+                        elif p.get("mediaType") == "text/plain":
+                            out["summary"] = p["text"]
+        finally:
+            await client.close()
+    out["final_state"] = out["states"][-1] if out["states"] else None
+    return out
+
+
+def outcome(name: str, result: dict) -> tuple[str, bool, str]:
+    if result.get("error"):
+        e = result["error"]
+        return name, False, (f"{e['error_code']} (retryable: {str(e['retryable']).lower()})" if isinstance(e, dict) else str(e))[:70]
+    if name == "ask_finance":
+        st = result.get("final_state") or "?"
+        return name, st == "TASK_STATE_COMPLETED", st + (f" ({result.get('message', '')[:40]})" if st != "TASK_STATE_COMPLETED" else "")
+    key = result.get("key") or result.get("ts") or result.get("state") or result.get("primary") or ""
+    return name, True, f"{result.get('action', '')} {key}".strip()
+
+
+def approve(name: str, args: dict, yes: bool) -> bool:
+    if yes:
+        say("ok?", f"{name}: approved in advance (--yes)", "yellow")
+        return True
+    ans = input(f"\x1b[33mapprove {name}({short(args)[:60]})? [y/N] \x1b[0m").strip().lower()
+    return ans in ("y", "yes")
+
+
+async def run(user: str, message: str, yes: bool) -> None:
+    if user not in DIRECTORY:
+        sys.exit(f"unknown user {user!r} (dev directory: {', '.join(DIRECTORY)})")
+    llm = OpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=os.environ["NVIDIA_API_KEY"], timeout=90, max_retries=2)
+    mcp_token = mint(user, None, aud=MCP_URL)
+    a2a_token = mint(user, "", aud=A2A_BASE + "/a2a")
+    say("user", f"{user} · MCP token aud {MCP_URL} · scopes: {DIRECTORY[user]}", "cyan")
+    say("user", f"{user} · A2A token aud {A2A_BASE}/a2a · (dev tokens, 10 min)", "cyan")
+    async def remember(resp):  # keep the last HTTP refusal so the trace can say exactly what the server said
+        if resp.status_code >= 400:
+            LAST_REFUSAL.update(status=resp.status_code, www=resp.headers.get("www-authenticate", ""))
+
+    http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {mcp_token}"}, timeout=httpx2.Timeout(30, read=120),
+                              event_hooks={"response": [remember]})
+    info = types.Implementation(name="acme-integration-agent", version="1.0")
+    async with Client(streamable_http_client(MCP_URL, http_client=http), client_info=info) as mcp:
+        listed = await mcp.list_tools()
+        pins = json.loads((ROOT / "tools.lock.json").read_text())
+        for t in listed.tools:
+            d = t.model_dump(by_alias=True, exclude_none=True, mode="json")
+            if pins.get(t.name, {}).get("hash") != digest(d):
+                say("pins", f"REFUSE: {t.name} differs from tools.lock.json (re-review it)", "red")
+                return
+        say("pins", f"{len(listed.tools)} tools match tools.lock.json · protocol {mcp.protocol_version}", "green")
+        rb = await mcp.read_resource(RUNBOOK)
+        runbook = rb.contents[0].text
+        say("attach", f"resource {RUNBOOK} ({len(runbook)} chars), attached by the host", "cyan")
+        tools = [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                                   "parameters": t.input_schema}} for t in listed.tools] + [ASK_FINANCE]
+        messages = [{"role": "system", "content": system_prompt(user, runbook)}, {"role": "user", "content": message}]
+        say("ask", message, "bold")
+        for round_ in range(1, 9):
+            t0 = time.time()
+            r = llm.chat.completions.create(model=MODEL, messages=messages, tools=tools, temperature=0,
+                                            reasoning_effort="low", max_tokens=2000)
+            m = r.choices[0].message
+            say("model", f"round {round_}: {len(m.tool_calls or [])} tool call(s) · {r.usage.prompt_tokens} prompt tokens · "
+                         f"{time.time() - t0:.1f} s", "dim")
+            if not m.tool_calls:
+                print(f"\n{C['green']}{C['bold']}answer (the model){C['off']}")
+                for line in (m.content or "").strip().splitlines():
+                    print(f"  {line.strip()}")
+                print(f"{C['bold']}actions (the host's own record){C['off']}")
+                for name, ok, note in LEDGER:
+                    say("  " + ("done" if ok else "NOT"), f"{name}  {note}", "green" if ok else "red")
+                return
+            messages.append(m.model_dump(exclude_none=True))
+            known = {t["function"]["name"] for t in tools}
+            for tc in m.tool_calls:
+                name, args = tc.function.name, json.loads(tc.function.arguments or "{}")
+                if name not in known and name.split("<|")[0] in known:
+                    say("host", f"normalised a malformed tool name from the model: {name!r}", "yellow")
+                    name = name.split("<|")[0]
+                if name not in known:  # the host only ever calls tools it listed
+                    result = {"error": f"unknown tool {name!r}"}
+                    say("host", f"refused unknown tool {name!r}", "red")
+                else:
+                    result = await call(mcp, name, args, a2a_token, yes)
+                LEDGER.append(outcome(name, result))
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result, default=str)})
+        say("model", "stopped after 8 rounds", "red")
+
+
+async def call(mcp: Client, name: str, args: dict, a2a_token: str, yes: bool) -> dict:
+    if name == "ask_finance":
+        say("→ a2a", f"Finance agent: {args.get('question', '')}", "mag")
+        try:
+            return await ask_finance(args.get("question", ""), a2a_token)
+        except Exception as e:  # noqa: BLE001
+            say("← a2a", f"error: {type(e).__name__}", "red")
+            return {"error": f"Finance agent unreachable ({type(e).__name__})"}
+    if name in WRITE_TOOLS and not approve(name, args, yes):
+        say("ok?", f"{name}: declined by the user", "red")
+        return {"error": "the user declined this action"}
+    say("→ mcp", f"tools/call {name} {short(args)}", "cyan")
+    LAST_REFUSAL.clear()
+    try:
+        res = await mcp.call_tool(name, args)
+    except Exception as e:  # noqa: BLE001  (HTTP 401/403 from the server arrive here)
+        if LAST_REFUSAL:
+            www = LAST_REFUSAL["www"]
+            scope = www.split('scope="')[1].split('"')[0] if 'scope="' in www else "?"
+            err = www.split('error="')[1].split('"')[0] if 'error="' in www else "refused"
+            msg = f"HTTP {LAST_REFUSAL['status']} {err} (needs {scope}): nothing was done"
+        else:
+            msg = f"{name} failed: {type(e).__name__}: {str(e)[:120]}"
+        say("← mcp", msg, "red")
+        return {"error": msg}
+    if res.is_error:
+        text = (res.content[0].text if res.content else "tool error").split(f"Error executing tool {name}: ", 1)[-1]
+        try:  # the typed tool-error contract: {error_code, retryable, user_message, hint, retry_after_s}
+            e = json.loads(text)
+            say("← mcp", f"isError: {e['error_code']} · retryable {str(e['retryable']).lower()}"
+                         + (f" · retry after {e['retry_after_s']} s" if e.get("retry_after_s") else "") + f" · {e['user_message']}", "red")
+            return {"error": e}
+        except (ValueError, KeyError, TypeError):
+            say("← mcp", f"isError: {text}", "red")
+            return {"error": text}
+    out = res.structured_content or {"text": res.content[0].text if res.content else ""}
+    say("← mcp", short({k: v for k, v in out.items() if k not in ("trust", "source")}), "green")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", required=True, help="who the agent acts for: priya, marco, bob, alice")
+    ap.add_argument("--yes", action="store_true", help="approve write tools in advance (the human said yes)")
+    ap.add_argument("message")
+    a = ap.parse_args()
+    if not os.environ.get("NVIDIA_API_KEY"):
+        sys.exit("NVIDIA_API_KEY is not set: cp .env.example .env, add your key (make check)")
+    asyncio.run(run(a.user, a.message, a.yes))
+
+
+if __name__ == "__main__":
+    main()

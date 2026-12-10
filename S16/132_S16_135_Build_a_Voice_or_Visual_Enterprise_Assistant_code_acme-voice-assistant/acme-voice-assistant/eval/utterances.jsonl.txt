@@ -1,0 +1,20 @@
+{"id": "u01", "who": "Priya", "voice": "Samantha", "cond": "codes", "ref": "Open a P1 for E-4012.", "say": "Open a P one for E forty twelve."}
+{"id": "u02", "who": "Priya", "voice": "Samantha", "cond": "clean", "ref": "Who's on call for card processing tonight?", "say": "Who's on call for card processing tonight?"}
+{"id": "u03", "who": "Priya", "voice": "Samantha", "cond": "codes", "ref": "Show me the runbook for E-4012 on the payments gateway.", "say": "Show me the runbook for E forty twelve on the payments gateway."}
+{"id": "u04", "who": "Priya", "voice": "Samantha", "cond": "names", "ref": "Page Marco and add him to the E-4012 incident.", "say": "Page Marco and add him to the E forty twelve incident."}
+{"id": "u05", "who": "Priya", "voice": "Samantha", "cond": "codes", "ref": "Is E-4017 related to E-4012?", "say": "Is E forty seventeen related to E forty twelve?"}
+{"id": "u06", "who": "Marco", "voice": "Daniel", "cond": "names", "ref": "Escalate the E-4012 incident and notify Priya.", "say": "Escalate the E forty twelve incident and notify Priya."}
+{"id": "u07", "who": "Marco", "voice": "Daniel", "cond": "codes", "ref": "How many P1 incidents did payments have in Q3?", "say": "How many P one incidents did payments have in Q three?"}
+{"id": "u08", "who": "Lena", "voice": "Anna", "cond": "accent", "ref": "How much parental leave do I get in Germany?", "say": "How much parental leave do I get in Germany?"}
+{"id": "u09", "who": "Lena", "voice": "Anna", "cond": "accent", "ref": "What does the HR Handbook 2026 say on page 14?", "say": "What does the HR Handbook twenty twenty-six say on page fourteen?"}
+{"id": "u10", "who": "Lena", "voice": "Anna", "cond": "german", "ref": "Can I take my Elternzeit in two blocks?", "say": "Can I take my Elternzeit in two blocks?"}
+{"id": "u11", "who": "Lena", "voice": "Anna", "cond": "german", "ref": "Is Elternzeit 16 weeks or longer for me?", "say": "Is Elternzeit sixteen weeks or longer for me?"}
+{"id": "u12", "who": "Lena", "voice": "Anna", "cond": "german", "ref": "Ich habe eine Frage: how do I apply for Elternzeit?", "say": "Ich habe eine Frage: how do I apply for Elternzeit?"}
+{"id": "u13", "who": "Bob", "voice": "Karen", "cond": "codes", "ref": "What was the Q3 operating margin?", "say": "What was the Q three operating margin?"}
+{"id": "u14", "who": "Bob", "voice": "Karen", "cond": "codes", "ref": "Compare the Q3 margin with Q2 for the finance team.", "say": "Compare the Q three margin with Q two for the finance team."}
+{"id": "u15", "who": "Alice", "voice": "Moira", "cond": "clean", "ref": "Where is the travel policy for all employees?", "say": "Where is the travel policy for all employees?"}
+{"id": "u16", "who": "Ravi", "voice": "Rishi", "cond": "clean", "ref": "Restart the card processing worker in Frankfurt.", "say": "Restart the card processing worker in Frankfurt."}
+{"id": "u17", "who": "Ravi", "voice": "Rishi", "cond": "names", "ref": "Assign the E-4012 runbook to Priya and Marco.", "say": "Assign the E forty twelve runbook to Priya and Marco."}
+{"id": "u18", "who": "Priya", "voice": "Samantha", "cond": "noise", "ref": "Open a P1 for E-4012.", "say": "Open a P one for E forty twelve.", "noise_of": "u01"}
+{"id": "u19", "who": "Lena", "voice": "Anna", "cond": "noise", "ref": "How much parental leave do I get in Germany?", "say": "How much parental leave do I get in Germany?", "noise_of": "u08"}
+{"id": "u20", "who": "Bob", "voice": "Karen", "cond": "noise", "ref": "What was the Q3 operating margin?", "say": "What was the Q three operating margin?", "noise_of": "u13"}

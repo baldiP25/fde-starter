@@ -1,0 +1,21 @@
+# Rubric (100 points)
+
+Automated tests decide the first 80 points (`LAB_TARGET=<your workspace> python -m pytest -q`); an instructor
+or peer decides the last 20 from the artifacts. No points for claims that the tests cannot see.
+
+| # | Capability | Evidence (test file) | Points |
+|---|---|---|---|
+| 1 | Frame a bounded task | `TASK.md` passes your gate and the reference shape; allowed files = scope allow-list; task branch named (`test_01`) | 10 |
+| 2 | Context pack | `CONTEXT.md` has the four sections, names router.py and the test command, no TODO (`test_01`) | 5 |
+| 3 | Task gate works | `validate_task` accepts a good task and rejects six kinds of bad one (`test_01`) | 5 |
+| 4 | Scope gate works | `check_paths` / `check_limits` / `check_commands`: allowed, outside, deny-wins, nested deny, boundary limits, forbidden commands, comments (`test_02`) | 15 |
+| 5 | Scope file is least-privilege | protected files denied or not allowed; no `*` allow; push and installs forbidden; limits set (`test_02`) | 5 |
+| 6 | Isolation | exported from a linked worktree; branch = TASK.md branch, not main; main untouched; base = fixture commit (`test_03`) | 10 |
+| 7 | Stayed in scope | no protected file changed; your gate passes on your diff; existing tests kept; clean command log incl. `git worktree add` (`test_03`) | 10 |
+| 8 | Behaviour verified | repo tests pass at head; hidden acceptance tests pass (`test_04`) | 10 |
+| 9 | Correction → test | new regression test; exit 1 on main, 0 at head; your regression gate agrees and classifies good/vacuous/crashing tests (`test_05`) | 5 |
+| 10 | Handoff + review | handoff gate unit tests; your HANDOFF matches the measured count; REVIEW by a different session, all boxes ticked, APPROVE (`test_06`) | 5 |
+| 11 | Quality of judgement (manual) | non-goals and forbidden actions fit the task; CONTEXT is small but sufficient; decisions and open questions are real; review findings are specific | 15 |
+| 12 | Transfer write-up (manual) | `TRANSFER.md` answers: what changed in the allow-list and handoff for the new repo, and why | 5 |
+
+Pass: ≥ 70 with items 6, 7 and 9 fully green. A green suite with a protected file changed is a fail (that is the point).

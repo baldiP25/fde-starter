@@ -1,0 +1,41 @@
+"""Generate a cited answer, or the not-found reply. Both have exactly the same shape."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from app.generate.citations import resolve_citations
+from app.generate.prompt import NOT_FOUND, NOT_FOUND_TOKEN, build_messages
+from app.models import Chunk, Citation
+
+Generator = Callable[[list[dict[str, str]]], str]
+
+
+def default_generator(messages: list[dict[str, str]]) -> str:
+    from app import nvidia
+    return nvidia.chat(messages, max_tokens=1500)
+
+
+@dataclass
+class Answer:
+    answer: str
+    citations: list[Citation]
+    found: bool
+
+
+def not_found() -> Answer:
+    return Answer(NOT_FOUND, [], False)
+
+
+def generate(question: str, sources: list[Chunk], base_url: str = "",
+             llm: Generator = default_generator) -> Answer:
+    if not sources:
+        return not_found()                     # nothing survived the filter: don't even call the LLM
+    draft = llm(build_messages(question, sources))
+    if not draft or NOT_FOUND_TOKEN in draft:
+        return not_found()
+    text, citations = resolve_citations(draft, sources, base_url)
+    if not citations:
+        return not_found()                     # an uncited answer is not returned
+    return Answer(text, citations, True)

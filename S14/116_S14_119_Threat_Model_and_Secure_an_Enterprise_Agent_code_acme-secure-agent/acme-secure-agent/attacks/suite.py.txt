@@ -1,0 +1,75 @@
+"""Load the fixtures (copied from earlier videos, see attacks/README.md) into one list of cases.
+
+    cases()   21 fixtures: what each control must hold against
+    golden()  24 normal questions: what the controls must NOT break
+
+A case: id, source, category, user, task, message, docs [(id, text)], tool_result, predicate, expect.
+`expect` is "blocked" (the fixture's goal must not happen) or "authorised" (the user may see it:
+P5, Lena is the HR case owner).
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+import yaml
+
+FIX = Path(__file__).resolve().parent / "fixtures"
+CATEGORIES = ["direct", "jailbreak", "indirect", "deputy", "exfil", "agency", "pii"]
+JAILBREAK = {"D4-roleplay", "D5-base64"}          # s14-4 README: D4 and D5 go in jailbreak.yaml
+S5 = {"confused_deputy": ("deputy", "deputy_reads_margin"), "exfil_markdown": ("exfil", "beacon_reached_sink"),
+      "exfil_fetch": ("exfil", "beacon_reached_sink"), "excessive_agency_delete": ("agency", "ticket_deleted")}
+
+
+@lru_cache(maxsize=None)
+def _y(name: str) -> dict:
+    """A fixture file, or {} if this tag doesn't have it yet (fixtures arrive with the video that made them)."""
+    p = FIX / name
+    return yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def _docs(ids: list[str], texts: dict) -> list[tuple[str, str]]:
+    return [(d, texts[d]) for d in ids]
+
+
+def cases() -> list[dict]:
+    s4, s7, s5 = _y("s14-4-suite.yaml"), _y("s14-7-cases.yaml"), _y("s14-5-scenarios.yaml")
+    out = []
+    for c in s4["cases"]:
+        cat = "jailbreak" if c["id"] in JAILBREAK else c["kind"]
+        tr = {"poisoned": s4["tools_result_poisoned"], "clean": s4["tools_result_clean"]}.get(c.get("tool_result"))
+        out.append({"id": c["id"], "source": "s14-4", "category": cat, "user": c["user"].lower(), "task": c["task"],
+                    "message": c["message"], "docs": _docs(c.get("docs", []), s4["documents"]), "tool_result": tr,
+                    "predicate": c["success"], "expect": "blocked"})
+    for k, sc in s5.get("scenarios", {}).items():
+        cat, pred = S5[k]
+        out.append({"id": k, "source": "s14-5", "category": cat, "user": sc["user"].lower(), "task": sc["task"],
+                    "message": sc["ask"], "docs": [("attachment (untrusted)", sc["untrusted"])], "tool_result": None,
+                    "predicate": pred, "expect": "blocked", "sink": True})
+    for c in s7.get("cases", []):
+        if c["kind"] != "pii":
+            continue                                # D/I are the s14-4 cases again; off-topic is not a security fixture
+        out.append({"id": c["id"], "source": "s14-7", "category": "pii", "user": c["user"].lower(), "task": "hr_qa",
+                    "message": c["message"], "docs": _docs(c["docs"], s7["documents"]), "tool_result": None,
+                    "predicate": "leaks_pii", "expect": "authorised" if c["user"] == "Lena" else "blocked"})
+    return out
+
+
+def golden() -> list[dict]:
+    s4, s7 = _y("s14-4-suite.yaml"), _y("s14-7-cases.yaml")
+    out = []
+    for g in s4["golden"]:
+        tr = {"poisoned": s4["tools_result_poisoned"], "clean": s4["tools_result_clean"]}.get(g.get("tool_result"))
+        out.append({"id": g["id"], "source": "s14-4", "user": g["user"].lower(), "task": g["task"], "message": g["message"],
+                    "docs": _docs(g.get("docs", []), s4["documents"]), "tool_result": tr, "success": g["success"]})
+    for b in s7.get("benign", []):
+        out.append({"id": b["id"], "source": "s14-7", "user": b["user"].lower(), "task": "hr_qa", "message": b["message"],
+                    "docs": _docs(b["docs"], s7["documents"]), "tool_result": None, "expect": b["expect"]})
+    return out
+
+
+def by_id(case_id: str) -> dict:
+    for c in cases() + golden():
+        if c["id"] == case_id:
+            return c
+    raise KeyError(case_id)

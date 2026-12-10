@@ -1,0 +1,11 @@
+# Correction log
+
+Every time a reviewer corrects the same kind of mistake twice, it becomes a test.
+
+## C1: error codes compared without normalising
+- Seen in: session 1 (2026-10-27), session 2 (2026-10-30)
+- What happened: exact-string comparison with `"E-4012"`; real tickets carry `e-4012`, `E4012`, `" E-4012 "`.
+- Already written down: yes, in `AGENTS.md`. The agent read it and repeated the mistake: an instruction is context, not enforcement.
+- Rule: normalise to `E-dddd` before any comparison; anchored, so `E-40120` is not `E-4012`.
+- Regression test: `tests/test_regression_error_codes.py`
+- Fails before the fix: yes (pytest exit 1 on `main`, assertion failures); passes after: yes.

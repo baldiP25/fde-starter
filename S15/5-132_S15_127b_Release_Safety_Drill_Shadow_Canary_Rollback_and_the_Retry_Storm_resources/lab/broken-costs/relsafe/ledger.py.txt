@@ -1,0 +1,105 @@
+"""Per-tenant cost ledger. Every attempt that the provider bills is charged to someone.
+
+Rules (Section 15 Video 8: "retries, fallbacks, failed runs ... all stay on top"):
+  * every attempt is recorded: first attempts, retries, timeouts, errors, overloads (billed or not);
+  * the cost of an attempt is what the provider bills for it (billed tokens x the model's price);
+  * shadow attempts are charged to the platform account SHADOW_ACCOUNT, never to the tenant - the tenant did
+    not ask for them and their budget must not pay for our release testing;
+  * the ledger must reconcile with the provider's invoice (same total, to the cent and below).
+Prices are ILLUSTRATIVE (fixtures/prices.json).
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+from dataclasses import dataclass, field
+
+SHADOW_ACCOUNT = "platform:shadow"
+
+
+@dataclass
+class Account:
+    cost: float = 0.0
+    retry_cost: float = 0.0
+    attempts: int = 0
+    retries: int = 0
+    failed_attempts: int = 0
+    requests: int = 0
+    successes: int = 0
+    by_version: dict[str, float] = field(default_factory=dict)
+    times: list[float] = field(default_factory=list)       # when each billed cost was recorded (ascending)
+    cumulative: list[float] = field(default_factory=list)  # running cost at those times
+
+
+class CostLedger:
+    def __init__(self, prices: dict[str, dict[str, float]], models: dict[str, str]):
+        """prices: model -> {"in": EUR per 1M tokens, "out": ...}; models: version -> model."""
+        self.prices, self.models = prices, models
+        self.accounts: dict[str, Account] = {}
+
+    def attempt_cost(self, version: str, billed_in: int, billed_out: int) -> float:
+        p = self.prices[self.models[version]]
+        return (billed_in * p["in"] + billed_out * p["out"]) / 1_000_000
+
+    def account(self, name: str) -> Account:
+        return self.accounts.setdefault(name, Account())
+
+    def record_attempt(self, tenant: str, version: str, kind: str, billed_in: int, billed_out: int, t: float,
+                       *, retry: bool = False, shadow: bool = False) -> float:
+        """Record one attempt; return its cost."""
+        # TODO 7: charge the right account (SHADOW_ACCOUNT for shadow attempts, else the tenant). Count the
+        # attempt; count it as a retry when retry=True (and add its cost to retry_cost); count it as failed
+        # when kind != "ok". Add the cost to cost and by_version[version]. If the cost is > 0, append t to
+        # times and the new running total to cumulative (spent() reads them). Return the cost.
+        if retry:
+            return 0.0  # (broken) only the first attempt is charged
+        acc = self.account(SHADOW_ACCOUNT if shadow else tenant)
+        cost = self.attempt_cost(version, billed_in, billed_out)
+        acc.attempts += 1
+        if retry:
+            acc.retries += 1
+            acc.retry_cost += cost
+        if kind != "ok":
+            acc.failed_attempts += 1
+        acc.cost += cost
+        acc.by_version[version] = acc.by_version.get(version, 0.0) + cost
+        if cost > 0:
+            acc.times.append(t)
+            acc.cumulative.append(acc.cost)
+        return cost
+
+    def record_outcome(self, tenant: str, good: bool) -> None:
+        """One finished user request (not denied) for this tenant."""
+        # TODO 8: count the request, and the success when good.
+        acc = self.account(tenant)
+        acc.requests += 1
+        acc.successes += int(good)
+
+    def spent(self, account: str, since: float = 0.0) -> float:
+        """Cost recorded for `account` at simulated time >= since."""
+        # TODO 9: use times/cumulative (bisect) so this stays fast: total cost minus the running total just
+        # before `since`. An unknown account has spent 0.
+        acc = self.accounts.get(account)
+        if acc is None or not acc.times:
+            return 0.0
+        i = bisect_left(acc.times, since)
+        before = acc.cumulative[i - 1] if i > 0 else 0.0
+        return acc.cost - before
+
+    def total(self) -> float:
+        return sum(a.cost for a in self.accounts.values())
+
+    def reconciles(self, invoice_eur: float, tol: float = 1e-9) -> bool:
+        return abs(self.total() - invoice_eur) <= tol
+
+    def report(self) -> dict[str, dict]:
+        """account -> cost, retry share, attempts per request and cost per successful request."""
+        out = {}
+        for name, a in sorted(self.accounts.items()):
+            out[name] = {
+                "cost_eur": a.cost, "retry_cost_eur": a.retry_cost, "attempts": a.attempts, "retries": a.retries,
+                "failed_attempts": a.failed_attempts, "requests": a.requests, "successes": a.successes,
+                "attempts_per_request": (a.attempts / a.requests) if a.requests else None,
+                "cost_per_success_eur": (a.cost / a.successes) if a.successes else None,
+            }
+        return out

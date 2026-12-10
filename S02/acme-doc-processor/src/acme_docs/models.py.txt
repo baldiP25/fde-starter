@@ -1,0 +1,86 @@
+"""Domain records: dataclasses for data, an enum for the departments."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, NamedTuple
+
+
+class Department(StrEnum):
+    HR = "hr"
+    ENG = "eng"
+    FINANCE = "finance"
+    COMMS = "comms"
+    OTHER = "other"
+
+    @classmethod
+    def from_path(cls, rel: Path) -> Department:
+        """The first folder in a relative path that names a department; else OTHER."""
+        for part in rel.parts:
+            if part in cls._value2member_map_ and part != cls.OTHER:
+                return cls(part)
+        return cls.OTHER
+
+
+class FileInfo(NamedTuple):
+    """One file in the inbox, before it is read."""
+
+    path: Path
+    department: Department
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class Document:
+    """A document that was read successfully. Immutable: a value, not a workspace."""
+
+    id: str                 # path relative to the inbox, e.g. "hr/handbook-2026.md"
+    path: Path
+    department: Department
+    text: str               # the first MAX_TEXT_CHARS characters (sources.py); the rest is not kept
+    sha256: str             # of the WHOLE file
+    size: int = 0           # bytes on disk
+    stats: dict[str, Any] = field(default_factory=dict, compare=False)   # lines, words, log levels, error codes
+
+    def __post_init__(self) -> None:
+        if not self.id.strip():
+            raise ValueError("Document.id must not be empty")
+        if len(self.sha256) != 64:
+            raise ValueError(f"{self.id}: sha256 must be 64 hex characters")
+
+    @property
+    def size_kb(self) -> float:
+        return self.size / 1024
+
+    @property
+    def truncated(self) -> bool:
+        return len(self.text.encode("utf-8")) < self.size
+
+
+@dataclass(frozen=True, slots=True)
+class Summary:
+    """What a summariser says about one document."""
+
+    department: str
+    doc_type: str
+    summary: str
+    key_facts: tuple[str, ...] = field(default_factory=tuple)
+
+
+def make_record(doc: Document, s: Summary, **extra: Any) -> dict[str, Any]:
+    """The JSON line we write for one processed document."""
+    return {
+        "id": doc.id,
+        "path": str(doc.path),
+        "sha256": doc.sha256,
+        "bytes": doc.size,
+        "stats": doc.stats,
+        "folder": doc.department.value,
+        "department": s.department,
+        "doc_type": s.doc_type,
+        "summary": s.summary,
+        "key_facts": list(s.key_facts),
+        **extra,
+    }

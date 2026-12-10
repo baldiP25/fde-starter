@@ -1,0 +1,76 @@
+"""NeMo Retriever family on the shared hosted NVIDIA API (includes network): embed + rerank six Acme passages.
+
+  python -m bench.retriever_probe [--embed-model ...] [--rerank-model ...]
+Writes results/retriever.json. Key from NVIDIA_API_KEY (never printed). Acme data is fictional (acme-rag corpus).
+A rerank 404 is reported, not hidden: model availability differs per account (pin names, test them: make check).
+"""
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import httpx
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--embed-model", default="nvidia/llama-nemotron-embed-vl-1b-v2")
+ap.add_argument("--rerank-model", default="nvidia/llama-nemotron-rerank-1b-v2")
+ap.add_argument("--out", default="results/retriever.json")
+A = ap.parse_args()
+KEY = os.environ.get("NVIDIA_API_KEY")
+if not KEY:
+    raise SystemExit("NVIDIA_API_KEY is not set (copy .env.example to .env and add your key)")
+H = {"Authorization": f"Bearer {KEY}", "Accept": "application/json"}
+EMBED_URL = "https://integrate.api.nvidia.com/v1/embeddings"
+EMBED_MODEL = A.embed_model
+RERANK_MODEL = A.rerank_model
+RERANK_URL = f"https://ai.api.nvidia.com/v1/retrieval/{RERANK_MODEL}/reranking"
+
+QUERY = "How many weeks of parental leave does an employee in Berlin get?"
+PASSAGES = [  # (label, text): five from the fictional acme-rag corpus, one distractor written for this probe
+    ("HR · Leave overview", "Besides annual and sick leave, Acme offers bereavement leave (five days), leave for jury service, and unpaid study leave by agreement. Acme's enhanced parental leave, by country, is set out in chapter 13 on page 14."),
+    ("HR p14 · Parental leave table", "Parental leave by country. United Kingdom: 12 weeks fully paid, notice 8 weeks before start. Germany: 16 weeks fully paid, notice 7 weeks before start. France: 14 weeks fully paid, notice 8 weeks before start."),
+    ("HR p14 · Statutory benefits", "Fully paid weeks are in addition to statutory benefits such as Elterngeld in Germany. Leave can be split into at most two blocks within 12 months of the birth or adoption."),
+    ("Runbook · E-4012", "E-4012 Issuer timeout: the card issuer did not answer within 8 seconds. Retry once after 30 seconds with the same idempotency key."),
+    ("Distractor · Berlin travel", "Travel to Berlin, Paris and London is booked through the travel portal; per diems follow the local rates in the travel policy."),
+    ("HR · Probation", "The probation period is six months. During probation either side may end the contract with two weeks' notice."),
+]
+
+
+def cos(a, b):
+    return sum(x * y for x, y in zip(a, b)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+
+
+out = {"source": "shared hosted NVIDIA API endpoint, includes network", "query": QUERY,
+       "passages": [p[0] for p in PASSAGES]}
+with httpx.Client(timeout=60) as c:
+    t = time.time()
+    r = c.post(EMBED_URL, headers=H, json={"model": EMBED_MODEL, "input": [p[1] for p in PASSAGES],
+                                            "input_type": "passage", "encoding_format": "float"})
+    out["embed_passages"] = {"status": r.status_code, "seconds": round(time.time() - t, 3)}
+    pv = [d["embedding"] for d in r.json()["data"]] if r.status_code == 200 else None
+    t = time.time()
+    r = c.post(EMBED_URL, headers=H, json={"model": EMBED_MODEL, "input": [QUERY],
+                                            "input_type": "query", "encoding_format": "float"})
+    out["embed_query"] = {"status": r.status_code, "seconds": round(time.time() - t, 3)}
+    if pv and r.status_code == 200:
+        qv = r.json()["data"][0]["embedding"]
+        out["embedding_dim"] = len(qv)
+        sims = [round(cos(qv, v), 4) for v in pv]
+        out["dense"] = sorted(({"passage": PASSAGES[i][0], "cosine": s} for i, s in enumerate(sims)),
+                              key=lambda d: -d["cosine"])
+    t = time.time()
+    r = c.post(RERANK_URL, headers=H, json={"model": RERANK_MODEL, "query": {"text": QUERY},
+                                             "passages": [{"text": p[1]} for p in PASSAGES]})
+    out["rerank"] = {"status": r.status_code, "seconds": round(time.time() - t, 3), "url": RERANK_URL}
+    if r.status_code == 200:
+        out["rerank"]["rankings"] = [{"passage": PASSAGES[x["index"]][0], "logit": round(x["logit"], 3)}
+                                     for x in r.json()["rankings"]]
+    else:
+        out["rerank"]["body"] = r.text[:200]
+
+p = Path(__file__).resolve().parents[1] / A.out
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(out, indent=1))
+print(json.dumps(out, indent=1))

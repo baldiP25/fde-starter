@@ -1,0 +1,78 @@
+"""Environment check: Python, keys (masked: no characters shown), live pings for the chat model, the vision model,
+the ASR provider and the TTS provider, ffmpeg, and the VAD model. Spends no ElevenLabs characters."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acme import config, nvidia  # noqa: E402
+
+OK, BAD = "ok  ", "FAIL"
+
+
+def row(status: str, name: str, detail: str) -> None:
+    print(f"{status} {name:16s} {detail}", flush=True)
+
+
+def main() -> int:
+    fails = 0
+    row(OK, "python", sys.version.split()[0])
+    key = config.nvidia_key()
+    row(OK if key else BAD, "NVIDIA_API_KEY", config.masked(key))
+    el = os.environ.get("ELEVENLABS_API_KEY", "")
+    row(OK, "ELEVENLABS_KEY", "set (" + str(len(el)) + " characters, not shown)" if el else "not set: local ASR + OS voice")
+    if not key:
+        return 1
+    try:
+        t0 = time.perf_counter()
+        txt = nvidia.chat([{"role": "user", "content": "Reply with the single word: ready"}], max_tokens=200)
+        row(OK, "chat", f"{config.CHAT_MODEL}: {txt[:30]!r} in {time.perf_counter() - t0:.2f} s")
+        t0 = time.perf_counter()
+        r = nvidia.vision("What error code is shown? Reply with the code only.", config.DATA / "assets/checkout_error.png",
+                          max_tokens=20)
+        row(OK, "vision", f"{config.VISION_MODEL}: {r['text']!r} in {time.perf_counter() - t0:.2f} s")
+    except Exception as e:  # noqa: BLE001
+        fails += 1
+        row(BAD, "NVIDIA API", f"{type(e).__name__}: {str(e)[:120]}")
+    try:
+        from speech import asr
+
+        p = asr.provider()
+        p.warm_up()
+        r = p.transcribe(asr.load_wav(config.DATA / "turns/priya_oncall.wav"))
+        row(OK, "ASR", f"{p.name}: {r['text']!r} in {r['seconds'] * 1000:.0f} ms")
+    except Exception as e:  # noqa: BLE001
+        fails += 1
+        row(BAD, "ASR", f"{type(e).__name__}: {str(e)[:120]}")
+    try:
+        from speech import tts
+
+        eng = tts.os_engine()
+        first, total, n = tts.first_audio("Ready.", eng)
+        row(OK, "TTS (local)", f"{eng.label}: first audio {first * 1000:.0f} ms")
+    except Exception as e:  # noqa: BLE001
+        row(BAD, "TTS (local)", f"{type(e).__name__}: {str(e)[:120]}")
+    if el:
+        import httpx
+
+        voice = os.environ.get("EL_ASSISTANT_VOICE", "21m00Tcm4TlvDq8ikWAM")
+        r = httpx.get(f"https://api.elevenlabs.io/v1/voices/{voice}", headers={"xi-api-key": el}, timeout=15)
+        name = r.json().get("name", "?").split(" - ")[0] if r.status_code == 200 else "?"
+        row(OK if r.status_code == 200 else BAD, "TTS ElevenLabs",
+            f"HTTP {r.status_code}: assistant voice {name!r}, eleven_flash_v2_5 streaming (no characters spent)")
+    try:
+        import imageio_ffmpeg
+
+        row(OK, "ffmpeg", f"bundled with imageio-ffmpeg {imageio_ffmpeg.__version__} (no system install needed)")
+    except ImportError:
+        row(BAD, "ffmpeg", "imageio-ffmpeg missing")
+    vad = Path(config.ROOT / "realtime/models/silero_vad.onnx")
+    row(OK if vad.exists() else BAD, "VAD", f"Silero ONNX {vad.stat().st_size / 1e6:.1f} MB + webrtcvad")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

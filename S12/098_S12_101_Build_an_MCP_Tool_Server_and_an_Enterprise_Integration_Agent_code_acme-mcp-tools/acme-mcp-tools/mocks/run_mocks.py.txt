@@ -1,0 +1,138 @@
+"""Start the LOCAL MOCKS (never real tenants) and a small viewer page.
+
+    python -m mocks.run_mocks
+
+  http://127.0.0.1:8400   LOCAL MOCK of the Globex Payments SOAP service (WSDL at /globex?wsdl)
+  http://127.0.0.1:8401   LOCAL MOCK of the Slack Web API   (POST /api/chat.postMessage)
+  http://127.0.0.1:8402   LOCAL MOCK of Jira Cloud REST v3  (issue create, comment, search/jql)
+  http://127.0.0.1:8403   LOCAL MOCK of the Teams Bot Connector (POST /v3/conversations/{id}/activities)
+  http://127.0.0.1:8409/  viewer: what each mock received (read-only HTML; JSON at /state)
+
+Every request is logged to stdout as one line.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from mocks import jira_mock, slack_mock, teams_mock
+from mocks.globex_soap import app as globex
+from server.integrations.httpkit import serve
+
+PORTS = {"globex": 8400, "slack": 8401, "jira": 8402, "teams": 8403, "viewer": 8409}
+SERVERS: dict = {}
+
+
+def log(line: str) -> None:
+    print(time.strftime("%H:%M:%S ") + line, flush=True)
+
+
+def logged(cls, name):
+    """Wrap a mock handler class so each request is logged (method, path, status)."""
+
+    class Logged(cls):
+        def send_response(self, code, message=None):
+            log(f"{name:5} {self.command} {self.path.split('?')[0]} -> {code}")
+            super().send_response(code, message)
+
+    return Logged
+
+
+def state() -> dict:
+    s, j, t = SERVERS["slack"], SERVERS["jira"], SERVERS["teams"]
+    return {
+        "slack": {"channels": slack_mock.CHANNELS, "messages": s.messages},
+        "jira": {"issues": list(j.issues.values())},
+        "teams": {"activities": t.activities},
+        **({"globex": {"calls": SERVERS["globex_state"].calls[-20:]}} if "globex_state" in SERVERS else {}),
+    }
+
+
+def _text(node) -> str:
+    """Plain text of an ADF doc (for display only): paragraphs joined with " · "."""
+    def flat(n):
+        return n.get("text", "") + "".join(flat(c) for c in n.get("content", [])) if isinstance(n, dict) else ""
+    return " · ".join(flat(p) for p in node.get("content", [])) if isinstance(node, dict) else ""
+
+
+def page() -> str:
+    st = state()
+    e = html.escape
+    slack = "".join(
+        f"<div class=msg><div class=hd>{e(m['blocks'][0]['text']['text']) if m.get('blocks') else e(m['text'])}</div>"
+        + "".join(f"<div class=f>{e(f['text'].replace('*', '')).replace(chr(10), ': ', 1)}</div>" for b in m.get("blocks", []) if b["type"] == "section" for f in b["fields"])
+        + "".join(f"<div class=ctx>{e(el['text'])}</div>" for b in m.get("blocks", []) if b["type"] == "context" for el in b["elements"])
+        + "".join(f"<span class=btn>{e(el['text']['text'])}</span>" for b in m.get("blocks", []) if b["type"] == "actions" for el in b["elements"])
+        + f"<div class=meta>#{e(slack_mock.CHANNELS.get(m['channel'], m['channel']))} · ts {e(m['ts'])} · bot {e(m['bot_id'])}</div></div>"
+        for m in st["slack"]["messages"]) or "<p class=none>no messages yet</p>"
+    jira = "".join(
+        f"<div class=msg><div class=hd>{e(i['key'])} · {e(i['fields']['summary'])}</div>"
+        f"<div class=f>labels: {e(', '.join(i['fields'].get('labels', [])))} · status: {e(i['fields']['status']['name'])}</div>"
+        f"<div class=ctx>{e(_text(i['fields'].get('description', {})))}</div>"
+        f"<div class=meta>{len(i['comments'])} comment(s)</div></div>"
+        for i in st["jira"]["issues"]) or "<p class=none>no issues yet</p>"
+    teams = "".join(
+        f"<div class=msg><div class=hd>{e(a['conversation'])}</div><div class=f>Adaptive Card "
+        f"{e(a['activity']['attachments'][0]['content'].get('version', '?'))}</div></div>"
+        for a in st["teams"]["activities"]) or "<p class=none>no cards yet</p>"
+    globex = ""
+    if "globex" in st:
+        rows = "".join(f"<div class=f>{time.strftime('%H:%M:%S', time.localtime(c['t']))} {e(c['path'])} → HTTP {c.get('status')}"
+                       f"{' · chaos: ' + e(c['chaos']) if c.get('chaos') not in (None, 'none') else ''}</div>"
+                       for c in st["globex"]["calls"][-6:]) or "<p class=none>no calls yet</p>"
+        globex = f"<section><h2>Globex SOAP <span class=badge>LOCAL MOCK</span></h2>{rows}</section>"
+    return f"""<!doctype html><html><head><meta charset=utf-8><title>Acme local mocks</title><style>
+body{{font:15px system-ui,sans-serif;background:#0f1424;color:#dfe6f5;margin:0;padding:24px}}
+h1{{font-size:22px;margin:0 0 4px}} .sub{{color:#8fa0c2;margin-bottom:18px}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:18px}} section{{background:#161d33;border:1px solid #2a365c;border-radius:12px;padding:14px 16px}}
+h2{{font-size:17px;margin:0 0 10px}} .badge{{font-size:11px;background:#5b3a07;color:#fcd34d;border-radius:6px;padding:2px 6px;margin-left:6px;vertical-align:middle}}
+.msg{{background:#0f1424;border:1px solid #2a365c;border-radius:10px;padding:10px 12px;margin-bottom:10px}}
+.hd{{font-weight:700;margin-bottom:6px}} .f{{color:#c7d2ea;margin:2px 0}} .ctx{{color:#9fb0d0;font-size:13px;margin-top:6px}}
+.meta{{color:#7183a8;font-size:12px;margin-top:6px}} .btn{{display:inline-block;margin-top:8px;background:#1f7a4d;color:#fff;border-radius:6px;padding:4px 10px;font-size:13px}}
+.none{{color:#7183a8}}</style></head><body>
+<h1>Acme · local mocks</h1><div class=sub>What the mocks received. Not Slack, not Jira, not Teams, not Globex: local stand-ins that implement the documented request shapes.</div>
+<div class=grid><section><h2>Slack · #payments-incidents <span class=badge>LOCAL MOCK</span></h2>{slack}</section>
+<section><h2>Jira · project OPS <span class=badge>LOCAL MOCK</span></h2>{jira}</section>
+<section><h2>Teams <span class=badge>LOCAL MOCK</span></h2>{teams}</section>{globex}</div></body></html>"""
+
+
+class Viewer(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        body, ctype = (json.dumps(state(), default=str).encode(), "application/json") if self.path == "/state" else (page().encode(), "text/html; charset=utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def start() -> None:
+    SERVERS["slack"], _ = serve(logged(slack_mock.SlackAPI, "slack"), port=PORTS["slack"], **slack_mock.make_state())
+    SERVERS["jira"], _ = serve(logged(jira_mock.JiraAPI, "jira"), port=PORTS["jira"], **jira_mock.make_state())
+    SERVERS["teams"], _ = serve(logged(teams_mock.TeamsAPI, "teams"), port=PORTS["teams"], **teams_mock.make_state())
+    SERVERS["globex"], _ = globex.serve(PORTS["globex"])
+    SERVERS["globex_state"] = globex.STATE
+    globex.ON_CALL = lambda c: log(f"globex POST {c['path']} -> {c['status']}" + (f"  (chaos: {c['chaos']})" if c.get("chaos") != "none" else ""))
+
+
+def main() -> None:
+    start()
+    viewer = ThreadingHTTPServer(("127.0.0.1", PORTS["viewer"]), Viewer)
+    log(f"LOCAL MOCK globex on http://127.0.0.1:{PORTS['globex']}/globex?wsdl  (SOAP 1.1 + 1.2)")
+    for k in ("slack", "jira", "teams"):
+        log(f"LOCAL MOCK {k:5} on http://127.0.0.1:{PORTS[k]}")
+    log(f"viewer           on http://127.0.0.1:{PORTS['viewer']}/")
+    try:
+        viewer.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

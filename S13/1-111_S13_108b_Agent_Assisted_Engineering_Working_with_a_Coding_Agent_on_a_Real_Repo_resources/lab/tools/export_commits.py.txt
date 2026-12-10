@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Export the commits on your task branch into a lab workspace (commits/*.patch + commits/META.toml).
+
+    python tools/export_commits.py --repo ../acme-wt-codes --to starter
+
+Refuses to export from main, from a dirty tree, or when the branch has no commits of its own.
+The grader rebuilds the repo from these patches; nothing else from your machine is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gitutil import git  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", required=True, help="your worktree (the checkout of the task branch)")
+    ap.add_argument("--to", required=True, help="lab workspace dir, e.g. starter")
+    ap.add_argument("--base", default="main")
+    a = ap.parse_args()
+    repo, ws = Path(a.repo).expanduser().resolve(), Path(a.to).resolve()
+    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if branch in ("main", "HEAD"):
+        raise SystemExit(f"refusing: you are on {branch!r}; work on a task branch")
+    if git(repo, "status", "--porcelain").strip():
+        raise SystemExit("refusing: uncommitted changes; commit or discard them first")
+    base = git(repo, "merge-base", a.base, "HEAD").strip()
+    n = int(git(repo, "rev-list", "--count", f"{base}..HEAD").strip())
+    if n == 0:
+        raise SystemExit("refusing: the branch has no commits of its own")
+    linked = git(repo, "rev-parse", "--git-dir").strip() != git(repo, "rev-parse", "--git-common-dir").strip()
+    out = ws / "commits"
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("*.patch"):
+        old.unlink()
+    git(repo, "format-patch", "-q", "--no-signature", "-o", str(out), f"{base}..HEAD")
+    (out / "META.toml").write_text(
+        f'branch = "{branch}"\nbase = "{base}"\ncommits = {n}\nlinked_worktree = {str(linked).lower()}\n')
+    print(f"exported {n} commit(s) from {branch} (base {base[:12]}, linked worktree: {linked}) -> {out}")
+
+
+if __name__ == "__main__":
+    main()

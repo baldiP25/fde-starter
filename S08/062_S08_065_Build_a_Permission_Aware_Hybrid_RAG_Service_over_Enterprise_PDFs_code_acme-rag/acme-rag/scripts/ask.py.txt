@@ -1,0 +1,33 @@
+"""Ask the running service a question as a test user and print the JSON response.
+
+    python scripts/ask.py bob "What was Q3 operating margin?"
+Same as: curl -s localhost:8000/ask -H "Authorization: Bearer $TOKEN" -d '{"question": "..."}'
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.api.auth import issue_token  # noqa: E402
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit('usage: python scripts/ask.py <user> "<question>"')
+    user, question = sys.argv[1], " ".join(sys.argv[2:])
+    url = os.getenv("ACME_URL", "http://127.0.0.1:8000")
+    t0 = time.time()
+    try:
+        r = httpx.post(f"{url}/ask", json={"question": question},
+                       headers={"Authorization": f"Bearer {issue_token(user)}"}, timeout=180)
+    except httpx.ConnectError:
+        sys.exit(f"cannot reach {url}: is `make serve` running in another terminal?")
+    print(json.dumps(r.json(), indent=2, ensure_ascii=False))
+    print(f"# HTTP {r.status_code} as {user} in {time.time() - t0:.1f} s", file=sys.stderr)

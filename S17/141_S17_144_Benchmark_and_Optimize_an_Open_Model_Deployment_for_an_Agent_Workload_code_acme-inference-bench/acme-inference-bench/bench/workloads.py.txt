@@ -1,0 +1,126 @@
+"""Two request shapes, both Acme-flavoured and deterministic.
+
+chat   short prompt (~100 tokens), long answer (up to 256 tokens)      -> decode-heavy
+agent  long prompt (~2,000 tokens: system prompt + 14 tool schemas + an incident thread),
+       short answer (a tool call, up to 48 tokens)                     -> prefill-heavy
+
+Every prompt starts with a unique request id, so no server can reuse a cached prefix from an earlier
+request. That is deliberate here (we want to measure plain prefill); Video 2 does the opposite.
+"""
+from __future__ import annotations
+
+import json
+
+CHAT_QUESTIONS = [
+    "Explain to a new Acme employee how parental leave works in Germany, step by step.",
+    "Explain to a new Acme employee how to request a new laptop, step by step.",
+    "Explain to a new Acme employee how expense reports work, step by step.",
+    "Explain to a new Acme employee how the on-call rotation for payments works, step by step.",
+    "Explain to a new Acme employee how to book a meeting room in the Berlin office, step by step.",
+    "Explain to a new Acme employee how performance reviews work, step by step.",
+    "Explain to a new Acme employee how to report a security incident, step by step.",
+    "Explain to a new Acme employee how remote-work days are approved, step by step.",
+]
+
+TOOLS = [
+    ("search_handbook", "Search the Acme HR Handbook 2026 and return matching passages with page numbers.",
+     {"query": "string", "country": "string", "top_k": "integer"}),
+    ("get_incident", "Fetch an incident record by id, including status, owner and timeline.",
+     {"incident_id": "string"}),
+    ("search_logs", "Search payment-service logs for an error code within a time window.",
+     {"error_code": "string", "service": "string", "since_minutes": "integer", "limit": "integer"}),
+    ("get_runbook", "Return the runbook for an error code or service.", {"key": "string"}),
+    ("page_oncall", "Page the on-call engineer for a team with a short message.",
+     {"team": "string", "message": "string", "severity": "string"}),
+    ("create_ticket", "Create a ticket in the IT service desk.",
+     {"title": "string", "body": "string", "priority": "string", "assignee": "string"}),
+    ("query_finance", "Run a read-only SQL query against the finance warehouse (finance role only).",
+     {"sql": "string"}),
+    ("get_employee", "Look up an employee's team, location and manager.", {"employee_id": "string"}),
+    ("list_deploys", "List recent deployments of a service.", {"service": "string", "hours": "integer"}),
+    ("rollback_deploy", "Roll back a deployment (requires human approval).",
+     {"service": "string", "deploy_id": "string", "reason": "string"}),
+    ("get_metrics", "Get a service metric time series (p50/p95 latency, error rate, throughput).",
+     {"service": "string", "metric": "string", "minutes": "integer"}),
+    ("send_message", "Send a chat message to a channel (requires human approval for external channels).",
+     {"channel": "string", "text": "string"}),
+    ("summarize_thread", "Summarize a chat thread by id.", {"thread_id": "string", "max_words": "integer"}),
+    ("check_permission", "Check whether a user may read a document.", {"user": "string", "doc_id": "string"}),
+]
+
+SYSTEM = (
+    "You are the Acme Corp operations assistant. You help employees with HR questions, IT requests and "
+    "production incidents. Rules: answer only from tool results; cite page numbers for handbook answers; "
+    "never reveal finance data to users outside the finance role; ask for human approval before any "
+    "rollback or external message; keep answers short. When you need information, reply with exactly one "
+    "tool call as JSON: {\"tool\": <name>, \"arguments\": {...}} and nothing else.\n\n"
+    "Policy notes:\n"
+    + "\n".join(
+        f"- Policy {i + 1}: requests from team members about {topic} must be logged with the request id, the "
+        f"employee id and the tool used; escalate to the {owner} owner if the answer is uncertain."
+        for i, (topic, owner) in enumerate([
+            ("parental leave", "HR"), ("payroll", "HR"), ("laptops", "IT"), ("access rights", "IT"),
+            ("payments incidents", "SRE"), ("deployments", "SRE"), ("finance reports", "Finance"),
+            ("security events", "Security"), ("customer data", "Privacy"), ("travel", "HR"),
+            ("expenses", "Finance"), ("office facilities", "Facilities")])
+    )
+)
+
+INCIDENT_THREAD = [
+    ("Priya", "Payments are failing for some customers in the EU. Error E-4012 started about 10 minutes ago."),
+    ("assistant", '{"tool": "get_incident", "arguments": {"incident_id": "INC-2291"}}'),
+    ("tool", "INC-2291: status=investigating, owner=payments-sre, opened 09:42, linked error E-4012, "
+             "affected region eu-central, 3.1% of payment attempts failing."),
+    ("Priya", "What changed recently? Anything deployed to the payment gateway this morning?"),
+]
+
+
+def tool_schemas() -> str:
+    out = []
+    for name, desc, params in TOOLS:
+        out.append(json.dumps({"type": "function", "function": {
+            "name": name, "description": desc,
+            "parameters": {"type": "object",
+                           "properties": {k: {"type": v, "description": f"The {k.replace('_', ' ')}."}
+                                          for k, v in params.items()},
+                           "required": list(params)}}}, indent=1))
+    return "\n".join(out)
+
+
+def chat_request(i: int, max_tokens: int = 256) -> tuple[str, list[dict], int]:
+    rid = f"chat-{i:03d}"
+    q = CHAT_QUESTIONS[i % len(CHAT_QUESTIONS)]
+    msgs = [{"role": "system", "content": f"Request id {rid}. You are a friendly Acme Corp HR and IT helper."},
+            {"role": "user", "content": q + " Use about 250 words."}]
+    return rid, msgs, max_tokens
+
+
+def agent_request(i: int, max_tokens: int = 48) -> tuple[str, list[dict], int]:
+    rid = f"agent-{i:03d}"
+    sys = f"Request id {rid}.\n" + SYSTEM + "\n\nAvailable tools:\n" + tool_schemas()
+    msgs = [{"role": "system", "content": sys}]
+    for who, text in INCIDENT_THREAD:
+        if who == "assistant":
+            msgs.append({"role": "assistant", "content": text})
+        elif who == "tool":
+            msgs.append({"role": "user", "content": "Tool result: " + text})
+        else:
+            msgs.append({"role": "user", "content": f"{who}: {text}"})
+    return rid, msgs, max_tokens
+
+
+def make(workload: str, n: int, start: int = 0, **kw) -> list[tuple[str, list[dict], int]]:
+    f = chat_request if workload == "chat" else agent_request
+    return [f(start + i, **kw) for i in range(n)]
+
+
+def from_jsonl(path, n: int, start: int = 0, max_tokens: int | None = None) -> list[tuple[str, list[dict], int]]:
+    """Requests from a file written by `make workload` (workloads/agent.jsonl, workloads/rag.jsonl).
+    Wraps around when n exceeds the file; request ids stay unique."""
+    rows = [json.loads(x) for x in open(path, encoding="utf-8") if x.strip()]
+    out = []
+    for i in range(start, start + n):
+        r = rows[i % len(rows)]
+        rid = r["id"] if i < len(rows) else f"{r['id']}-r{i // len(rows)}"
+        out.append((rid, r["messages"], max_tokens or r["max_tokens"]))
+    return out

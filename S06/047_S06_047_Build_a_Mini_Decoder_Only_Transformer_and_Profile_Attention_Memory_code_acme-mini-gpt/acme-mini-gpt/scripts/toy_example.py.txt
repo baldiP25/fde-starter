@@ -1,0 +1,41 @@
+"""The 4-token worked example shown in the video (hand-picked toy vectors, real math).
+
+Tokens: service, raised, E-4012, it.  Features: [noun, action, system, pronoun].
+"""
+import math
+
+import torch
+import torch.nn.functional as F
+
+torch.set_printoptions(precision=2, sci_mode=False)
+TOKENS = ["service", "raised", "E-4012", "it"]
+
+X = torch.tensor([[1., 0, 1, 0],    # service: a noun, a system
+                  [0., 1, 0, 0],    # raised:  an action
+                  [1., 0, 0, 0],    # E-4012:  a noun
+                  [0., 0, 0, 1]])   # it:      a pronoun
+W_Q = torch.tensor([[0., 1, 0, 0],  # nouns look for an action
+                    [1., 0, 0, 0],  # actions look for nouns
+                    [0., 0, 0, 0],
+                    [2., 0, 2, 0]])  # pronouns look for a noun that is a system
+W_K = torch.eye(4)  # toy: keys and values are the features themselves
+W_V = torch.eye(4)
+
+Q, K, V = X @ W_Q, X @ W_K, X @ W_V
+d_k = Q.size(-1)
+scores = Q @ K.T                     # [T, T]
+scaled = scores / math.sqrt(d_k)     # divide by sqrt(4) = 2
+weights_full = scaled.softmax(dim=-1)
+mask = torch.ones(4, 4, dtype=torch.bool).triu(1)
+masked = scaled.masked_fill(mask, float("-inf"))
+weights = masked.softmax(dim=-1)     # causal
+out = weights @ V
+
+for name, m in [("Q", Q), ("K", K), ("V", V), ("scores = Q @ K.T", scores),
+                ("scaled = scores / 2", scaled), ("softmax, no mask", weights_full),
+                ("masked", masked), ("weights (causal)", weights), ("out = weights @ V", out)]:
+    print(f"{name}\n{m}\n")
+print("row sums:", weights.sum(dim=-1))
+ref = F.scaled_dot_product_attention(Q[None, None], K[None, None], V[None, None], is_causal=True)[0, 0]
+print("SDPA max abs diff:", (ref - out).abs().max().item())
+print("allclose:", torch.allclose(ref, out, atol=1e-6))

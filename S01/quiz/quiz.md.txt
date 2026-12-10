@@ -1,0 +1,210 @@
+# Quiz: FDE Role and GenAI System Fundamentals
+
+Generative AI FDE Program · Module 0: Welcome to the Generative AI FDE Program · Module 0, Video 7
+
+Choose one answer per question. Each question has exactly one correct option.
+
+## Round 1: The role (Videos 1–2)
+
+### Q1. Acme's assistant demo wowed the executives, then fell apart on real documents and real users. What is the forward deployed engineer's job here?
+
+*scenario*
+
+- **A.** Swap in a bigger model and run the demo again
+- **B.** Write a better slide deck for the next executive meeting
+- **C.** Embed with Acme's teams, find the real problem, and take a solution all the way to production
+- **D.** Hand the prototype to Acme's IT team and move on
+
+**Answer:** C. Embed with Acme's teams, find the real problem, and take a solution all the way to production
+
+**Why:** An FDE discovers the real problem with users, maps data and systems, prototypes fast, and takes it to production with security, evals and monitoring.
+
+**Source:** Module 0, Video 1: What is a Generative AI Forward Deployed Engineer?
+
+### Q2. How should you measure an FDE's success?
+
+*multiple choice*
+
+- **A.** A business outcome, adopted in production
+- **B.** Number of impressive demos delivered
+- **C.** Lines of code shipped per week
+- **D.** The model's score on a public benchmark
+
+**Answer:** A. A business outcome, adopted in production
+
+**Why:** Demos don't count until real users rely on the system in production.
+
+**Source:** Module 0, Video 1: What is a Generative AI Forward Deployed Engineer?
+
+### Q3. Acme's policy assistant passes every unit test, yet users keep reporting wrong answers. What did a pure software engineering mindset miss?
+
+*scenario*
+
+- **A.** The unit tests needed more mocks
+- **B.** The service should be rewritten in a faster language
+- **C.** Nothing: wrong answers are the users' fault
+- **D.** Model outputs are probabilistic: you need evals on real questions and monitoring in production
+
+**Answer:** D. Model outputs are probabilistic: you need evals on real questions and monitoring in production
+
+**Why:** Unit tests still matter, but they can't tell you whether answers are right. From SDE to AI FDE, tests are joined by evals and monitoring.
+
+**Source:** Module 0, Video 2: SDE vs AI Engineer vs AI FDE: How the Role Changes
+
+## Round 2: The stack (Video 3)
+
+### Q4. Prompts, RAG, knowledge graphs and memory. Which layer of the GenAI stack do they belong to?
+
+*multiple choice*
+
+- **A.** Models
+- **B.** Tools
+- **C.** Operations
+- **D.** Context
+
+**Answer:** D. Context
+
+**Why:** The context layer decides what the model gets to see for each request; the RAG and knowledge graph modules go deep here.
+
+**Source:** Module 0, Video 3: The Modern GenAI Stack: Models, Context, Tools, Orchestration, Trust & Operations
+
+### Q5. Bob in finance may see Acme's quarterly margins. Alice, with all-employee access, must not. Which layer enforces that?
+
+*scenario*
+
+- **A.** Models
+- **B.** Trust
+- **C.** Orchestration
+- **D.** Tools
+
+**Answer:** B. Trust
+
+**Why:** Permissions live in the trust layer, next to guardrails, evals, citations, privacy and governance.
+
+**Source:** Module 0, Video 3: The Modern GenAI Stack: Models, Context, Tools, Orchestration, Trust & Operations
+
+### Q6. Acme's AI bill doubles overnight, and nobody can tell which requests caused it. Which layer was neglected?
+
+*scenario*
+
+- **A.** Operations
+- **B.** Context
+- **C.** Tools
+- **D.** Models
+
+**Answer:** A. Operations
+
+**Why:** Tracing and cost control (operations) show where the money went. The model is one layer; most FDE work is in the other five.
+
+**Source:** Module 0, Video 3: The Modern GenAI Stack: Models, Context, Tools, Orchestration, Trust & Operations
+
+## Round 3: Agents (Video 4)
+
+### Q7. What makes a system an agent, rather than a fixed workflow?
+
+*multiple choice*
+
+- **A.** It calls more than one API
+- **B.** It uses the biggest model available
+- **C.** The model chooses the next step, in a loop: plan, act, observe
+- **D.** It has a chat interface
+
+**Answer:** C. The model chooses the next step, in a loop: plan, act, observe
+
+**Why:** In an agent the model decides the next step in a loop; in a workflow, you wrote the steps.
+
+**Source:** Module 0, Video 4: From LLM Apps to Agentic Workflows and Autonomous Agents
+
+### Q8. ReAct (Yao et al., 2022). What is the core idea?
+
+*multiple choice*
+
+- **A.** Retrain the model after every user reaction
+- **B.** Interleave reasoning with actions, and feed each observation back in
+- **C.** A JavaScript library for building agent UIs
+- **D.** Cache model responses to cut latency
+
+**Answer:** B. Interleave reasoning with actions, and feed each observation back in
+
+**Why:** ReAct interleaves reasoning traces with actions (tool calls) and uses the observations to decide the next step.
+
+**Source:** Module 0, Video 4: From LLM Apps to Agentic Workflows and Autonomous Agents. Reference: Yao et al., 2022, "ReAct: Synergizing Reasoning and Acting in Language Models", arXiv:2210.03629
+
+### Q9. Acme wants employees to ask policy questions, answered from the HR handbook. Where do you start on the autonomy spectrum?
+
+*scenario*
+
+- **A.** A multi-agent system with long-running planners
+- **B.** A fully autonomous agent with write access to HR systems
+- **C.** Fine-tune a model before building anything
+- **D.** A RAG pipeline: retrieve, then generate
+
+**Answer:** D. A RAG pipeline: retrieve, then generate
+
+**Why:** Start with the simplest thing that works. Autonomy is a dial: turn it up only as far as your evals and guardrails can follow.
+
+**Source:** Module 0, Video 4: From LLM Apps to Agentic Workflows and Autonomous Agents
+
+## Round 4: You and your setup (Videos 5–6)
+
+### Q10. You've just reproduced a screencast on your own machine. What's the next step in the study loop?
+
+*scenario*
+
+- **A.** Change one thing, measure it with an eval, and write it up
+- **B.** Move straight on to the next module
+- **C.** Watch it again at double speed
+- **D.** Delete the code: it's done
+
+**Answer:** A. Change one thing, measure it with an eval, and write it up
+
+**Why:** Watch, reproduce, change one thing, measure with an eval, write it up: that is how every module ends with something you can show.
+
+**Source:** Module 0, Video 5: How to Use This Program and Build Your Portfolio
+
+### Q11. Why give every project its own virtual environment (python -m venv .venv)?
+
+*multiple choice*
+
+- **A.** It makes Python code run faster
+- **B.** Git refuses to work without one
+- **C.** It isolates each project's packages, so the setup is reproducible and projects don't clash
+- **D.** It encrypts your API keys
+
+**Answer:** C. It isolates each project's packages, so the setup is reproducible and projects don't clash
+
+**Why:** A per-project environment pins that project's packages, so anyone can rebuild the same setup.
+
+**Source:** Module 0, Video 6: Hands-on: Development Environment Setup (Python, Git, VS Code, Docker, API Keys)
+
+### Q12. You just pushed a commit that contains your API key. What is the right move?
+
+*scenario*
+
+- **A.** Delete the key in the next commit and carry on
+- **B.** Revoke and rotate the key now, then keep secrets in a gitignored .env file
+- **C.** Make the repository private and hope nobody saw it
+- **D.** Rename the variable that holds it
+
+**Answer:** B. Revoke and rotate the key now, then keep secrets in a gitignored .env file
+
+**Why:** Deleting it in a later commit doesn't remove it from Git history. Rotate first, then load secrets from a .env file that Git ignores.
+
+**Source:** Module 0, Video 6: Hands-on: Development Environment Setup (Python, Git, VS Code, Docker, API Keys)
+
+## Answer key
+
+| Q | Answer | Source |
+|---|---|---|
+| 1 | C | Video 1 |
+| 2 | A | Video 1 |
+| 3 | D | Video 2 |
+| 4 | D | Video 3 |
+| 5 | B | Video 3 |
+| 6 | A | Video 3 |
+| 7 | C | Video 4 |
+| 8 | B | Video 4 |
+| 9 | D | Video 4 |
+| 10 | A | Video 5 |
+| 11 | C | Video 6 |
+| 12 | B | Video 6 |

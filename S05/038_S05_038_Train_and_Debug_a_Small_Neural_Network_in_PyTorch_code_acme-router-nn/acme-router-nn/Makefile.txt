@@ -1,0 +1,70 @@
+# acme-router-nn: a small PyTorch network that routes Acme employee messages to
+# hr / it / payments-oncall / finance. Generative AI FDE Program, Section 5.
+# Windows (no make): see README.md for the PowerShell commands.
+PYTHON ?= python3
+PY ?= .venv/bin/python
+MLFLOW ?= .venv/bin/mlflow
+DEVICE ?= auto
+ARGS ?=
+TEXT ?= How many weeks of parental leave do I get in Germany?
+
+.PHONY: setup data one-step train eval predict debug overfit-batch lr-find sweep-act amp accum track test paraphrase clean
+
+setup:
+	$(PYTHON) -m venv .venv
+	$(PY) -m pip install -r requirements.txt
+
+# ~4,000 synthetic messages (deterministic), splits, leakage report
+data:
+	$(PY) data/make_tickets.py
+	$(PY) -m acme_router.data
+
+# one forward + backward pass: shapes, initial loss vs ln(4), gradient norm per layer
+one-step:
+	$(PY) scripts/one_step.py
+
+# make train DEVICE=cpu|mps|cuda ARGS="--amp bf16 --epochs 10"
+train:
+	$(PY) -m acme_router.train --device $(DEVICE) $(ARGS)
+
+eval:
+	$(PY) -m acme_router.eval
+
+predict:
+	$(PY) -m acme_router.predict "$(TEXT)"
+
+# the debugging checklist (Karpathy's recipe) with train.py's defaults
+debug:
+	$(PY) -m acme_router.debug --device $(DEVICE)
+
+overfit-batch:
+	$(PY) -m acme_router.debug --only overfit --device $(DEVICE)
+
+lr-find:  # writes reports/lr_find.png
+	$(PY) -m acme_router.lr_find --device $(DEVICE)
+
+sweep-act:  # writes reports/activations.csv
+	$(PY) -m acme_router.sweep cpu
+
+amp:  # autocast bf16 and fp16 (fp16 uses a GradScaler); compare in make track
+	$(PY) -m acme_router.train --device $(DEVICE) --amp bf16 --out models/amp-bf16.pt
+	$(PY) -m acme_router.train --device $(DEVICE) --amp fp16 --out models/amp-fp16.pt
+
+accum:  # batch 64 vs 4 micro-batches of 16 (same effective batch)
+	$(PY) -m acme_router.train --device $(DEVICE) --batch-size 64 --accum 1 --out models/b64x1.pt
+	$(PY) -m acme_router.train --device $(DEVICE) --batch-size 16 --accum 4 --out models/b16x4.pt
+
+# MLflow UI on http://127.0.0.1:5050 (port 5000 is AirPlay Receiver on macOS)
+track:
+	$(MLFLOW) ui --backend-store-uri sqlite:///mlflow.db --port 5050
+
+test:
+	$(PY) -m pytest -q
+
+# optional: refresh the cached NVIDIA API paraphrases (needs NVIDIA_API_KEY; the cache is committed)
+paraphrase:
+	$(PY) data/paraphrase_nvidia.py
+
+clean:
+	rm -rf reports mlflow.db mlruns mlartifacts .pytest_cache data/tickets.csv data/splits.json \
+		models/last.pt models/amp-*.pt models/b*x*.pt models/sweep.pt

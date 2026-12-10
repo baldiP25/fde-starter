@@ -1,0 +1,33 @@
+"""Download the draft model for speculative decoding (Qwen/Qwen2.5-0.5B-Instruct, Apache-2.0, about 1 GB)
+into models/hf (this repo, not your global Hugging Face cache). Skips cleanly when downloads are blocked."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"          # one line of output, not a progress bar per file
+from local import models as M  # noqa: E402
+
+PATTERNS = ["*.json", "*.safetensors", "*.txt", "merges.txt", "vocab.json"]
+
+
+def main() -> int:
+    if M.available("draft-bf16"):
+        print(f"draft model already here: {M.weight_bytes('draft-bf16') / 1e9:.2f} GB")
+        return 0
+    from huggingface_hub import snapshot_download
+    t0 = time.time()
+    try:
+        p = snapshot_download(M.DRAFT, cache_dir=str(M.MODELS / "hf" / "hub"), allow_patterns=PATTERNS)
+    except Exception as e:  # noqa: BLE001 - offline, proxy, blocked host: skip, don't fail the pipeline
+        print(f"skipped: could not download {M.DRAFT} ({type(e).__name__}). Speculative decoding needs it.")
+        return 0
+    rel = Path(p).resolve().relative_to(M.ROOT.resolve())
+    print(f"downloaded {M.DRAFT} in {time.time() - t0:.0f} s: {M.weight_bytes('draft-bf16') / 1e9:.2f} GB -> {rel.parent.parent}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

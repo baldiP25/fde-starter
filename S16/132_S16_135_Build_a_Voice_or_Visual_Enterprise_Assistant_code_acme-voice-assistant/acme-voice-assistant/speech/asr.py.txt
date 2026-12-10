@@ -1,0 +1,171 @@
+"""Speech recognition behind one interface.
+
+    transcribe(audio, *, language="en", vocabulary=None) -> {"text", "words": [{text, start, end}], "seconds", "provider"}
+
+audio: int16 numpy array at 16 kHz mono (or a path to a 16 kHz WAV).
+
+Providers (ASR_PROVIDER in .env, default "whisper"):
+  whisper  LocalWhisperASR: Whisper small.en on this machine. Apple silicon: mlx-whisper
+           (mlx-community/whisper-small.en-mlx); Linux/Windows: faster-whisper ("small.en").
+           Weights download once from Hugging Face; offline afterwards (HF_HUB_OFFLINE=1).
+           vocabulary -> initial_prompt.
+  scribe   ScribeASR: ElevenLabs /v1/speech-to-text, model scribe_v2, vocabulary -> keyterms,
+           word timestamps. Needs ELEVENLABS_API_KEY (audio leaves the machine: check residency first).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import platform
+import time
+import uuid
+import wave
+from pathlib import Path
+
+import numpy as np
+
+SR = 16000
+VOCABULARY = ["Acme", "Priya", "Marco", "Lena", "E-4012", "E-4017", "P1", "Q3", "Elternzeit", "runbook", "HR Handbook"]
+
+
+def load_wav(path: str | Path) -> np.ndarray:
+    with wave.open(str(path)) as w:
+        if w.getframerate() != SR or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(f"{path}: need 16 kHz mono 16-bit WAV")
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).copy()
+
+
+def wav_bytes(x: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(np.asarray(x, dtype=np.int16).tobytes())
+    return buf.getvalue()
+
+
+class ASRUnavailable(RuntimeError):
+    pass
+
+
+class LocalWhisperASR:
+    name = "whisper-small.en (local)"
+
+    def __init__(self, model: str | None = None):
+        self.apple = platform.system() == "Darwin" and platform.machine() == "arm64"
+        self.model = model or ("mlx-community/whisper-small.en-mlx" if self.apple else "small.en")
+        self._fw = None
+        if self.cached() and "HF_HUB_OFFLINE" not in os.environ:
+            os.environ["HF_HUB_OFFLINE"] = "1"        # weights are here: never call Hugging Face again
+
+    def cached(self) -> bool:
+        repo = self.model if "/" in self.model else f"Systran/faster-whisper-{self.model}"
+        home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+        snap = home / "hub" / ("models--" + repo.replace("/", "--")) / "snapshots"
+        return snap.exists() and any(snap.iterdir())
+
+    def _faster(self):
+        if self._fw is None:
+            try:
+                from faster_whisper import WhisperModel
+            except ImportError as e:
+                raise ASRUnavailable("faster-whisper is not installed (pip install faster-whisper)") from e
+            self._fw = WhisperModel(self.model, device="cpu", compute_type="int8")
+        return self._fw
+
+    def transcribe(self, audio, *, language: str = "en", vocabulary: list[str] | None = None,
+                   word_timestamps: bool = False) -> dict:
+        x = load_wav(audio) if isinstance(audio, (str, Path)) else np.asarray(audio, dtype=np.int16)
+        f = x.astype(np.float32) / 32768.0
+        prompt = ("Acme terms: " + ", ".join(vocabulary) + ".") if vocabulary else None
+        t0 = time.perf_counter()
+        try:
+            if self.apple:
+                import mlx_whisper
+
+                out = mlx_whisper.transcribe(f, path_or_hf_repo=self.model, language=language, temperature=0.0,
+                                             condition_on_previous_text=False, initial_prompt=prompt,
+                                             word_timestamps=word_timestamps, without_timestamps=not word_timestamps)
+                text = out["text"].strip()
+                words = [{"text": w["word"].strip(), "start": w["start"], "end": w["end"]}
+                         for s in out.get("segments", []) for w in s.get("words", [])]
+            else:
+                segs, _ = self._faster().transcribe(f, language=language, initial_prompt=prompt, beam_size=1,
+                                                   word_timestamps=word_timestamps, condition_on_previous_text=False)
+                segs = list(segs)
+                text = " ".join(s.text.strip() for s in segs).strip()
+                words = [{"text": w.word.strip(), "start": w.start, "end": w.end} for s in segs for w in (s.words or [])]
+        except (OSError, ValueError) as e:
+            msg = str(e)
+            if "offline" in msg.lower() or "connect" in msg.lower() or "not found" in msg.lower():
+                raise ASRUnavailable(f"Whisper weights for {self.model} are not available offline: run once with "
+                                     "network access to download them (Hugging Face), then set HF_HUB_OFFLINE=1") from e
+            raise
+        return {"text": text, "words": words, "seconds": round(time.perf_counter() - t0, 3), "provider": self.name}
+
+    def warm_up(self) -> None:
+        self.transcribe(np.zeros(SR, dtype=np.int16))
+
+
+class ScribeASR:
+    name = "ElevenLabs Scribe v2"
+    URL = "https://api.elevenlabs.io/v1/speech-to-text"
+
+    def __init__(self, model: str = "scribe_v2"):
+        self.model = model
+        if not os.environ.get("ELEVENLABS_API_KEY"):
+            raise ASRUnavailable("ELEVENLABS_API_KEY is not set")
+
+    def transcribe(self, audio, *, language: str = "en", vocabulary: list[str] | None = None,
+                   word_timestamps: bool = True) -> dict:
+        import httpx
+
+        x = load_wav(audio) if isinstance(audio, (str, Path)) else np.asarray(audio, dtype=np.int16)
+        data = {"model_id": self.model, "language_code": language, "tag_audio_events": "false",
+                "timestamps_granularity": "word"}
+        fields = list(data.items()) + [("keyterms", k) for k in (vocabulary or [])]
+        boundary = uuid.uuid4().hex
+        body = bytearray()
+        for k, v in fields:
+            body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                 "Content-Type: audio/wav\r\n\r\n").encode() + wav_bytes(x) + b"\r\n"
+        body += f"--{boundary}--\r\n".encode()
+        t0 = time.perf_counter()
+        r = httpx.post(self.URL, content=bytes(body), timeout=60,
+                       headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"],
+                                "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        if r.status_code != 200:
+            raise ASRUnavailable(f"Scribe HTTP {r.status_code}: {r.text[:200]}")
+        res = r.json()
+        secs = time.perf_counter() - t0
+        from acme import config
+
+        log = config.VAR / "el_usage.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"api": "stt", "model": self.model, "audio_s": round(len(x) / SR, 2), "ts": time.time()}) + "\n")
+        words = [{"text": w["text"], "start": w["start"], "end": w["end"]} for w in res.get("words", [])
+                 if w.get("type") == "word"]
+        return {"text": res.get("text", "").strip(), "words": words, "seconds": round(secs, 3), "provider": self.name}
+
+    def warm_up(self) -> None:
+        pass
+
+
+_cache: dict[str, object] = {}
+
+
+def provider(name: str | None = None):
+    name = (name or os.environ.get("ASR_PROVIDER") or "whisper").lower()
+    if name not in _cache:
+        _cache[name] = ScribeASR() if name == "scribe" else LocalWhisperASR()
+    return _cache[name]
+
+
+def transcribe(audio, *, language: str = "en", vocabulary: list[str] | None = None, provider_name: str | None = None,
+               word_timestamps: bool = False) -> dict:
+    return provider(provider_name).transcribe(audio, language=language, vocabulary=vocabulary,
+                                              word_timestamps=word_timestamps)

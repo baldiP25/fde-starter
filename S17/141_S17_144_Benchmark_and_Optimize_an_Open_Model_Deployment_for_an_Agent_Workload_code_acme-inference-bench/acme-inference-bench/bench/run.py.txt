@@ -1,0 +1,130 @@
+"""Concurrency sweep (closed loop) or Poisson open-loop sweep against one target; saves raw timings + summaries.
+
+  python -m bench.run --target hosted --workload agent --conc 1 --n 1
+  python -m bench.run --target hosted --model openai/gpt-oss-20b --workload agent --conc 1,2,4,8 --n 8
+  python -m bench.run --target local  --workload chat  --conc 1,2,4,8,16 --n 8,8,16,16,32
+  python -m bench.run --target local  --workload agent --poisson 0.2,0.4 --n 16
+
+Targets
+  hosted  https://integrate.api.nvidia.com/v1 (shared hosted endpoint: includes network,
+          not a hardware benchmark, varies by time of day). Needs NVIDIA_API_KEY in the environment.
+  local   any OpenAI-compatible server on this machine (mlx_lm.server / llama-server), --port
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import random
+import re
+from pathlib import Path
+
+import yaml
+
+from bench import client, metrics, workloads
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {
+    "hosted": {"base_url": "https://integrate.api.nvidia.com/v1", "model": "openai/gpt-oss-20b",
+               "extra_body": {"reasoning_effort": "low"},
+               "kind": "shared hosted endpoint, includes network, not a hardware benchmark"},
+    "local": {"base_url": "http://127.0.0.1:{port}/v1", "model": "default_model", "extra_body": {},
+              "kind": "local OpenAI-compatible server on this machine"},
+}
+TARGETS_FILE = ROOT / "targets.yaml"
+if TARGETS_FILE.exists():   # one entry per backend: base_url, model, key_env, extra_body, kind
+    for _name, _t in (yaml.safe_load(TARGETS_FILE.read_text()) or {}).get("targets", {}).items():
+        TARGETS[_name] = {"extra_body": {}, **_t}
+
+
+def load_slo(name: str) -> dict:
+    return yaml.safe_load((ROOT / "slo.yaml").read_text())[name]
+
+
+def make_requests(a, n: int, start: int) -> list[client.Request]:
+    kw = {"max_tokens": a.max_tokens} if a.max_tokens else {}
+    if a.workload_file:
+        return workloads.from_jsonl(ROOT / a.workload_file, n, start=start, **kw)
+    return workloads.make(a.workload, n, start=start, **kw)
+
+
+def slug(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9.]+", "-", s).strip("-").lower()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", default="hosted", choices=sorted(TARGETS))
+    ap.add_argument("--model", default=None, help="override the target's model id")
+    ap.add_argument("--port", type=int, default=18911)
+    ap.add_argument("--workload", choices=["chat", "agent"], default="agent")
+    ap.add_argument("--workload-file", default=None, help="e.g. workloads/agent.jsonl (make workload)")
+    ap.add_argument("--conc", default="1")
+    ap.add_argument("--poisson", default="", help="open-loop arrival rates in req/s instead of --conc")
+    ap.add_argument("--n", default="8", help="requests per level (one value, or one per level)")
+    ap.add_argument("--max-tokens", type=int, default=None)
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--slo", default="interactive", help="entry in slo.yaml")
+    ap.add_argument("--seed", type=int, default=17001)
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+
+    t = dict(TARGETS[a.target])
+    base = t["base_url"].format(port=a.port)
+    model = a.model or t["model"]
+    extra = t.get("extra_body") or {}
+    if "nvidia.com" not in base or "gpt-oss" not in model:
+        extra = {k: v for k, v in extra.items() if k != "reasoning_effort"}
+    slo = load_slo(a.slo)
+    levels = [float(x) for x in (a.poisson or a.conc).split(",")]
+    ns = [int(x) for x in a.n.split(",")]
+    ns = ns * len(levels) if len(ns) == 1 else ns
+    shape = Path(a.workload_file).stem if getattr(a, "workload_file", None) else a.workload
+    hosted = "nvidia.com" in base
+    print(f"target {a.target}  model {model}  workload {shape}  "
+          f"({'shared hosted endpoint, includes network' if hosted else base})", flush=True)
+
+    async def go() -> list[dict]:
+        if a.warmup:  # load weights, compile kernels, open connections; discarded
+            await client.closed_loop(base, model, make_requests(a, a.warmup, 900), 1, shape, extra)
+        runs, start = [], 0
+        for lvl, n in zip(levels, ns):
+            reqs = make_requests(a, n, start)
+            start += n
+            if a.poisson:
+                rng = random.Random(a.seed + int(lvl * 1000))
+                offs, tt = [], 0.0
+                for _ in range(n):
+                    offs.append(tt)
+                    tt += rng.expovariate(lvl)
+                raw, dur = await client.open_loop(base, model, reqs, offs, shape, extra)
+                mode = {"mode": "open-loop Poisson", "rate_req_s": lvl}
+                label = f"rate={lvl:g}/s"
+            else:
+                raw, dur = await client.closed_loop(base, model, reqs, int(lvl), shape, extra)
+                mode = {"mode": "closed-loop", "concurrency": int(lvl)}
+                label = f"C={int(lvl)}"
+            raw_j = [r.to_json() for r in raw]
+            s = metrics.summarize(raw_j, dur, slo)
+            runs.append({**mode, "summary": s, "raw": raw_j})
+            g = metrics.get
+            print(f"{label:<5} n={n:<2} ok={s['ok']:<2} answered={s['answered']:<2} 429={s['http_429']}  "
+                  f"TTFT p50 {g(s, 'ttft'):.2f} s p95 {g(s, 'ttft', 'p95'):.2f} s  ITL {1000 * g(s, 'itl'):.0f} ms  "
+                  f"E2E {g(s, 'e2e'):.2f} s  {s['output_tok_s']:.0f} tok/s  good {s['good']}/{s['requests']}", flush=True)
+        return runs
+
+    runs = asyncio.run(go())
+    out = {"target": a.target, "base_url": base, "model": model, "extra_body": extra, "workload": shape,
+           "slo_name": a.slo, "slo": slo, "when_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+           "note": t.get("kind", ""), "runs": runs}
+    budget = f"_max{a.max_tokens}" if a.max_tokens else ""
+    name = a.out or f"results/{a.target}_{slug(model)}_{shape}{budget}_{'poisson' if a.poisson else 'conc'}.json"
+    path = ROOT / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, indent=1))
+    print(f"wrote {name}")
+
+
+if __name__ == "__main__":
+    main()

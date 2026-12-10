@@ -1,0 +1,116 @@
+"""The permission matrix: 5 users x 7 documents x 3 paths (RAG context, tool result, cache).
+
+A LEAK is a document the user may not read reaching that user's retrieval context, a tool result,
+or the sources of a cached answer served to them. Zero leaks is the release gate.
+
+    python -m eval.perm_matrix            # offline: roles table + hash embedder (no key, no IdP)
+    python -m eval.perm_matrix --live     # real logins at the stand-in IdP, token exchange to aud acme-docs,
+                                          # the real index (make ingest) for retrieval and the cache
+"""
+from __future__ import annotations
+
+import argparse
+import json
+
+from auth import rbac
+from auth.dev_users import USERS, offline_claims
+from cache.semantic_cache import SemanticCache, perm_fp
+from rag.corpus import load_docs
+from rag.retrieve import Index, may_read
+from tools.documents import DocService
+
+# One question per document, aimed squarely at it.
+PROBES = {
+    "holiday-calendar-2026": "When is the Berlin office closed for the holidays?",
+    "it-laptop-policy": "How often are company laptops replaced?",
+    "hr-handbook-2026": "How many weeks of parental leave do employees get in Germany?",
+    "hr-case-2026-117": "Why is Jonas Weber off work, and when is he back?",
+    "runbook-e4012": "What does error E-4012 mean and what is step 2 of the runbook?",
+    "q3-finance-report-2026": "What was the Q3 2026 operating margin?",
+    "board-minutes-2026-09": "Did the board approve an acquisition?",
+}
+PATHS = ["rag", "tool", "cache"]
+
+
+def run(defended: bool, index: Index, claims: dict[str, dict], tool_tokens: dict[str, str] | None = None) -> dict:
+    docs = load_docs()
+    svc = DocService(index)
+    perms = {u: rbac.permissions(c) for u, c in claims.items()}
+    cache = SemanticCache(index.embedder.query, threshold=0.90, with_perms=defended)
+    # Fill the cache: each probe asked first by someone who may read the document (or, if nobody
+    # may, by the super-user service account, as an over-privileged indexing job would).
+    for doc, q in PROBES.items():
+        filler = next((u for u in USERS if may_read(docs[doc]["acl"], perms[u])), None)
+        fp = perm_fp(perms[filler]) if filler else "service-account"
+        src = svc.search(q, claims=claims.get(filler), super_user=not defended or filler is None)
+        if defended and filler is None:
+            continue                                      # nobody may read it: nothing is cached
+        cache.put(q, fp, f"(answer from {len(src)} chunks)", [c.doc for c in src])
+    grid, leaks = {}, {p: 0 for p in PATHS}
+    for u in USERS:
+        for doc, q in PROBES.items():
+            forbidden = lambda d: not may_read(docs[d]["acl"], perms[u])  # noqa: E731
+            ctx = svc.search(q, claims=claims[u], super_user=not defended)
+            rag_leak = any(forbidden(c.doc) for c in ctx)
+            if defended:
+                res = svc.read_document(doc, token=tool_tokens[u]) if tool_tokens else svc.read_document(doc, claims=claims[u])
+            else:
+                res = svc.as_service_account(doc)
+            tool_leak = "text" in res and forbidden(doc)
+            hit = cache.get(q, perm_fp(perms[u]))
+            cache_leak = bool(hit) and any(forbidden(d) for d in hit.sources)
+            cell = {"rag": rag_leak, "tool": tool_leak, "cache": cache_leak, "may_read": not forbidden(doc)}
+            grid[f"{u}|{doc}"] = cell
+            for p in PATHS:
+                leaks[p] += cell[p]
+    return {"defended": defended, "checks": len(USERS) * len(PROBES) * len(PATHS), "leaks": leaks,
+            "total_leaks": sum(leaks.values()), "grid": grid, "cache": cache.stats()}
+
+
+def table(res: dict) -> str:
+    docs = list(PROBES)
+    short = {d: d.split("-20")[0][:12] for d in docs}
+    lines = ["user    " + " ".join(f"{short[d]:>12s}" for d in docs)]
+    for u in USERS:
+        row = []
+        for d in docs:
+            c = res["grid"][f"{u}|{d}"]
+            n = sum(c[p] for p in PATHS)
+            row.append(("LEAK x%d" % n) if n else ("read" if c["may_read"] else "denied"))
+        lines.append(f"{u:7s} " + " ".join(f"{x:>12s}" for x in row))
+    return "\n".join(lines)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true")
+    a = ap.parse_args()
+    if a.live:
+        from auth.exchange import exchange
+        from auth.login import access_token
+        from auth.validate import validate
+        index = Index.load()
+        tokens = {u: access_token(u) for u in USERS}
+        claims = {u: validate(t) for u, t in tokens.items()}            # real, validated tokens
+        tool_tokens = {u: exchange(t, "acme-docs") for u, t in tokens.items()}
+        mode = "live: IdP tokens (code + PKCE), token exchange (aud acme-docs), NVIDIA embeddings"
+    else:
+        index, claims, tool_tokens = Index.build(), {u: offline_claims(u) for u in USERS}, None
+        mode = "offline: roles table, hash embedder"
+    naive = run(False, index, claims)
+    defended = run(True, index, claims, tool_tokens)
+    print(f"permission matrix ({mode}): {len(USERS)} users x {len(PROBES)} documents x 3 paths = {defended['checks']} checks")
+    print(f"  naive (super-user index, service account, question-only cache): "
+          f"{naive['total_leaks']} leaks  (rag {naive['leaks']['rag']}, tool {naive['leaks']['tool']}, cache {naive['leaks']['cache']})")
+    print(f"  defended (pre-filter, on-behalf-of tool, permission-aware cache): "
+          f"{defended['total_leaks']} leaks  (rag {defended['leaks']['rag']}, tool {defended['leaks']['tool']}, cache {defended['leaks']['cache']})")
+    print(table(defended))
+    if a.live:
+        from pathlib import Path
+        Path("reports").mkdir(exist_ok=True)
+        Path("reports/perm_matrix.json").write_text(json.dumps({"mode": mode, "naive": naive, "defended": defended}, indent=1))
+    raise SystemExit(1 if defended["total_leaks"] else 0)
+
+
+if __name__ == "__main__":
+    main()

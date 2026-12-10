@@ -1,0 +1,24 @@
+"""Group split: no template and no (normalised) message is shared between train and test."""
+from acme_router.data import leakage, load_tickets, split
+
+
+def test_group_split_has_no_leakage():
+    df = load_tickets()
+    tr, va, te = split(df, "group")
+    assert leakage(df, tr, te) == (0, 0)
+    assert leakage(df, tr, va) == (0, 0)
+
+
+def test_random_split_leaks_templates():
+    df = load_tickets()
+    tr, _, te = split(df, "random")
+    dupes, shared = leakage(df, tr, te)
+    assert dupes > 0 and shared > 0  # why we don't split these rows at random
+
+
+def test_splits_are_disjoint_and_cover_everything():
+    df = load_tickets()
+    for mode in ("random", "group", "time"):
+        tr, va, te = map(set, split(df, mode))
+        assert not (tr & va or tr & te or va & te)
+        assert len(tr | va | te) == len(df["text"])

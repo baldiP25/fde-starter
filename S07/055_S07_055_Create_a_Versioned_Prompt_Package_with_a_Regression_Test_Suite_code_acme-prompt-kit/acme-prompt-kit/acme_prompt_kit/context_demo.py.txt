@@ -1,0 +1,146 @@
+"""Section 7 Video 6's experiment: six context strategies on Priya's 400-message incident thread.
+
+    python -m acme_prompt_kit.context_demo -n 3      # -> reports/context.csv, runs/context_calls.jsonl
+
+Arms: full (all 400 messages) · select (BM25 top 20) · compress (rolling summary of #1-#380 + last 20)
+· write (structured incident state + last 20) · isolate (4 sub-agents return notes) · isolate_evidence
+(sub-agents copy verbatim evidence, the lead decides). Five questions with required facts and key
+message ids; openai/gpt-oss-20b, temperature 0, reasoning_effort low. The summary and the state are
+built once per run (4 calls each) and kept in runs/. Real calls; numbers vary run to run.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import statistics as st
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from .client import chat
+from .config import PRIMARY_MODEL, ROOT
+from .context import ContextBuilder, bm25_rank, load_thread, state_messages, sub_messages, summary_messages
+
+PARAMS = {"temperature": 0, "max_tokens": 1024, "reasoning_effort": "low"}
+ARMS = ["full", "select", "compress", "write", "isolate", "isolate_evidence"]
+BIG = {"evidence": 50_000, "history": 50_000}   # the experiment measures each arm's natural size
+RUNS = ROOT / "runs"
+
+
+def norm(s: str) -> str:
+    # gpt-oss often writes non-breaking hyphens/spaces (E‑4012, 09:10 with U+202F): normalise before matching.
+    for a, b in [("‑", "-"), ("‐", "-"), ("–", "-"), ("—", "-"), (" ", " "), (" ", " ")]:
+        s = s.replace(a, b)
+    return s
+
+
+def cited_ids(ans: str) -> set[int]:
+    ids = set()
+    for a, b in re.findall(r"[#【\[]\s*#?(\d{1,3})(?:\s*[-‑–]\s*#?(\d{1,3}))?", norm(ans)):
+        lo, hi = int(a), int(b or a)
+        if hi - lo <= 3:  # a short span like #318-#319 counts; a slice like #301-#400 does not
+            ids.update(range(lo, hi + 1))
+        else:
+            ids.add(-1)
+    return ids
+
+
+def grade(ans: str, q: dict) -> tuple[bool, bool]:
+    a = norm(ans).lower()
+    ok = all(any(alt.lower() in a for alt in group) for group in q["must"])
+    return ok, bool(cited_ids(ans) & set(q["gold_ids"]))
+
+
+def build_summary(M: list[dict]) -> dict:
+    summary, steps = "", []
+    for i in range(0, 380, 95):
+        r = chat(summary_messages(summary, M[i:i + 95]), params=PARAMS)
+        summary = r.content
+        steps.append({"range": [i + 1, i + 95], "tokens": r.prompt_tokens + r.completion_tokens, "latency_s": r.latency_s})
+    return {"final": summary, "steps": steps}
+
+
+def build_state(M: list[dict]) -> dict:
+    state, steps = None, []
+    for i in range(0, 380, 95):
+        r = chat(state_messages(state, M[i:i + 95]), params={**PARAMS, "max_tokens": 4096})
+        state = json.loads(r.content[r.content.find("{"): r.content.rfind("}") + 1])
+        steps.append({"range": [i + 1, i + 95], "tokens": r.prompt_tokens + r.completion_tokens, "latency_s": r.latency_s})
+    return {"final": state, "steps": steps}
+
+
+def cached(name: str, fn, M):
+    p = RUNS / f"context_{name}.json"
+    if not p.exists():
+        t0 = time.perf_counter()
+        out = fn(M)
+        p.write_text(json.dumps(out, indent=1, ensure_ascii=False))
+        print(f"built the {name} once: {len(out['steps'])} calls, {sum(s['tokens'] for s in out['steps']):,} tokens, "
+              f"{time.perf_counter() - t0:.1f} s", flush=True)
+    return json.loads(p.read_text())["final"]
+
+
+def run_one(arm: str, q: dict, rep: int, M: list[dict], summary: str, state: dict) -> dict:
+    t0 = time.perf_counter()
+    ctx, subs = ContextBuilder(budget=BIG), []
+    if arm == "full":
+        ctx.add_passages(M, label="incident_channel", keep_order=True)
+    elif arm == "select":
+        ctx.add_passages([M[i] for i in bm25_rank(M, q["q"], k=20)], label="relevant_messages", keep_order=True)
+    elif arm == "compress":
+        ctx.add_history(M, keep_last=20, summary=summary)
+    elif arm == "write":
+        ctx.add_history(M, keep_last=20, state=state)
+    else:  # isolate: each sub-agent reads 100 messages in its own context
+        chunks = [M[i:i + 100] for i in range(0, len(M), 100)]
+        with ThreadPoolExecutor(4) as ex:
+            subs = list(ex.map(lambda c: chat(sub_messages(c, q["q"], evidence=arm == "isolate_evidence"), params=PARAMS), chunks))
+        notes = "\n\n".join(f"Notes from messages #{c[0]['id']}-#{c[-1]['id']}:\n{r.content}" for c, r in zip(chunks, subs))
+        ctx.add_section("subagent_notes", notes)
+    r = chat(ctx.build(q["q"]), params=PARAMS)
+    ok, cite_ok = grade(r.content, q)
+    return {"strategy": arm, "qid": q["id"], "rep": rep, "answer": r.content, "correct": ok, "cite_ok": cite_ok,
+            "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
+            "all_tokens": r.prompt_tokens + r.completion_tokens + sum(s.prompt_tokens + s.completion_tokens for s in subs),
+            "calls": 1 + len(subs), "wall_s": round(time.perf_counter() - t0, 3)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-n", type=int, default=3)
+    ap.add_argument("--arms", default=",".join(ARMS))
+    a = ap.parse_args()
+    arms = a.arms.split(",")
+    data = load_thread()
+    M = data["messages"]
+    RUNS.mkdir(exist_ok=True)
+    summary = cached("summary", build_summary, M) if "compress" in arms else None
+    state = cached("state", build_state, M) if "write" in arms else None
+    jobs = [(arm, q, k) for k in range(a.n) for arm in arms for q in data["questions"]]
+    with ThreadPoolExecutor(3) as ex:
+        rows = list(ex.map(lambda j: run_one(*j, M, summary, state), jobs))
+    (RUNS / "context_calls.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    (ROOT / "reports").mkdir(exist_ok=True)
+    today = dt.date.today().isoformat()
+    total = len(data["questions"]) * a.n
+    with (ROOT / "reports" / "context.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["strategy", "correct", "calls", "cite_ok", "main_prompt_tokens_mean", "total_tokens_per_question_mean",
+                    "api_calls_per_question", "wall_s_median", "model", "date", "n_rep"])
+        for arm in arms:
+            R = [r for r in rows if r["strategy"] == arm]
+            row = [arm, sum(r["correct"] for r in R), len(R), sum(r["cite_ok"] for r in R),
+                   round(st.mean(r["prompt_tokens"] for r in R)), round(st.mean(r["all_tokens"] for r in R)),
+                   R[0]["calls"], round(st.median(r["wall_s"] for r in R), 2), PRIMARY_MODEL, today, a.n]
+            w.writerow(row)
+            print(f"{arm:17} {row[1]:>2}/{total}  prompt {row[4]:>5}  all {row[5]:>5}")
+    print("wrote reports/context.csv (numbers vary run to run)")
+    for r in rows:
+        if not r["correct"]:
+            print(f"  miss: {r['strategy']:17} {r['qid']:5} rep{r['rep']}  {r['answer'][:100]!r}")
+
+
+if __name__ == "__main__":
+    main()

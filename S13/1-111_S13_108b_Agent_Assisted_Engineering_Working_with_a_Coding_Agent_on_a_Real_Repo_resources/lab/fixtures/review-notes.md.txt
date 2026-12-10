@@ -1,0 +1,20 @@
+# Review notes from earlier sessions (synthetic)
+
+These are the reviewer's notes from two earlier coding-agent sessions on `acme-ticket-router`.
+They are the input for your correction log (`CORRECTIONS.md`). Synthetic training data.
+
+## Session 1 (2026-10-27): "add E-4013 to the payments codes"
+- The agent added `"E-4013"` to `PAYMENTS_CODES` and a test with the exact string `"E-4013"`.
+- Reviewer correction: real tickets carry `e-4013`, `E4013` and `" E-4013 "` (the email parser keeps the
+  customer's spelling). Exact-string matching misroutes them to `general`. The agent was told to normalise.
+- The agent replied "normalised" but only added `.strip()`. Merged after a manual fix by the reviewer.
+
+## Session 2 (2026-10-30): "log the error code on every routed ticket"
+- The agent compared `ticket.error_code == "E-4012"` again in the new logging helper.
+- Reviewer correction: same as session 1. Two sessions, same correction.
+- The rule is already in `AGENTS.md` ("Normalise a code before you compare it with anything").
+  The agent read it and still did it. An instruction is context, not enforcement.
+
+## Decision for the next session
+Turn the recurring correction into a regression test that fails on today's `main` and passes once
+the fix lands, so no future session (human or agent) can repeat it silently.

@@ -1,0 +1,53 @@
+"""The NVIDIA API client (OpenAI-compatible): chat with tools, and embeddings.
+
+The key comes from NVIDIA_API_KEY in the environment (load .env with `set -a; . ./.env; set +a`,
+or in PowerShell see the README) and is never printed or logged.
+"""
+from __future__ import annotations
+
+import os
+import time
+
+from openai import OpenAI
+
+BASE_URL = "https://integrate.api.nvidia.com/v1"
+CHAT_MODEL = os.environ.get("ACME_CHAT_MODEL", "openai/gpt-oss-20b")
+EMBED_MODEL = os.environ.get("ACME_EMBED_MODEL", "nvidia/llama-nemotron-embed-vl-1b-v2")
+
+_client: OpenAI | None = None
+
+
+def client() -> OpenAI:
+    global _client
+    if _client is None:
+        key = os.environ.get("NVIDIA_API_KEY")
+        if not key or key.startswith("nvapi-your"):
+            raise SystemExit("NVIDIA_API_KEY is not set (cp .env.example .env, add your key, then: set -a; . ./.env; set +a)")
+        _client = OpenAI(base_url=BASE_URL, api_key=key, timeout=120, max_retries=4)
+    return _client
+
+
+def chat(messages: list[dict], tools: list[dict] | None = None, *, temperature: float = 0.7,
+         max_tokens: int = 2048) -> dict:
+    """One chat completion. Returns a plain dict (content, tool_calls, usage, seconds)."""
+    t0 = time.perf_counter()
+    kw = dict(model=CHAT_MODEL, messages=messages, temperature=temperature, max_tokens=max_tokens)
+    if tools:
+        kw.update(tools=tools, tool_choice="auto")
+    r = client().chat.completions.create(**kw)
+    m = r.choices[0].message
+    calls = [{"id": c.id, "name": c.function.name, "arguments": c.function.arguments} for c in (m.tool_calls or [])]
+    return {"content": m.content or "", "tool_calls": calls, "finish_reason": r.choices[0].finish_reason,
+            "prompt_tokens": r.usage.prompt_tokens if r.usage else 0,
+            "completion_tokens": r.usage.completion_tokens if r.usage else 0,
+            "seconds": round(time.perf_counter() - t0, 2)}
+
+
+def embed(texts: list[str], input_type: str) -> list[list[float]]:
+    """input_type: "passage" for documents, "query" for questions."""
+    out: list[list[float]] = []
+    for i in range(0, len(texts), 32):
+        r = client().embeddings.create(model=EMBED_MODEL, input=texts[i:i + 32], encoding_format="float",
+                                       extra_body={"input_type": input_type, "truncate": "END"})
+        out += [d.embedding for d in r.data]
+    return out

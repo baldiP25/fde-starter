@@ -1,0 +1,58 @@
+"""Offline tests for ContextBuilder (Section 7 Video 6)."""
+import pytest
+
+from acme_prompt_kit.context import BudgetExceeded, ContextBuilder, bm25_rank, load_thread
+
+THREAD = load_thread()
+M = THREAD["messages"]
+
+
+def test_fixture_is_the_400_message_thread():
+    assert len(M) == 400 and len(THREAD["questions"]) == 5
+    assert M[141]["id"] == 142 and "09:10" in M[141]["text"]
+
+
+def test_order_is_system_then_evidence_then_question_last():
+    ctx = ContextBuilder(budget={"evidence": 2500})
+    ctx.add_passages([M[141], M[2]], keep_order=True)
+    sys_msg, user = ctx.build("When did the timeouts start?")
+    assert sys_msg["role"] == "system" and "cite the message ids" in sys_msg["content"]
+    assert user["content"].startswith("<evidence>\n#3 09:13 Priya")          # ids and times kept verbatim
+    assert "#142 10:26 Mei (SRE): Correlated the logs" in user["content"]
+    assert user["content"].endswith("Question: When did the timeouts start?")
+
+
+def test_evidence_budget_trims_the_lowest_ranked_passages():
+    ranked = [M[i] for i in bm25_rank(M, "When did the card-network timeouts start in production?", k=20)]
+    ctx = ContextBuilder(budget={"evidence": 120})
+    kept = ctx.add_passages(ranked)
+    assert kept and kept == ranked[:len(kept)] and ctx.dropped["budget"]
+    assert ctx.report()["evidence"] <= 120
+
+
+def test_permission_filter_drops_finance_for_all_employees():
+    hits = [{"id": "finance-q3-2026#p3", "text": "Operating margin: 18.4 percent.", "acl": ["finance"]},
+            {"id": "all-hands-2026-10", "text": "Finance will share Q3 results after the board meeting."}]
+    ctx = ContextBuilder(budget={"evidence": 2500}).allow(["all-employees"])
+    ctx.add_passages(hits)
+    text = ctx.build("What was Q3 operating margin?")[1]["content"]
+    assert "18.4" not in text and "all-hands-2026-10" in text
+    assert [p["id"] for p in ctx.dropped["permission"]] == ["finance-q3-2026#p3"]
+
+
+def test_history_keeps_last_k_verbatim_and_the_summary():
+    ctx = ContextBuilder(budget={"history": 10_000})
+    ctx.add_history(M, keep_last=20, summary="Started 09:10 [#142]; SEV-2 [#180].")
+    text = ctx.build("q")[1]["content"]
+    assert "Running summary of messages #1-#380:" in text and "Last 20 messages verbatim:" in text
+    assert "#381 " in text and "#380 " not in text
+
+
+def test_tools_by_route_and_over_budget_refusal():
+    ctx = ContextBuilder(budget={"tools": 1500})
+    assert [t["function"]["name"] for t in ctx.tools_for(route="payments-oncall")] == ["runbook_lookup", "page_oncall"]
+    assert ctx.tools_for(route="finance") == []
+    with pytest.raises(BudgetExceeded):
+        ContextBuilder(budget={"tools": 10}).tools_for(route="payments-oncall")
+    with pytest.raises(BudgetExceeded):
+        ContextBuilder(budget={"system": 10})

@@ -1,0 +1,32 @@
+"""A vault stub (Video 8): hand the NVIDIA API key to the egress gateway as a FILE, never as an env var.
+
+    python -m runtime.vault_stub        # NVIDIA_API_KEY from the environment -> .dev-secrets/nvidia_api_key
+
+In production this is a secrets manager (Vault, a cloud secrets service) mounting a short-lived
+credential into the broker only. The value is never printed; the agent containers never get it.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    key = os.environ.get("NVIDIA_API_KEY", "")
+    if not key or key.startswith("nvapi-your"):
+        raise SystemExit("NVIDIA_API_KEY is not set (cp .env.example .env and add your key)")
+    out = ROOT / ".dev-secrets"
+    out.mkdir(exist_ok=True)
+    out.chmod(0o700)
+    p = out / "nvidia_api_key"
+    p.write_text(key)
+    # Readable inside the gateway container (it runs as uid 10001); the directory itself stays 700 on the host.
+    p.chmod(0o644)
+    (out / "postgres_password").chmod(0o644)
+    print("vault stub: NVIDIA key -> .dev-secrets/nvidia_api_key for the egress gateway only (value not shown)")
+
+
+if __name__ == "__main__":
+    main()

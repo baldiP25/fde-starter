@@ -1,0 +1,64 @@
+"""Leakage and format checks on the built dataset (run `make data` first; skipped otherwise)."""
+import json
+
+import pytest
+
+from data.build_dataset import NEAR_DUP, jaccard, load_templates, shingles
+from triage.config import EVAL, GEN, SFT
+from triage.prompts import SHOTS, SHORT
+from triage.schema import parse_json, validate
+
+pytestmark = pytest.mark.skipif(not (GEN / "tickets.jsonl").exists(), reason="run `make data` first")
+
+
+def rows(split=None):
+    out = [json.loads(line) for line in (GEN / "tickets.jsonl").read_text().splitlines()]
+    return [r for r in out if split is None or r["split"] == split]
+
+
+def test_held_out_templates_never_in_train_or_valid():
+    held = {t["id"] for t in load_templates() if t.get("holdout")}
+    assert held
+    assert not held & {r["template"] for r in rows("train") + rows("valid")}
+
+
+def test_split_by_time():
+    assert max(r["created"] for r in rows("train")) < min(r["created"] for r in rows("valid"))
+    seen_test = [r for r in rows("test") if r["slice"] == "seen type"]
+    assert max(r["created"] for r in rows("valid")) < min(r["created"] for r in seen_test)
+
+
+def test_no_near_duplicates_between_train_and_test():
+    train = [shingles(r["ticket"]) for r in rows("train")]
+    for r in rows("test"):
+        s = shingles(r["ticket"])
+        assert all(jaccard(s, t) < NEAR_DUP for t in train), r["ticket"]
+
+
+def test_eval_tickets_not_in_training():
+    evals = [json.loads(l)["ticket"] for f in ("anchors.jsonl", "policy_qa.jsonl")
+             for l in (EVAL / f).read_text().splitlines() if l.strip()]
+    train = [shingles(r["ticket"]) for r in rows("train")]
+    for e in evals:
+        assert all(jaccard(shingles(e), t) < NEAR_DUP for t in train), e
+
+
+def test_sft_files_are_valid_chat_examples():
+    for name in ("train", "valid"):
+        lines = (SFT / f"{name}.jsonl").read_text().splitlines()
+        assert lines
+        with_ctx = 0
+        for line in lines:
+            m = json.loads(line)["messages"]
+            assert [x["role"] for x in m] == ["system", "user", "assistant"]
+            assert m[0]["content"] == SHORT
+            assert validate(parse_json(m[2]["content"])) == []
+            with_ctx += "Relevant Acme policy excerpts" in m[1]["content"]
+        assert 0.25 < with_ctx / len(lines) < 0.75
+
+
+def test_few_shot_examples_are_valid_and_not_test_tickets():
+    test = {r["ticket"] for r in rows("test")}
+    for q, a in SHOTS:
+        assert validate(parse_json(a)) == []
+        assert q not in test

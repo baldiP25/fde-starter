@@ -1,0 +1,78 @@
+"""Is this machine ready to run acme-doc-processor? A ✅/❌ list with a fix for every ❌.
+
+    python scripts/check_env.py          (make check)
+
+Never prints the API key: only its public prefix and its length. The last check makes ONE
+tiny live call to the chat model.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import time
+from importlib import metadata
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+os.chdir(ROOT)
+sys.path.insert(0, str(ROOT / "src"))
+results: list[bool] = []
+
+
+def show(ok: bool, what: str, fix: str = "") -> None:
+    results.append(ok)
+    print(f"  {'✅' if ok else '❌'} {what}" + (f"\n       → {fix}" if fix and not ok else ""))
+
+
+def main() -> int:
+    print("acme-doc-processor · environment check")
+    v = sys.version_info
+    show(v >= (3, 12), f"Python {v.major}.{v.minor}.{v.micro} (need 3.12+)", "install Python 3.12 and recreate .venv")
+    in_venv = sys.prefix != sys.base_prefix
+    show(in_venv, f"virtual environment: {Path(sys.prefix).name if in_venv else 'none'}",
+         "python3.12 -m venv .venv && source .venv/bin/activate   (Windows: .venv\\Scripts\\Activate.ps1)")
+    try:
+        pkgs = [f"{p} {metadata.version(p)}" for p in ("openai", "pydantic", "pydantic-settings", "tenacity")]
+        show(True, "packages: " + " · ".join(pkgs))
+    except metadata.PackageNotFoundError as err:
+        show(False, f"package missing: {err}", "pip install -r requirements.txt")
+        return 1
+    env = Path(".env")
+    if not env.exists():
+        show(False, ".env missing", "cp .env.example .env   then paste your key")
+    elif os.name == "nt":
+        show(True, ".env present (Windows: no POSIX mode check)")
+    else:
+        mode = stat.S_IMODE(env.stat().st_mode)
+        show(not mode & 0o077, f".env mode {mode:03o}" + (" (owner only)" if not mode & 0o077 else ""), "chmod 600 .env")
+
+    from acme_docs.config import load_settings
+    from acme_docs.errors import ConfigError
+    s = load_settings()
+    try:
+        key = s.require_key().get_secret_value()
+    except ConfigError as err:
+        show(False, "NVIDIA_API_KEY", str(err))
+        return 1
+    show(key.startswith("nvapi-"), f"NVIDIA_API_KEY: nvapi-****…**** ({len(key)} chars)",
+         "the key should start with nvapi-  (build.nvidia.com → Get API Key)")
+
+    from openai import OpenAI
+    client = OpenAI(api_key=key, base_url=s.nvidia_base_url, max_retries=1, timeout=30)
+    t0 = time.perf_counter()
+    try:
+        r = client.chat.completions.create(model=s.chat_model, max_tokens=64, temperature=0,
+                                           messages=[{"role": "user", "content": "Reply with exactly: OK"}],
+                                           extra_body={"reasoning_effort": "low"})
+        said = (r.choices[0].message.content or "").strip()
+        show(bool(said), f"live ping: {s.chat_model} answered {said[:20]!r} in {time.perf_counter() - t0:.1f} s")
+    except Exception as err:  # noqa: BLE001  (show any failure as a ❌ with its type)
+        show(False, f"live ping failed: {type(err).__name__}", "check the key, the network and NVIDIA_BASE_URL")
+    print(f"{sum(results)}/{len(results)} checks passed")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

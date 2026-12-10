@@ -1,0 +1,104 @@
+"""What each task needs for the suite: its golden cases, how to call the model, how to read the reply.
+
+A prompt version is tested on its own model and parameters (prompt.yaml), or on a model override
+(e.g. the fallback model from routes.yaml, with that hop's parameters).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+import yaml
+
+from acme_prompt_kit import registry
+from acme_prompt_kit.checks import parse
+from acme_prompt_kit.client import call_structured, chat
+from acme_prompt_kit.labels import parse_label
+from acme_prompt_kit.render import load_golden, output_schema
+from acme_prompt_kit.repair import local_repair
+from acme_prompt_kit.router import routes
+
+THINK = re.compile(r"<think>.*?</think>", re.S)
+PATIENCE = {"attempts": 8, "deadline": 180.0}   # a batch run can wait out a rate-limit window (429 + backoff)
+
+
+def golden_name(p: registry.Prompt) -> str:
+    return p.spec.get("golden", p.task)
+
+
+def cases(p: registry.Prompt) -> list[dict]:
+    """The golden cases for this prompt version, each with `id`, `anchor` and `checks`."""
+    g = load_golden(golden_name(p))
+    anchors = set(g.get("anchors", []))
+    out = []
+    for c in g["cases"]:
+        c = dict(c)
+        c["anchor"] = bool(c.get("anchor")) or c["id"] in anchors
+        if p.task == "answer_with_citations":
+            c["documents"] = [{"id": i, "text": g["documents"][i].strip()} for i in c["context"]]
+            c["values"] = {"question": c["question"], "documents": c["documents"], "today": g["today"]}
+        elif p.task == "route_request":
+            c["values"] = {"message": c["message"]}
+            c.setdefault("checks", ["label_equals"])
+        elif output_schema(p.spec) is not None:   # extract_incident 2.x: the Incident contract
+            c["values"] = {"message": c["message"]}
+            c.setdefault("checks", ["incident_valid", "fields_equal", "runbook_rules"])
+        else:                                      # extract_incident 1.x: the RB-7 record
+            c["values"] = {"reported": c["reported"], "message": c["message"]}
+            c.setdefault("checks", ["rb7_verified", "severity_equals"])
+        out.append(c)
+    return out
+
+
+def target(p: registry.Prompt, model: str | None) -> tuple[str, dict]:
+    """Model and request parameters: the prompt's own, or an override with its routes.yaml hop params."""
+    if not model or model == p.model:
+        return p.model, dict(p.params)
+    hop = next((t for k, t in routes().get(p.task, {}).items() if isinstance(t, dict) and t.get("model") == model), {})
+    return model, {**p.params, **hop.get("params", {})}
+
+
+def cassette_key(p: registry.Prompt, model: str, params: dict, messages: list[dict]) -> str:
+    mode = (p.spec.get("output") or {}).get("mode", "prompt")
+    blob = json.dumps({"prompt": p.ref, "digest": p.digest, "model": model, "params": params, "mode": mode,
+                       "messages": messages}, sort_keys=True, ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()[:24]
+
+
+def call(p: registry.Prompt, messages: list[dict], model: str, params: dict) -> dict:
+    """One real call. Returns what a cassette stores."""
+    schema = output_schema(p.spec)
+    if schema is not None:
+        s = call_structured(messages, schema, mode=p.spec["output"].get("mode", "json_schema"), model=model, params=params,
+                            **PATIENCE)
+        r, raw = s.reply, s.raw
+    else:
+        r = chat(messages, model=model, params=params, **PATIENCE)
+        raw = r.content
+    return {"raw": THINK.sub("", raw).strip(), "finish": r.finish, "prompt_tokens": r.prompt_tokens,
+            "completion_tokens": r.completion_tokens, "latency_s": r.latency_s}
+
+
+def interpret(p: registry.Prompt, raw: str) -> dict:
+    """The parsed reply the graders look at."""
+    if p.task == "answer_with_citations":
+        return parse(raw)
+    if p.task == "route_request":
+        return {"label": parse_label(raw, p.spec.get("labels"))}
+    schema = output_schema(p.spec)
+    if schema is not None:
+        text, _ = local_repair(raw)
+        try:
+            return {"incident": schema.model_validate_json(text)}
+        except Exception:  # noqa: BLE001 - invalid output is a failed check, not a crash
+            return {"incident": None}
+    m = re.search(r"\{.*\}", raw or "", re.S)
+    try:
+        return {"record": json.loads(m.group(0)) if m else None}
+    except json.JSONDecodeError:
+        return {"record": None}
+
+
+def load_yaml(path) -> dict:
+    return yaml.safe_load(path.read_text())

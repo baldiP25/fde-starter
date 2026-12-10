@@ -1,0 +1,41 @@
+import math
+
+import torch
+
+from minigpt.model import GPTConfig, MiniGPT, generate
+
+
+def test_shapes():
+    m = MiniGPT(GPTConfig())
+    logits, loss = m(torch.randint(0, 2048, (2, 64)))
+    assert logits.shape == (2, 64, 2048) and loss is None
+
+
+def test_initial_loss_is_about_ln_vocab():
+    torch.manual_seed(0)
+    m = MiniGPT(GPTConfig())
+    x = torch.randint(0, 2048, (4, 128))
+    _, loss = m(x, torch.randint(0, 2048, (4, 128)))
+    assert abs(loss.item() - math.log(2048)) < 0.3   # an untrained model guesses uniformly
+
+
+def test_overfits_one_batch():
+    torch.manual_seed(0)
+    m = MiniGPT(GPTConfig(n_layer=2))
+    x = torch.randint(0, 2048, (2, 33))
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    for _ in range(60):
+        _, loss = m(x[:, :-1], x[:, 1:])
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert loss.item() < 0.5                          # a model that can't memorise 64 tokens is broken
+
+
+def test_kv_cache_generation_matches_full_recompute():
+    torch.manual_seed(0)
+    m = MiniGPT(GPTConfig()).eval()
+    prompt = torch.randint(0, 2048, (1, 10))
+    a = generate(m, prompt, 20, temperature=0, use_cache=True)
+    b = generate(m, prompt, 20, temperature=0, use_cache=False)
+    assert torch.equal(a, b)

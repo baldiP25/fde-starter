@@ -1,0 +1,82 @@
+"""Effort sweep (Section 7 Video 3): extract_incident 1.0.0 on the 12 RB-7 golden cases at reasoning
+effort low, medium and high, N samples each (temperature 1.0), real calls to openai/gpt-oss-20b.
+
+    python -m acme_prompt_kit.effort_sweep -n 5      # -> reports/effort.csv, runs/effort_raw.jsonl
+
+accuracy = severity equals the RB-7 answer; verified = verify.check() found nothing wrong;
+code_table_correct = severity recomputed by code from the model's extracted facts is right.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import statistics
+from concurrent.futures import ThreadPoolExecutor
+
+from .client import chat
+from .config import ROOT
+from .render import call_params, load_golden, load_prompt, render
+from .verify import check, recompute
+
+EFFORTS = ["low", "medium", "high"]
+
+
+def parse(text: str):
+    m = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        return json.loads(m.group(0)) if m else None
+    except json.JSONDecodeError:
+        return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-n", type=int, default=5)
+    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--workers", type=int, default=4)
+    a = ap.parse_args()
+    spec = load_prompt("extract_incident", a.version)
+    cases = load_golden("extract_incident")["cases"]
+    jobs = [(k, c, e) for k in range(a.n) for c in cases for e in EFFORTS]
+
+    def one(job):
+        k, c, effort = job
+        params = {**call_params(spec), "reasoning_effort": effort}
+        r = chat(render(spec, reported=c["reported"], message=c["message"]), model=spec["model"], params=params)
+        rec = parse(r.content)
+        return {"case": c["id"], "effort": effort, "sample": k, "latency_s": r.latency_s,
+                "completion_tokens": r.completion_tokens, "record": rec,
+                "severity": rec.get("severity") if isinstance(rec, dict) else None, "expected": c["expected"],
+                "verify_fails": check(rec, c["message"], c["reported"]), "recomputed": recompute(rec, c["reported"])}
+
+    with ThreadPoolExecutor(a.workers) as ex:
+        rows = list(ex.map(one, jobs))
+    (ROOT / "runs").mkdir(exist_ok=True)
+    (ROOT / "runs" / "effort_raw.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (ROOT / "reports").mkdir(exist_ok=True)
+    out = ROOT / "reports" / "effort.csv"
+    cols = ["effort", "samples", "accuracy", "mean_latency_s", "mean_completion_tokens", "median_latency_s",
+            "verified", "verified_correct", "code_table_correct", "model", "date"]
+    with out.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        print(f"{'effort':7} {'samples':>7} {'accuracy':>8} {'mean s':>7} {'tokens':>7} {'verified':>9}")
+        for e in EFFORTS:
+            R = [r for r in rows if r["effort"] == e]
+            ok = [r["severity"] == r["expected"] for r in R]
+            ver = [not r["verify_fails"] for r in R]
+            row = [e, len(R), round(sum(ok) / len(R), 3), round(statistics.mean(r["latency_s"] for r in R), 2),
+                   round(statistics.mean(r["completion_tokens"] for r in R)),
+                   round(statistics.median(r["latency_s"] for r in R), 2), sum(ver),
+                   sum(o and v for o, v in zip(ok, ver)), sum(r["recomputed"] == r["expected"] for r in R),
+                   spec["model"], dt.date.today().isoformat()]
+            w.writerow(row)
+            print(f"{e:7} {row[1]:>7} {row[2]:>8.3f} {row[3]:>7.2f} {row[4]:>7} {row[6]:>5}/{len(R)}")
+    print(f"wrote {out.relative_to(ROOT)} (numbers vary run to run)")
+
+
+if __name__ == "__main__":
+    main()

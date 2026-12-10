@@ -1,0 +1,112 @@
+"""Route each request to a model, fall back on failure, and log which path served it (Section 7 Video 7).
+
+routes.yaml (versioned with the code) pins, per task, a released prompt version, a `default`
+target, an optional `hard` target and a `fallback` target, each with timeout_s, retries and
+parameter overrides. Difficulty rule for answer_with_citations: questions that apply a rule to the
+asker, compare, calculate or ask two things go to the larger model (written from the golden cases;
+a learned router, RouteLLM-style, would learn it from preference data instead).
+
+Chain per request: primary (retries on timeout/429/5xx; a 4xx is not retried) -> fallback model
+(for a hard route: back to the default model) -> degraded safe answer. A reply that is not the
+expected JSON counts as a failure too. One JSON log line per request.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime, timezone
+
+import openai
+import yaml
+
+from . import registry
+from .checks import parse
+from .client import RETRYABLE, create, split_params
+from .config import ROOT
+
+HARD = re.compile(r"\b(than|difference|compare|total|ago|twins|triplets|part-time)\b|,? and (when|who|how|what)\b", re.I)
+THINK = re.compile(r"<think>.*?</think>", re.S)
+DEGRADED = {"answer": "I can't answer right now. Please try again in a few minutes, or see the HR portal.",
+            "citations": [], "found": False}
+
+
+class CallError(Exception):
+    """A failed hop, with a short kind: timeout, http_429, http_5xx, http_4xx, network, invalid_output."""
+
+    def __init__(self, kind: str, detail: str):
+        super().__init__(f"{kind}: {detail}")
+        self.kind = kind
+
+
+def routes() -> dict:
+    return yaml.safe_load((ROOT / "routes.yaml").read_text())
+
+
+def is_hard(question: str) -> bool:
+    return bool(HARD.search(question))
+
+
+def pick(task: str, text: str, table: dict) -> tuple[str, dict]:
+    r = table[task]
+    if "hard" in r and is_hard(text):
+        return "hard", r["hard"]
+    return "default", r["default"]
+
+
+def kind_of(e: Exception) -> str:
+    if isinstance(e, openai.APITimeoutError):
+        return "timeout"
+    if isinstance(e, openai.RateLimitError):
+        return "http_429"
+    if isinstance(e, openai.InternalServerError):
+        return "http_5xx"
+    if isinstance(e, openai.APIStatusError):
+        return "http_4xx"
+    if isinstance(e, openai.APIConnectionError):
+        return "network"
+    return type(e).__name__
+
+
+def attempt(prompt: registry.Prompt, messages: list[dict], target: dict) -> tuple[str, object]:
+    kw, extra = split_params({**prompt.params, **target.get("params", {})})
+    try:
+        r, _, _ = create(dict(model=target["model"], messages=messages, extra_body=extra or None, **kw),
+                         timeout=target.get("timeout_s", 30), attempts=1 + target.get("retries", 0), deadline=300)
+    except (*RETRYABLE, openai.APIStatusError) as e:
+        raise CallError(kind_of(e), str(e)[:120]) from None
+    raw = THINK.sub("", r.choices[0].message.content or "").strip()  # some models inline <think>...</think>
+    if prompt.task == "answer_with_citations" and not parse(raw)["json"]:
+        raise CallError("invalid_output", "reply is not the JSON object {answer, citations, found}")
+    return raw, r
+
+
+def answer(task: str, values: dict, faults: dict | None = None, log=print) -> dict:
+    """Serve one request. faults: {'primary': {...}, 'fallback': {...}} overrides, for labelled fault injection."""
+    table, faults = routes(), faults or {}
+    prompt = registry.load(table[task]["prompt"])
+    messages = registry.render(prompt, **values)
+    route, primary = pick(task, values.get("question", values.get("message", "")), table)
+    backup = table[task]["default"] if route == "hard" else table[task]["fallback"]
+    chain = [("primary", {**primary, **faults.get("primary", {})}), ("fallback", {**backup, **faults.get("fallback", {})})]
+    path, t0, rec = [], time.perf_counter(), None
+    for step, target in chain:
+        try:
+            raw, r = attempt(prompt, messages, target)
+        except CallError as e:
+            path.append(f"{step}:{e.kind}")
+            continue
+        path.append(f"{step}:ok")
+        rec = dict(served_by=step, model=target["model"], raw=raw,
+                   prompt_tokens=r.usage.prompt_tokens if r.usage else 0,
+                   completion_tokens=r.usage.completion_tokens if r.usage else 0)
+        break
+    if rec is None:
+        rec = dict(served_by="degraded", model=None, raw=json.dumps(DEGRADED), prompt_tokens=0, completion_tokens=0)
+    rec["latency_ms"] = round((time.perf_counter() - t0) * 1000)
+    line = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "task": task, "prompt": prompt.ref,
+            "route": route, "model": rec["model"], "served_by": rec["served_by"], "path": path, "cache": "miss",
+            "latency_ms": rec["latency_ms"], "tokens": [rec["prompt_tokens"], rec["completion_tokens"]]}
+    log(json.dumps(line))
+    rec.update(route=route, path=path, log=line, prompt=prompt.ref)
+    return rec

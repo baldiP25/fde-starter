@@ -1,0 +1,69 @@
+"""Byte-level BPE tokenizer for the Acme corpus (Hugging Face `tokenizers`, trained locally, no download).
+
+    python -m minigpt.tokenizer --train                              # data/corpus.txt -> data/tokenizer.json
+    python -m minigpt.tokenizer "E-4012 Elternzeit parental leave"   # show how a text splits
+
+Vocabulary: 2,048 entries = 256 byte symbols + 3 chat special tokens + learned merges.
+Byte-level means there is never an unknown token: any text falls back to single bytes.
+The special tokens <|user|>, <|assistant|>, <|end|> are never split by BPE (one ID each).
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS = ROOT / "data" / "corpus.txt"
+PATH = ROOT / "data" / "tokenizer.json"
+VOCAB_SIZE = 2048
+SPECIAL = ["<|user|>", "<|assistant|>", "<|end|>"]
+
+
+def train(corpus: Path = CORPUS, vocab_size: int = VOCAB_SIZE, out: Path = PATH) -> Tokenizer:
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=vocab_size, special_tokens=SPECIAL, show_progress=False,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+    tok.train([str(corpus)], trainer)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tok.save(str(out))
+    return tok
+
+
+def load(path: Path = PATH) -> Tokenizer:
+    if not path.exists():
+        raise SystemExit(f"{path.relative_to(ROOT)} not found: run `make tokenizer` first")
+    return Tokenizer.from_file(str(path))
+
+
+def pieces(tok: Tokenizer, text: str) -> list[str]:
+    """The tokens of `text`, with the byte-level space marker shown as a visible space."""
+    return [p.replace("Ġ", "␣") for p in tok.encode(text).tokens]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train or inspect the Acme BPE tokenizer.")
+    ap.add_argument("text", nargs="?", help="text to split into tokens")
+    ap.add_argument("--train", action="store_true", help="train on data/corpus.txt")
+    a = ap.parse_args()
+    if a.train:
+        tok = train()
+        size = CORPUS.stat().st_size
+        n = len(tok.encode(CORPUS.read_text(encoding="utf-8")).ids)
+        print(f"trained byte-level BPE: vocab {tok.get_vocab_size():,} "
+              f"(256 bytes + {len(SPECIAL)} special + {tok.get_vocab_size() - 256 - len(SPECIAL):,} merges)")
+        print(f"corpus {size:,} bytes -> {n:,} tokens ({size / n:.2f} bytes per token)")
+        print(f"saved {PATH.relative_to(ROOT)}")
+    if a.text:
+        tok = load()
+        enc = tok.encode(a.text)
+        print(f"{len(enc.ids)} tokens: " + " | ".join(pieces(tok, a.text)))
+        print(f"ids: {enc.ids}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+# Non-secret defaults for this service. The environment (and .env) override these;
+# command-line flags override everything. Never put the API key here: it belongs in .env.
+input_dir = "data/inbox"
+out_dir = "out"
+chat_model = "openai/gpt-oss-20b"
+concurrency = 8

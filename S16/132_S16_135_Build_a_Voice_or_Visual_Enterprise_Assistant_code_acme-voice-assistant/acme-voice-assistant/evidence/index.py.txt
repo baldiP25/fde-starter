@@ -1,0 +1,131 @@
+"""Evidence units -> Qdrant (embedded, on disk under var/qdrant) with nvidia/llama-nemotron-embed-vl-1b-v2.
+
+Three named vectors per unit:
+    text    text units as text passages; image units as their VLM surrogate text (caption + visible text)
+    native  text units as text; image units as image passages (data URL)
+    combo   text units as text; image units as modality "text_image" (surrogate text first, then <img>)
+The payload carries the locator fields, ACL groups, date and source; every search filters on ACL.
+The hosted API rejects images with input_type "query", so image queries go through text (search.py).
+
+    python -m evidence.index            (make ingest)
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+
+from acme import config, nvidia
+from evidence.units import EVIDENCE, lane_of, load_units
+
+COLLECTION = "acme_evidence"
+DIM = 2048
+SURROGATES = EVIDENCE / "surrogates.json"
+CACHE = config.VAR / "cache" / "nvidia"
+SURROGATE_PROMPT = ("You are indexing an enterprise screenshot, dashboard or video frame for search. "
+                    "Reply in exactly this format and nothing else:\n"
+                    "CAPTION: <one or two sentences: what kind of image it is and what it shows>\n"
+                    "TEXT: <the important visible text, verbatim, separated by ' | '>")
+
+
+def clean(s: str) -> str:
+    return re.sub(r"\*+", "", s or "").strip()
+
+
+def surrogates() -> dict:
+    return json.loads(SURROGATES.read_text()) if SURROGATES.exists() else {}
+
+
+def text_of(u: dict, sur: dict) -> str:
+    return u["text"] if u["modality"] == "text" else clean(sur.get(u["id"], u.get("title", "")))
+
+
+def image_url(u: dict) -> str:
+    p = EVIDENCE / u["path"]
+    return nvidia.image_data_url(p, fmt="JPEG" if p.suffix == ".jpg" else "PNG")
+
+
+def client(path: Path | None = None):
+    from qdrant_client import QdrantClient
+
+    p = path or (config.VAR / "qdrant")
+    p.mkdir(parents=True, exist_ok=True)
+    return QdrantClient(path=str(p))
+
+
+def point_id(uid: str) -> int:
+    import hashlib
+
+    return int(hashlib.sha256(uid.encode()).hexdigest()[:15], 16)
+
+
+def build(verbose: bool = True) -> dict:
+    from qdrant_client import models as qm
+
+    t0 = time.perf_counter()
+    units = load_units()
+    sur = surrogates()
+    missing = [u["id"] for u in units if u["modality"] == "image" and u["id"] not in sur]
+    if missing:
+        raise SystemExit(f"{len(missing)} image units have no surrogate: run `make surrogates` first")
+    ids = [u["id"] for u in units]
+    texts = [text_of(u, sur) for u in units]
+    imgs = [u for u in units if u["modality"] == "image"]
+    say = print if verbose else (lambda *a, **k: None)
+    say(f"units: {len(units)}  ({sum(u['modality'] == 'text' for u in units)} text, {len(imgs)} image)")
+    v_text = dict(zip(ids, nvidia.embed(texts, "passage", cache_dir=CACHE)))
+    say(f"  embedded {len(ids)} text passages (text units + image surrogates)")
+    v_img = dict(zip([u["id"] for u in imgs], nvidia.embed([image_url(u) for u in imgs], "passage", cache_dir=CACHE)))
+    say(f"  embedded {len(imgs)} images as image passages")
+    combo_in = [f'{text_of(u, sur)} <img src="{image_url(u)}"/>' for u in imgs]
+    v_combo = dict(zip([u["id"] for u in imgs], nvidia.embed(combo_in, "passage", modality="text_image", cache_dir=CACHE)))
+    say(f"  embedded {len(imgs)} images as text_image (surrogate + image)")
+
+    qc = client()
+    if qc.collection_exists(COLLECTION):
+        qc.delete_collection(COLLECTION)
+    qc.create_collection(COLLECTION, vectors_config={
+        n: qm.VectorParams(size=DIM, distance=qm.Distance.COSINE) for n in ("text", "native", "combo")})
+    points = []
+    for u, t in zip(units, texts):
+        payload = {**{k: v for k, v in u.items() if k != "text"}, "text": t, "lane": lane_of(u)}
+        points.append(qm.PointStruct(id=point_id(u["id"]), payload=payload, vector={
+            "text": v_text[u["id"]], "native": v_img.get(u["id"], v_text[u["id"]]),
+            "combo": v_combo.get(u["id"], v_text[u["id"]])}))
+    qc.upsert(COLLECTION, points=points)
+    n = qc.count(COLLECTION).count
+    qc.close()
+    stats = {"units": len(units), "points": n, "seconds": round(time.perf_counter() - t0, 1),
+             "api_calls": nvidia.USAGE["calls"], "cached_calls": nvidia.USAGE["cached"]}
+    say(f"qdrant collection {COLLECTION}: {n} points, 3 named vectors x {DIM} dims  "
+        f"({stats['api_calls']} API calls, {stats['cached_calls']} from cache, {stats['seconds']} s)")
+    return stats
+
+
+def make_surrogates(workers: int = 4) -> None:
+    """One VLM call per image unit and per query image (temperature 0) -> data/evidence/surrogates.json."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    units = load_units()
+    out = surrogates()
+    todo = [(u["id"], EVIDENCE / u["path"]) for u in units if u["modality"] == "image" and u["id"] not in out]
+    todo += [("query:" + p.name, p) for p in sorted((EVIDENCE / "queries").glob("q-*")) if "query:" + p.name not in out]
+    print(f"{len(todo)} images to caption with {config.VISION_MODEL}")
+
+    def one(item):
+        k, p = item
+        return k, nvidia.vision(SURROGATE_PROMPT, p, max_tokens=300, cache_dir=CACHE, max_side=None)["text"]
+
+    with ThreadPoolExecutor(workers) as ex:
+        for i, (k, text) in enumerate(ex.map(one, todo), 1):
+            out[k] = text
+            print(f"  {i}/{len(todo)} {k}: {text[:80]!r}")
+    SURROGATES.write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    print(f"wrote {SURROGATES.relative_to(config.ROOT)} ({len(out)} entries)")
+
+
+if __name__ == "__main__":
+    import sys
+
+    make_surrogates() if sys.argv[1:] == ["surrogates"] else build()

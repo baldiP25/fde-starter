@@ -1,0 +1,9 @@
+---
+id: board-minutes-2026-09
+title: Board minutes, September 2026 (restricted)
+acl: [docs:read:board]
+label: board-restricted
+---
+Minutes of the Acme board meeting, 24 September 2026. Restricted to board members.
+The board approved the acquisition of Northwind Analytics for 120 million euros, to be announced in January 2027.
+The board asked management to prepare an integration plan by 1 December 2026.

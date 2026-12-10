@@ -1,0 +1,64 @@
+# Model card: Acme request router (`models/router.pt`, tag `s05-final`)
+
+## What it is
+
+A small multilayer perceptron that routes an employee's message to one of four queues:
+`hr`, `it`, `payments-oncall`, `finance`. Built to teach training and debugging in Section 5 of the
+Generative AI FDE Program. Section 11 uses `route(text) -> (label, probability)` in its router
+pattern and compares it with an LLM-based router.
+
+- Input: hashed word unigrams + bigrams (lower-cased, `zlib.crc32 % 4096`), counts, masked to the
+  buckets seen in at least two training messages (fitted on training rows only).
+- Architecture: `RouterMLP`: Linear 4096 → 64, LayerNorm, ReLU, Dropout 0.1, Linear 64 → 4 (raw logits);
+  262,596 parameters; 1 MB on disk.
+- Training: AdamW (lr 1e-3, weight decay 0.01 on weight matrices only), 5% linear warmup then cosine,
+  gradient clipping at 1.0, batch 64, cross-entropy, early stopping on validation macro-F1 (patience 5).
+  Trained on Apple Silicon (MPS), PyTorch 2.14.1, seed 0, in about 3 seconds; best epoch 3 of 8.
+
+## Data
+
+**Synthetic.** `data/make_tickets.py` generates 4,000 messages from 79 sentence templates with slot
+fillers and surface noise: hr 1,300 (32.5%), it 1,250 (31.2%), finance 950 (23.8%),
+payments-oncall 500 (12.5%, the rare class on purpose). Acme, its people and its error codes are fictional.
+
+- Split: **group split by template** (`StratifiedGroupKFold`): train 2,846 · validation 563 · test 591.
+  No template and no normalised message is shared between train and test (`make data` prints the report).
+- Augmentation: 456 paraphrases of training-template messages, written once by `openai/gpt-oss-20b`
+  on the NVIDIA API and cached in `data/paraphrases.jsonl` (632 in the cache; only training templates are used).
+- `assigned_team` encodes the label and is never used as a feature (target leakage).
+
+## Results (test split, touched once)
+
+Accuracy 0.687, macro-F1 0.692 (validation macro-F1 0.722).
+
+| class | precision | recall | F1 | support |
+|---|---|---|---|---|
+| hr | 0.635 | 0.783 | 0.701 | 180 |
+| it | 0.801 | 0.718 | 0.758 | 174 |
+| payments-oncall | 0.676 | 1.000 | 0.807 | 71 |
+| finance | 0.639 | 0.416 | 0.504 | 166 |
+
+Confusion matrix (rows true, columns predicted; hr / it / payments-oncall / finance):
+hr 141 / 0 / 0 / 39 · it 49 / 125 / 0 / 0 · payments-oncall 0 / 0 / 71 / 0 · finance 32 / 31 / 34 / 69.
+
+How much to trust these numbers:
+
+- The test set holds about ten templates the model has never seen. That is the point (production
+  messages won't match our templates either), and it is why the score is far below the 1.000 that a
+  **random** split reports on the same data (same code, `--split random`: every test template is also
+  in train, 156 test messages are exact duplicates of training messages).
+- Seeds matter. Over seeds 0–2 on CPU, test macro-F1 ranged from 0.57 to 0.68 with augmentation and
+  0.60 to 0.72 without; validation macro-F1 was higher with augmentation in all three seeds
+  (0.718 / 0.743 / 0.774 vs 0.690 / 0.702 / 0.729). Augmentation was kept because it was chosen on
+  validation, as it should be; with this few held-out templates the test difference is within seed noise.
+
+## Limitations
+
+- Trained on synthetic template data; real messages are messier. Retrain and re-evaluate on real,
+  labelled traffic (split by time and by customer or team) before using it for anything.
+- Finance recall is low (0.42): finance messages are often sent to hr, it or payments-oncall.
+- `payments-oncall` recall is 1.000 but precision 0.676: 34 finance messages would have paged the
+  on-call engineer. Misrouting cost is not symmetric (a missed outage is worse than a misfiled
+  finance question); tune thresholds on validation with a cost-weighted view.
+- English only; bag of n-grams (word order beyond bigrams is ignored); probabilities are not calibrated.
+- Use with a fallback: low-probability messages should go to a human or to the LLM router.

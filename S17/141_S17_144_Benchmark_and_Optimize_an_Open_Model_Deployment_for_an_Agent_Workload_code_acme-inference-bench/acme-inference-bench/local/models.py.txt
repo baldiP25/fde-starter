@@ -1,0 +1,124 @@
+"""Local model variants and one timed greedy generation, in-process with MLX-LM (Apple silicon, Metal).
+
+Variant names
+  bf16          BASE_MODEL (default Qwen/Qwen2.5-1.5B-Instruct) from the Hugging Face cache (no download)
+  q8, q4        `make quantize`: mlx_lm.convert -q --q-bits 8|4 --q-group-size 64  -> models/qwen1.5b-q8|q4
+  triage-bf16   TRIAGE_MODEL (the Section 10 fine-tuned triage model, fused LoRA; optional)
+  triage-q8/q4  its 8/4-bit versions                                                  -> models/triage-q8|q4
+  draft-bf16    Qwen/Qwen2.5-0.5B-Instruct, `make draft-model` (about 1 GB)           -> models/hf
+  draft-q4      its 4-bit version                                                     -> models/draft0.5b-q4
+mlx is imported lazily, so the rest of the repo (and the tests) run on any OS.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODELS = ROOT / "models"
+BASE = os.environ.get("BASE_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
+DRAFT = os.environ.get("DRAFT_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
+LABELS = {"bf16": "bf16", "q8": "8-bit", "q4": "4-bit"}
+
+
+def _snapshot(repo: str, hf_home: Path | None = None) -> Path:
+    if Path(repo).exists():            # a local directory works too
+        return Path(repo)
+    from huggingface_hub import snapshot_download
+    kw = {"cache_dir": str(hf_home / "hub")} if hf_home else {}
+    return Path(snapshot_download(repo, local_files_only=True, allow_patterns=["*.json", "*.safetensors", "*.txt"], **kw))
+
+
+def path_of(name: str) -> Path:
+    if name == "bf16":
+        return _snapshot(BASE)
+    if name in ("q8", "q4"):
+        return MODELS / f"qwen1.5b-{name}"
+    if name == "triage-bf16":
+        p = os.environ.get("TRIAGE_MODEL", "")
+        if not p or not Path(p).exists():
+            raise FileNotFoundError("TRIAGE_MODEL is not set or missing (the Section 10 fused triage model)")
+        return Path(p)
+    if name in ("triage-q8", "triage-q4"):
+        return MODELS / name
+    if name == "draft-bf16":
+        return _snapshot(DRAFT, MODELS / "hf")
+    if name == "draft-q4":
+        return MODELS / "draft0.5b-q4"
+    raise KeyError(name)
+
+
+def available(name: str) -> bool:
+    try:
+        return any(path_of(name).glob("*.safetensors"))
+    except Exception:  # noqa: BLE001 - missing cache entry, unset env: simply not available
+        return False
+
+
+def weight_bytes(name: str) -> int:
+    """Bytes of *.safetensors on disk (follows HF cache symlinks)."""
+    return sum(f.stat().st_size for f in path_of(name).glob("*.safetensors"))
+
+
+def load(name: str):
+    from mlx_lm import load as _load
+    return _load(str(path_of(name)))
+
+
+def chat_tokens(tok, messages: list[dict]) -> list[int]:
+    ids = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
+    return list(ids["input_ids"] if hasattr(ids, "keys") else ids)    # transformers 5 may return a BatchEncoding
+
+
+def generate(model, tok, prompt_tokens: list[int], max_tokens: int, draft=None, k: int | None = None) -> dict:
+    """Greedy generation. Returns text, token ids, TTFT, decode tokens/s and (with a draft) acceptance."""
+    import mlx.core as mx
+    from mlx_lm import stream_generate
+    kw = {"draft_model": draft, "num_draft_tokens": k} if draft is not None else {}
+    t0 = time.perf_counter()
+    ttft, toks, flags, text, last = None, [], [], [], None
+    for r in stream_generate(model, tok, mx.array(prompt_tokens), max_tokens=max_tokens, **kw):
+        if ttft is None:
+            ttft = time.perf_counter() - t0
+        toks.append(r.token)
+        flags.append(bool(r.from_draft))
+        text.append(r.text)
+        last = r
+    e2e = time.perf_counter() - t0
+    n = len(toks)
+    out = {"text": "".join(text), "tokens": toks, "n_out": n, "n_prompt": len(prompt_tokens),
+           "ttft_s": ttft, "e2e_s": e2e,
+           # decode rate measured here: tokens after the first, over the time after the first
+           "decode_tps": (n - 1) / (e2e - ttft) if n > 1 and ttft is not None and e2e > ttft else None,
+           "finish": last.finish_reason if last else None}
+    if draft is not None:
+        out.update(acceptance(flags, k or 0, max_tokens))
+    return out
+
+
+def acceptance(flags: list[bool], k: int, max_tokens: int) -> dict:
+    """Replay MLX-LM's speculative loop from the from_draft flags.
+
+    Each round drafts min(k, max_tokens - done) tokens; the target verifies them in one forward pass
+    and yields the accepted prefix (from_draft=True) plus one token of its own (False).
+    """
+    proposed = accepted = rounds = done = i = 0
+    while i < len(flags):
+        proposed += min(k, max_tokens - done)
+        rounds += 1
+        while i < len(flags) and flags[i]:
+            accepted += 1
+            done += 1
+            i += 1
+        if i < len(flags):      # the target's own token ends the round
+            done += 1
+            i += 1
+    return {"proposed": proposed, "accepted": accepted, "rounds": rounds,
+            "acceptance": accepted / proposed if proposed else None,
+            "tokens_per_target_pass": len(flags) / rounds if rounds else None}
+
+
+def read_jsonl(p: Path) -> list[dict]:
+    return [json.loads(x) for x in Path(p).read_text().splitlines() if x.strip()]

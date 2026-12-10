@@ -1,0 +1,38 @@
+"""make model: download the base model from Hugging Face into the HF cache (or reuse it)."""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+from triage.config import settings
+
+FILES = ["*.json", "*.safetensors", "*.txt", "LICENSE", "README.md", "merges.txt", "vocab.json"]
+
+
+def main() -> int:
+    from huggingface_hub import snapshot_download
+
+    repo = settings().base_model
+    t0 = time.time()
+    try:
+        path = Path(snapshot_download(repo, allow_patterns=FILES, local_files_only=True))
+        how = "already in the Hugging Face cache (the first download is the slow part)"
+    except Exception:  # noqa: BLE001  (not cached yet)
+        path = Path(snapshot_download(repo, allow_patterns=FILES))
+        how = "downloaded"
+    size = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / 1e9
+    card = (path / "README.md").read_text() if (path / "README.md").exists() else ""
+    lic = next((l.split(":", 1)[1].strip() for l in card.splitlines() if l.startswith("license:")), "?")
+    cfg = json.loads((path / "config.json").read_text())
+    print(f"{repo}: {size:.1f} GB, {how}  ({time.time() - t0:.0f} s)")
+    print(f"  licence (model card): {lic}   -> check the current terms before you ship")
+    print(f"  {cfg.get('num_hidden_layers')} layers, hidden {cfg.get('hidden_size')}, "
+          f"vocab {cfg.get('vocab_size')}, dtype {cfg.get('torch_dtype') or cfg.get('dtype')}")
+    print(f"  at {str(path).replace(str(Path.home()), '~')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

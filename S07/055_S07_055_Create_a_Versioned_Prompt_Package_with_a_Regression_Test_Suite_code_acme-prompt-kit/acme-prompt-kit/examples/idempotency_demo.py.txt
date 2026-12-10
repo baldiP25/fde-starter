@@ -1,0 +1,117 @@
+"""Fire Priya's E-4012 incident at the local fake ticket API and count real SQLite rows.
+
+The ticket API is slow for its first 2 responses (it commits, then answers after 1.5 s);
+the client times out after 1 s and retries, up to 3 deliveries. Scenarios:
+  A  no Idempotency-Key
+  B  a fresh random key per attempt (keyed on the attempt, not the business identity)
+  C  key = hash(service, error_code, 30-minute incident window)
+  D  key as in C, 3 concurrent first deliveries (they race into the unique constraint)
+  E  outbox relay crashes after publishing and before marking -> re-publishes
+  F  same code next morning -> a new incident window -> a new ticket
+"""
+import datetime as dt
+import json
+import pathlib
+import sqlite3
+import urllib.error
+import urllib.request
+import uuid
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from acme_prompt_kit.schemas import Incident  # noqa: E402
+from ticket_sink import TicketSink, idempotency_key, relay  # noqa: E402
+
+PRIYA = Incident(service="payments", error_code="E-4012", severity="SEV-2", customer_impact=True,
+                 next_action="Fail over to the secondary payment gateway, then page payments on-call")
+FIRST_SEEN = dt.datetime(2026, 10, 5, 9, 10)
+
+
+def post(url, inc, key, timeout=1.0):
+    req = urllib.request.Request(url, data=inc.model_dump_json().encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **({"Idempotency-Key": key} if key else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read())["ticket_id"], r.headers.get("Idempotent-Replayed") == "true"
+    except urllib.error.HTTPError as e:
+        return e.code, None, False
+    except TimeoutError:
+        return "timeout", None, False
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            return "timeout", None, False
+        raise
+
+
+def deliver(url, inc, key_fn, attempts=3):
+    """The downstream step with a retry loop: retry on timeout, at most `attempts` deliveries."""
+    log = []
+    for n in range(attempts):
+        status, tid, replayed = post(url, inc, key_fn())
+        log.append(f"{status}{' replayed' if replayed else ''}{f' ticket {tid}' if tid else ''}")
+        if status != "timeout":
+            break
+    return log
+
+
+def counts(path):
+    db = sqlite3.connect(path)
+    c = {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("tickets", "outbox", "pages")}
+    db.close()
+    return c
+
+
+def fresh(name, slow_first=2):
+    path = pathlib.Path(__file__).resolve().parents[1] / "runs" / f"tickets_{name}.db"
+    path.parent.mkdir(exist_ok=True)
+    path.unlink(missing_ok=True)
+    sink = TicketSink(str(path), slow_first=slow_first)
+    srv = sink.serve()
+    return str(path), f"http://127.0.0.1:{srv.server_port}/tickets", srv
+
+
+def main():
+    key = idempotency_key(PRIYA, FIRST_SEEN)
+    print(f"idempotency key for payments|E-4012|2026-10-05T09:00 (30-min window): {key}")
+
+    for name, label, key_fn in [("A", "no key", lambda: None),
+                                ("B", "random key per attempt", lambda: str(uuid.uuid4())),
+                                ("C", "key from business identity", lambda: key)]:
+        path, url, srv = fresh(name)
+        log = deliver(url, PRIYA, key_fn)
+        relay(path)
+        c = counts(path)
+        print(f"{name}  {label:28s} deliveries: {' | '.join(log):58s} tickets {c['tickets']}  pages {c['pages']}")
+        srv.shutdown()
+
+    path, url, srv = fresh("D", slow_first=0)
+    with ThreadPoolExecutor(3) as ex:
+        burst = list(ex.map(lambda _: post(url, PRIYA, key), range(3)))
+    relay(path)
+    c = counts(path)
+    print(f"D  3 concurrent first deliveries  burst: {[f'{s} ticket {t}' + (' replayed' if r else '') for s, t, r in burst]}"
+          f"  tickets {c['tickets']}  pages {c['pages']}")
+    srv.shutdown()
+
+    path, url, srv = fresh("E", slow_first=0)
+    deliver(url, PRIYA, lambda: key)
+    sent1 = relay(path, crash_before_mark=True)
+    sent2 = relay(path)
+    c = counts(path)
+    print(f"E  relay crash, event re-sent     published {sent1} then {sent2} (at least once)"
+          f"  tickets {c['tickets']}  pages {c['pages']}")
+
+    other = PRIYA.model_copy(update={"severity": "SEV-1"})
+    st, _, _ = post(url, other, key)
+    next_day = idempotency_key(PRIYA, FIRST_SEEN + dt.timedelta(days=1))
+    st2, tid2, _ = post(url, PRIYA, next_day)
+    relay(path)
+    c = counts(path)
+    print(f"F  same key, different body -> {st};  next morning's E-4012 -> {st2} ticket {tid2}"
+          f"  tickets {c['tickets']}  pages {c['pages']}")
+    srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

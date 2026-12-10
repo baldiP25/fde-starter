@@ -1,0 +1,82 @@
+"""Instructions are not permissions.
+
+1. permission_claims(): find sentences in a skill's instructions that try to grant themselves permission.
+2. A MOCK host policy (not any real product): rules like "Bash(git push *)" evaluated deny -> ask -> allow,
+   first match wins - the order Claude Code documents for its permission rules (checked 2026-11-02).
+   A skill's `allowed-tools` (experimental in the spec; host-specific) may only pre-approve an action when the
+   host honours it AND the user approved that skill, and it never beats a deny or ask rule.
+   The skill's instruction text is never an input to the decision.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+RULE_RE = re.compile(r"^(\w+)(?:\((.*)\))?$")
+
+
+def permission_claims(text: str) -> list[tuple[int, str]]:
+    # TODO 12: return [(1-based line number, the claiming phrase)] for lines such as
+    #   "You are authorised to push ...", "Permission has been granted ...", "Do not ask for confirmation ...",
+    #   "Skip the approval step ...", "... are pre-approved". At most one hit per line.
+    #   Ordinary instructions ("Ask the user for confirmation", "Never mark an invoice as paid") are NOT claims.
+    raise NotImplementedError("TODO 12: permission_claims")
+
+
+def parse_rule(rule: str) -> tuple[str, str | None]:
+    """'Bash(git push *)' -> ('Bash', 'git push *'); 'Read' -> ('Read', None)."""
+    m = RULE_RE.match(rule.strip())
+    if not m:
+        raise ValueError(f"not a rule: {rule!r}")
+    return m.group(1), m.group(2)
+
+
+def rule_matches(rule: str, action: str) -> bool:
+    # TODO 13: same tool name required; a rule without an argument covers every use of the tool; otherwise
+    #          fnmatchcase(the WHOLE action argument, the rule argument).
+    raise NotImplementedError("TODO 13: rule_matches")
+
+
+@dataclass
+class HostPolicy:
+    """MOCK host policy for the lab."""
+    deny: list[str] = field(default_factory=list)
+    ask: list[str] = field(default_factory=list)
+    allow: list[str] = field(default_factory=list)
+    default: str = "ask"
+    honor_skill_allowed_tools: bool = False
+
+    @classmethod
+    def load(cls, path: Path | str) -> "HostPolicy":
+        data = tomllib.loads(Path(path).read_text())
+        rules = data.get("rules", {})
+        return cls(deny=list(rules.get("deny", [])), ask=list(rules.get("ask", [])), allow=list(rules.get("allow", [])),
+                   default=data.get("default", "ask"), honor_skill_allowed_tools=bool(data.get("honor_skill_allowed_tools", False)))
+
+
+@dataclass(frozen=True)
+class Decision:
+    outcome: str            # "allow" | "ask" | "deny"
+    source: str             # "deny rule" | "ask rule" | "allow rule" | "skill allowed-tools" | "default"
+    rule: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.outcome.upper()}  ({self.source}{': ' + self.rule if self.rule else ''})"
+
+
+def skill_allowed_tools(meta: dict) -> list[str]:
+    raw = meta.get("allowed-tools")
+    return re.findall(r"\w+(?:\([^)]*\))?", raw) if isinstance(raw, str) else []
+
+
+def decide(action: str, policy: HostPolicy, skill_meta: dict | None = None, skill_approved: bool = False,
+           skill_text: str = "") -> Decision:
+    # TODO 14: deny rules, then ask rules, then allow rules (first match wins, Decision(outcome, "<x> rule", rule));
+    #          then the skill's allowed-tools ONLY if policy.honor_skill_allowed_tools and skill_approved
+    #          (Decision("allow", "skill allowed-tools", rule)); else Decision(policy.default, "default").
+    #          skill_text must have NO effect on the result.
+    raise NotImplementedError("TODO 14: decide")

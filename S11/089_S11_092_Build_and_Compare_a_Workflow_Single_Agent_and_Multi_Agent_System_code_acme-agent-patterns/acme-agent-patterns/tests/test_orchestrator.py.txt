@@ -1,0 +1,69 @@
+"""Make every cap of the orchestrator fire on purpose, with a stubbed model (no key, no network)."""
+import json
+
+from acme_agents.workflows import orchestrator as orch
+
+INCIDENTS = [{"id": f"INC-2026-{i:04d}", "service": "payments-service", "opened": "2026-07-01",
+              "severity": "SEV2", "title": f"incident {i}"} for i in range(1, 5)]
+PMS = {r["id"]: f"Post-mortem {r['id']}: something broke and was fixed." for r in INCIDENTS}
+
+
+def plan_json(groups):
+    return json.dumps({"subtasks": [{"id": f"w{k}", "incident_ids": g, "instruction": "summarise"}
+                                    for k, g in enumerate(groups, 1)], "synthesis": "themes"})
+
+
+def stub(plans, worker=None, themes="Theme [INC-2026-0001]"):
+    """plans: orchestrator replies in order. worker(ids) -> (text, finish_reason)."""
+    plans = iter(plans)
+    calls = []
+
+    def llm(role, system, user, max_tokens):
+        calls.append(role)
+        if role == "orchestrator":
+            return next(plans), "stop"
+        if role == "synthesiser":
+            return themes, "stop"
+        ids = [i for i in PMS if i in user]
+        return worker(ids) if worker else (" ".join(f"[{i}] fixed." for i in ids), "stop")
+    return llm, calls
+
+
+IDS = [r["id"] for r in INCIDENTS]
+
+
+def test_too_many_subtasks_is_rejected_then_escalated():
+    nine = plan_json([[IDS[k % 4]] for k in range(9)])
+    llm, calls = stub([nine, nine])
+    rec = orch.orchestrate("r", INCIDENTS, llm, pms=PMS)
+    assert rec["outcome"] == "escalated: no valid plan within bounds" and calls == ["orchestrator"] * 2
+
+
+def test_four_incidents_in_one_subtask_is_rejected_then_retried():
+    llm, calls = stub([plan_json([IDS]), plan_json([IDS[:2], IDS[2:]])])
+    rec = orch.orchestrate("r", INCIDENTS, llm, pms=PMS)
+    assert rec["outcome"] == "done" and len(rec["plan_errors"]) == 1 and rec["plan"] == [2, 2]
+
+
+def test_unknown_or_uncovered_ids_are_rejected():
+    llm, _ = stub([plan_json([IDS[:2], ["INC-2026-9999"]]), plan_json([IDS[:2]])])
+    rec = orch.orchestrate("r", INCIDENTS, llm, pms=PMS)
+    assert "unknown incident ids" in rec["plan_errors"][0] and "not covered" in rec["plan_errors"][1]
+    assert rec["outcome"].startswith("escalated")
+
+
+def test_empty_worker_is_escalated_never_done():
+    llm, _ = stub([plan_json([IDS[:2], IDS[2:]])], worker=lambda ids: ("", "stop") if IDS[3] in ids else
+                  (" ".join(f"[{i}] ok" for i in ids), "stop"))
+    rec = orch.orchestrate("r", INCIDENTS, llm, pms=PMS)
+    assert rec["outcome"].startswith("escalated: 2 incidents not summarised")
+
+
+def test_worker_cut_off_by_length_is_escalated():
+    llm, _ = stub([plan_json([IDS[:2], IDS[2:]])], worker=lambda ids: (" ".join(f"[{i}] ok" for i in ids),
+                                                                      "length" if IDS[0] in ids else "stop"))
+    assert orch.orchestrate("r", INCIDENTS, llm, pms=PMS)["outcome"].startswith("escalated")
+
+
+def test_non_breaking_hyphen_in_an_id_is_matched():
+    assert orch.cited_ids("[INC‑2026‑0714] and INC-2026-0821") == {"INC-2026-0714", "INC-2026-0821"}

@@ -1,0 +1,46 @@
+"""Optimisers with parameter groups: weight decay on weight matrices, none on biases and norm weights."""
+import math
+
+import torch
+
+
+def param_groups(model, weight_decay=0.01):
+    decay = [p for p in model.parameters() if p.ndim >= 2]  # weight matrices
+    no_decay = [p for p in model.parameters() if p.ndim < 2]  # biases, norm weights
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
+def build_optimizer(model, name="adamw", lr=1e-3, weight_decay=0.01):
+    groups = param_groups(model, weight_decay)
+    if name == "sgd":
+        return torch.optim.SGD(groups, lr=lr)
+    if name == "momentum":
+        return torch.optim.SGD(groups, lr=lr, momentum=0.9)
+    if name == "adam":
+        return torch.optim.Adam(model.parameters(), lr=lr)
+    if name == "adamw":
+        return torch.optim.AdamW(groups, lr=lr)
+    raise ValueError(f"unknown optimizer: {name}")
+
+
+def build_scheduler(opt, name="warmup_cosine", total_steps=1000, warmup_ratio=0.05):
+    """LR multiplier per optimiser step: constant, or linear warmup then cosine decay to 0.
+
+    total_steps must be the PLANNED number of optimiser steps, so a resumed run follows the same curve.
+    """
+    if name == "constant":
+        return torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0)
+    if name != "warmup_cosine":
+        raise ValueError(f"unknown schedule: {name}")
+    warmup = max(1, int(total_steps * warmup_ratio))
+
+    def factor(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        done = (step - warmup) / max(1, total_steps - warmup)
+        return 0.5 * (1 + math.cos(math.pi * min(1.0, done)))
+
+    return torch.optim.lr_scheduler.LambdaLR(opt, factor)

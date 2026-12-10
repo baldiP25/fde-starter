@@ -1,0 +1,56 @@
+"""Where documents come from. The pipeline only knows the DocumentSource protocol:
+
+    iter_refs()  cheap: which documents exist (paths, departments, sizes)
+    load(ref)    expensive: read, hash and extract one document. It runs in a worker
+                 process, so the source and its load() must be picklable (plain data).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Protocol
+
+from acme_docs.cpu import hash_and_extract
+from acme_docs.errors import DocumentError
+from acme_docs.loader import iter_files
+from acme_docs.models import Document, FileInfo
+
+
+class DocumentSource(Protocol):
+    """Anything that can hand out documents: a local folder today, S3 or SharePoint later."""
+
+    def iter_refs(self) -> Iterator[FileInfo]: ...
+
+    def load(self, ref: FileInfo) -> Document: ...
+
+
+class LocalFolderSource:
+    """Documents from a folder on disk (recursively)."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def iter_refs(self) -> Iterator[FileInfo]:
+        return iter_files(self.root)
+
+    def load(self, ref: FileInfo) -> Document:
+        return hash_and_extract(self.root, ref.path, ref.department)
+
+    def iter_documents(self) -> Iterator[Document | DocumentError]:
+        """Sequential convenience: every document, or the DocumentError that explains why not
+        (errors are yielded as values: a generator that raises is finished)."""
+        for ref in self.iter_refs():
+            try:
+                yield self.load(ref)
+            except DocumentError as err:
+                yield err
+
+    def __iter__(self) -> Iterator[Document | DocumentError]:
+        return self.iter_documents()
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self.iter_refs())
+
+    def __repr__(self) -> str:
+        return f"LocalFolderSource({str(self.root)!r})"

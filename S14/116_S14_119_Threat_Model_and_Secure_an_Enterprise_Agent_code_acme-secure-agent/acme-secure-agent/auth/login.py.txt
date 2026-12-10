@@ -1,0 +1,90 @@
+"""OIDC Authorization Code + PKCE login against the local stand-in IdP (dev test users only).
+
+    python -m auth.login alice          # -> .tokens/alice.json (git-ignored, mode 600); never prints tokens
+
+The same requests a browser makes: open the authorization URL with a PKCE S256 challenge, state and
+nonce; catch the redirect to the registered callback with the code; redeem the code with the PKCE
+verifier; check state and nonce. (The stand-in has no password page; see auth/idp.py.)
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
+
+import jwt
+import requests
+
+from auth.validate import ISSUER
+
+ROOT = Path(__file__).resolve().parents[1]
+CLIENT_ID = "acme-assistant-web"
+REDIRECT = "http://127.0.0.1:18490/callback"
+TOKENS = ROOT / ".tokens"
+
+
+def pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(48)[:64]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def login(user: str) -> dict:
+    verifier, challenge = pkce_pair()
+    state, nonce = secrets.token_urlsafe(16), secrets.token_urlsafe(16)
+    q = {"client_id": CLIENT_ID, "response_type": "code", "redirect_uri": REDIRECT, "scope": "openid acme.ask",
+         "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256",
+         "login_hint": user}
+    try:
+        r = requests.get(f"{ISSUER}/authorize?" + urlencode(q), allow_redirects=False, timeout=10)
+    except requests.ConnectionError:
+        raise SystemExit(f"no identity provider at {ISSUER} (start it: make idp)")
+    loc = r.headers.get("Location", "")
+    if r.status_code != 302 or not loc.startswith(REDIRECT):
+        raise SystemExit(f"login failed for {user}: HTTP {r.status_code} {r.text[:120]}")
+    back = {k: v[0] for k, v in parse_qs(urlparse(loc).query).items()}
+    if back.get("state") != state:
+        raise SystemExit("state mismatch")
+    t = requests.post(f"{ISSUER}/token", data={"grant_type": "authorization_code", "client_id": CLIENT_ID,
+                                               "code": back["code"], "redirect_uri": REDIRECT,
+                                               "code_verifier": verifier}, timeout=10)
+    t.raise_for_status()
+    tok = t.json()
+    if jwt.decode(tok["id_token"], options={"verify_signature": False}).get("nonce") != nonce:
+        raise SystemExit("nonce mismatch")
+    tok["obtained_at"] = time.time()
+    TOKENS.mkdir(exist_ok=True)
+    p = TOKENS / f"{user}.json"
+    p.write_text(json.dumps(tok))
+    p.chmod(0o600)
+    return tok
+
+
+def access_token(user: str, min_left: float = 60) -> str:
+    """A valid access token for `user`: the saved one, or a fresh login if it is about to expire."""
+    p = TOKENS / f"{user}.json"
+    if p.exists():
+        tok = json.loads(p.read_text())
+        exp = jwt.decode(tok["access_token"], options={"verify_signature": False})["exp"]
+        if exp - time.time() > min_left:
+            return tok["access_token"]
+    return login(user)["access_token"]
+
+
+def main() -> None:
+    user = sys.argv[1] if len(sys.argv) > 1 else "alice"
+    tok = login(user)
+    h = jwt.get_unverified_header(tok["access_token"])
+    c = jwt.decode(tok["access_token"], options={"verify_signature": False})
+    print(f"logged in as {user}: authorization code + PKCE (S256), state and nonce checked")
+    print(f"  issuer {ISSUER}  (local stand-in IdP, dev only)")
+    print(f"  access token: typ={h['typ']} alg={h['alg']} lifetime {c['exp'] - c['iat']} s  -> .tokens/{user}.json (mode 600)")
+
+
+if __name__ == "__main__":
+    main()

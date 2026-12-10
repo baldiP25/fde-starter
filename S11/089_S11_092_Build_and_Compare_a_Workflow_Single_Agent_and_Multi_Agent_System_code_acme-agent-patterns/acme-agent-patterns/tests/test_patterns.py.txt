@@ -1,0 +1,78 @@
+"""ReAct and plan-and-execute with scripted model turns (no key, no network): the real control flow."""
+import json
+
+from acme_agents.agent import plan_execute as pe
+from acme_agents.agent.react import TASK, react
+from acme_agents.agent.turns import Call, make_turn
+from acme_agents.world import World
+
+PLAN = {"steps": [
+    {"id": 1, "tool": "search_tickets", "args": {"service": "payments-service", "error_code": "E-4012"}},
+    {"id": 2, "tool": "create_ticket", "args": {"title": "E-4012 spike", "service": "payments-service",
+                                                "error_code": "E-4012", "severity": "sev2"}}]}
+
+
+def scripted(replies):
+    """A fake chat(): the next scripted reply, recorded as a model event like the real one."""
+    it = iter(replies)
+
+    def chat(messages, ledger, who):
+        ledger.events.append({"kind": "model", "who": who})
+        return next(it)
+    return chat
+
+
+def test_plan_once_cannot_branch(monkeypatch):
+    """The plan says 'create if none exists', but a plan has no if: the duplicate gets opened."""
+    monkeypatch.setattr(pe, "chat", scripted([json.dumps(PLAN), "update"]))
+    w, led = World("existing"), pe.Ledger()
+    pe.plan_execute(TASK, w, led, mode="once")
+    assert w.created == ["INC-340"] and len(led.calls()) == 2
+
+
+def test_replan_before_first_write(monkeypatch):
+    """With replanning, the model sees the search result before any write and can drop the create."""
+    fixed = {"steps": [{"id": 2, "tool": "add_ticket_comment", "args": {"ticket_id": "INC-331", "text": "RB-PAY-4012"}}]}
+    monkeypatch.setattr(pe, "chat", scripted([json.dumps(PLAN), json.dumps(fixed), "update"]))
+    w, led = World("existing"), pe.Ledger()
+    out = pe.plan_execute(TASK, w, led, mode="replan")
+    assert w.created == [] and [t for t, _ in w.comments] == ["INC-331"] and out["replans"] == 1
+    assert [c["who"] for c in led.calls()] == ["planner", "replanner", "writer"]
+
+
+def test_rejected_plan_runs_nothing(monkeypatch):
+    monkeypatch.setattr(pe, "chat", scripted([json.dumps(PLAN)]))
+    w = World("calm")
+    out = pe.plan_execute(TASK, w, pe.Ledger(), approve=lambda plan: False)
+    assert out["stop"] == "plan_rejected" and w.created == [] and w.comments == []
+
+
+def fake(*turns):
+    it = iter(turns)
+
+    def llm(messages, tools):
+        t = next(it)
+        if isinstance(t, str):
+            return make_turn(t, [], tokens=10)
+        return make_turn("", [Call("c1", t[0], json.dumps(t[1]))], tokens=10)
+    return llm
+
+
+def test_react_observes_before_acting():
+    """ReAct: one model call per step; the search result is in the context before the next decision."""
+    w = World("existing")
+    r = react(TASK, w, fake(("search_tickets", {"service": "payments-service", "error_code": "E-4012"}),
+                            ("add_ticket_comment", {"ticket_id": "INC-331", "text": "x"}),
+                            "Marco: INC-331, RB-PAY-4012"))
+    assert r.stop_reason == "final_answer" and r.steps == 3 and [t for t, _ in w.comments] == ["INC-331"]
+
+
+def test_react_stops_at_max_steps():
+    r = react(TASK, World("calm"), fake(("check_status", {"service": "payments-service"}),
+                                        ("get_runbook", {"error_code": "E-4012"}),
+                                        ("lookup_oncall", {"service": "payments-service"})), max_steps=3)
+    assert r.stop_reason == "max_steps"
+
+
+def test_create_ticket_rejects_unknown_severity():
+    assert "error" in World("calm").create_ticket("E-4012 spike", "payments-service", "E-4012", "critical")

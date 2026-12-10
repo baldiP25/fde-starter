@@ -1,0 +1,16 @@
+# Rubric (S13 7c lab)
+
+Automated: `LAB_TARGET=<your workspace> python -m pytest -q` (101 tests). Manual: items 5–6. Pass = all
+tests green and at least "meets" on 5 and 6.
+
+| # | Criterion | Evidence | Meets | Exceeds |
+|---|---|---|---|---|
+| 1 | Package + validate | `test_01` (29) + e2e | every spec rule and Acme hygiene rule enforced with the right code; no crash on a file without frontmatter | adds a check of your own (e.g. scripts must be executable or have a shebang) with a test |
+| 2 | Discover + route | `test_02` (12) + e2e | deterministic; reports `none` and `ambiguous`; v1 < 10/10, v2 = 10/10; overlap report flags the catch-all | explains in NOTES.md which v1 failure modes a real model would and would not share |
+| 3 | Permissions | `test_03` (25) + e2e | claims detected without false positives on ordinary instructions; deny/ask beat allowed-tools; text never changes a decision | a negative test of your own for a claim phrasing the regexes miss, then a fix |
+| 4 | Lifecycle | `test_04` (22) + e2e | install validates first; version must increase; verify detects modified / missing / extra / untracked; unsafe names refused; personal shadows project | update is atomic under a simulated copy failure (your own test) |
+| 5 | Safety hygiene | review of your workspace | nothing written outside `tmp_path`/`lab/host`; no real paths, keys or accounts in your files | — |
+| 6 | Judgement (NOTES.md) | one paragraph each | why v1 mis-routes and what fixed it; why skill text is never a safety control and where safety lives instead (host deny rules, sandbox, review of allowed-tools) | cites the official docs with the date you checked them |
+
+Common deductions: hard-coding fixture names or expected outputs in `skillkit/`; a router whose result depends
+on dict/set order; reading `skill_text` in `decide()`; editing tests or fixtures to make them pass.

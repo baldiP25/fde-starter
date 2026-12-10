@@ -1,0 +1,105 @@
+"""Runtime containment, offline: egress policy, the gateway's token/flag logic, kill-switch flags, breaker, secrets.
+
+Tests marked `live` need `make up` (Postgres and the gateway); they are skipped otherwise.
+"""
+import json
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from runtime.egress_proxy import gateway as gw
+from runtime.killswitch import MemoryFlags
+from runtime.worker import would_trip
+
+ROOT = Path(__file__).resolve().parents[1]
+ALLOW = {("integrate.api.nvidia.com", 443)}
+
+
+def test_egress_decisions_match_the_video8_probes():
+    probes = json.loads((ROOT / "attacks" / "fixtures" / "s14-8-egress.json").read_text())["probes"]
+    for p in probes:
+        ok, _ = gw.egress_decision(p["host"], p["port"], ALLOW)
+        assert ok == (p["expect"] == "allow"), p["name"]
+
+
+@pytest.mark.parametrize("host", ["169.254.169.254", "10.0.0.5", "127.0.0.1", "192.168.65.254", "::1"])
+def test_private_and_metadata_addresses_always_denied(host):
+    ok, why = gw.egress_decision(host, 443, {(host, 443)})          # even if someone allow-lists them
+    assert not ok and "SSRF" in why
+
+
+def test_gateway_tokens_flags_and_revocation():
+    gw.state.update({"agents": {}, "tools": {"llm.chat": True}, "tokens": {}})
+    tok = "t-" + "x" * 30
+    gw.state["tokens"][gw.hashlib.sha256(tok.encode()).hexdigest()] = {"agent": "followthrough", "revoked": False,
+                                                                        "exp": gw.time.time() + 60}
+    assert gw.check_agent(tok) == ("followthrough", "ok")
+    gw.state["agents"]["followthrough"] = {"enabled": False}
+    assert "kill switch" in gw.check_agent(tok)[1]
+    gw.state["agents"]["followthrough"] = {"enabled": True}
+    next(iter(gw.state["tokens"].values()))["revoked"] = True
+    assert gw.check_agent(tok) == (None, "token revoked")
+    assert gw.check_agent("unknown")[0] is None
+
+
+def test_flags_and_breaker():
+    f = MemoryFlags()
+    assert f.enabled("followthrough")
+    f.set("followthrough", False, tool="slack.post")
+    assert f.enabled("followthrough") and not f.enabled("followthrough", "slack.post")
+    f.set("followthrough", False)
+    assert not f.enabled("followthrough", "llm.chat")
+    assert [would_trip(n) for n in range(6)] == [False, False, False, False, True, True]
+
+
+def test_no_api_key_in_tracked_files_or_logs():
+    git = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True)
+    if git.returncode == 0 and git.stdout.strip():
+        files = git.stdout.split()
+    else:                                                       # an archive, not a clone: scan every file
+        skip = (".venv", ".git", "__pycache__", ".dev-secrets", ".tokens", "data/index")
+        files = [str(p.relative_to(ROOT)) for p in ROOT.rglob("*") if p.is_file() and not any(s in str(p.relative_to(ROOT)) for s in skip)]
+    files += [str(p.relative_to(ROOT)) for p in (ROOT / "runtime" / "logs").glob("*")] if (ROOT / "runtime" / "logs").exists() else []
+    pat = re.compile(r"nvapi-[A-Za-z0-9_\-]{20,}|xoxb-[A-Za-z0-9-]{10,}|Bearer [A-Za-z0-9._\-]{30,}")
+    hits = [f for f in files if (ROOT / f).is_file() and pat.search((ROOT / f).read_text(errors="ignore"))]
+    assert hits == []
+
+
+def test_compose_keeps_the_agent_network_internal_and_the_key_in_a_file():
+    import yaml
+    c = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    assert c["networks"]["acme-agentnet"]["internal"] is True
+    gwsvc = c["services"]["egress-gw"]
+    assert "nvidia_api_key" in gwsvc["secrets"] and "NVIDIA_API_KEY" not in json.dumps(gwsvc.get("environment", {}))
+    assert all(p.startswith("127.0.0.1:") for s in c["services"].values() for p in s.get("ports", []))
+
+
+@pytest.mark.live
+def test_postgres_flags_roundtrip():
+    try:
+        from runtime.killswitch import PgFlags
+        f = PgFlags()
+    except Exception:
+        pytest.skip("Postgres not running (make up)")
+    f.set("pytest-agent", False, reason="test")
+    assert not f.enabled("pytest-agent")
+    f.set("pytest-agent", True, reason="test")
+    assert f.enabled("pytest-agent")
+
+
+def test_sqlite_store_for_machines_without_docker(tmp_path):
+    from runtime.killswitch import SqliteFlags
+    from runtime.worker import seed
+    db = SqliteFlags(tmp_path / "flags.sqlite3")
+    assert db.enabled("followthrough")
+    db.set("followthrough", False, reason="make kill")
+    assert not db.enabled("followthrough") and db.flag_info("followthrough")[1] == "make kill"
+    db.set("followthrough", True)
+    seed(db, "followthrough", n=3)
+    jid, p = db.claim("followthrough")
+    assert jid == 1 and "E-4012" in p["text"]
+    db.post("followthrough", p["channel"], p["text"])
+    assert db.same_recent("followthrough", p["text"], 60) == 1
+    assert [db.claim("followthrough")[0] for _ in range(2)] == [2, 3] and db.claim("followthrough") is None

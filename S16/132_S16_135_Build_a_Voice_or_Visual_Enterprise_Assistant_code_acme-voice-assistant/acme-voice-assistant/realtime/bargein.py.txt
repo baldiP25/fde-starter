@@ -1,0 +1,134 @@
+"""Barge-in: echo cancellation, voice activity detection, stop, cancel, truncate-to-played.
+(Ported from Section 16, Video 5.)
+
+Echo cancellation in the live web client is the browser's: getUserMedia({echoCancellation: true}), kept on for
+the whole session. The NLMS canceller here is for file-driven tests and server-side checks.
+
+All audio is 16 kHz mono int16 in 20 ms frames (320 samples).
+
+  NLMS        -- adaptive echo canceller: removes the assistant's own voice (the reference signal
+                 we are playing) from the microphone signal
+  Detector    -- webrtcvad on the echo-cancelled mic + an energy floor; fires when `need` of the
+                 last `window` frames are speech
+  Player      -- the playback buffer: knows exactly how many samples were played
+  heard_text  -- truncate the assistant's message to the words whose audio was actually played
+"""
+from __future__ import annotations
+
+import numpy as np
+import webrtcvad
+
+SR = 16000
+FRAME = 320  # 20 ms
+
+
+class NLMS:
+    """Normalised least-mean-squares echo canceller (time domain, sample by sample)."""
+
+    def __init__(self, taps=1024, mu=0.7, eps=1e-2):
+        self.w = np.zeros(taps)
+        self.x = np.zeros(taps)  # most recent reference samples, newest first
+        self.mu, self.eps = mu, eps
+
+    def process(self, ref: np.ndarray, mic: np.ndarray) -> np.ndarray:
+        out = np.empty(len(mic))
+        w, x, mu, eps = self.w, self.x, self.mu, self.eps
+        for i in range(len(mic)):
+            x[1:] = x[:-1]
+            x[0] = ref[i]
+            e = mic[i] - w @ x
+            w += (mu * e / (x @ x + eps)) * x
+            out[i] = e
+        return out
+
+
+class Detector:
+    def __init__(self, mode=3, need=3, window=4, floor_db=-35.0):
+        self.vad = webrtcvad.Vad(mode)
+        self.need, self.window, self.floor_db = need, window, floor_db
+        self.hist: list[bool] = []
+
+    def push(self, frame: np.ndarray) -> bool:
+        """frame: float in [-1, 1]. Returns True when barge-in should fire."""
+        rms_db = 20 * np.log10(np.sqrt(np.mean(frame ** 2)) + 1e-9)
+        pcm = (np.clip(frame, -1, 1) * 32767).astype(np.int16).tobytes()
+        speech = rms_db > self.floor_db and self.vad.is_speech(pcm, SR)
+        self.hist = (self.hist + [speech])[-self.window:]
+        return sum(self.hist) >= self.need
+
+
+class Player:
+    """Playback buffer. `append` adds a synthesised sentence (audio + word timings);
+    `next_frame` hands the next 20 ms to the speaker; `stop` drops everything not yet played."""
+
+    def __init__(self):
+        self.buf = np.zeros(0, np.int16)
+        self.words: list[tuple[str, float, float]] = []  # absolute times in the buffer
+        self.sentences: list[dict] = []
+        self.pos = 0
+        self.stopped = False
+
+    def append(self, pcm: np.ndarray, words, text: str):
+        off = len(self.buf) / SR
+        self.sentences.append({"text": text, "start": off, "end": off + len(pcm) / SR})
+        self.words += [(w, off + s, off + e) for w, s, e in words]
+        self.buf = np.concatenate([self.buf, pcm])
+
+    def next_frame(self) -> np.ndarray | None:
+        if self.stopped or self.pos >= len(self.buf):
+            return None
+        f = self.buf[self.pos: self.pos + FRAME]
+        self.pos += len(f)
+        if len(f) < FRAME:
+            f = np.concatenate([f, np.zeros(FRAME - len(f), np.int16)])
+        return f
+
+    def stop(self):
+        self.stopped = True
+
+    @property
+    def played_s(self) -> float:
+        return self.pos / SR
+
+
+def heard_text(words, played_s: float) -> tuple[str, str | None]:
+    """Words whose audio finished before playback stopped; plus the word that was cut, if any."""
+    heard = [w for w, s, e in words if e <= played_s]
+    cut = next((w for w, s, e in words if s < played_s < e), None)
+    return " ".join(heard), cut
+
+
+def echo_path(taps=1024) -> np.ndarray:
+    """Simulated loudspeaker-to-microphone path (a laptop without headphones): direct path after
+    40 ms at -6 dB plus two weaker reflections. Linear -- real rooms are harder."""
+    h = np.zeros(taps)
+    h[int(0.040 * SR)] = 0.5
+    h[int(0.050 * SR)] = 0.2
+    h[int(0.062 * SR)] = -0.1
+    return h
+
+
+def estimate_word_times(sentences: list[tuple[str, float, float]]) -> list[tuple[str, float, float]]:
+    """Word timings when the TTS engine gives none (ElevenLabs HTTP streaming and `say` don't):
+    spread each sentence's audio over its words in proportion to their characters. An estimate, and
+    labelled as one; engines with alignment (e.g. ElevenLabs with-timestamps) can supply real timings.
+    sentences: [(text, start_s, end_s)] on the reply's playback timeline."""
+    out = []
+    for text, st, en in sentences:
+        words = text.split()
+        total = sum(len(w) + 1 for w in words) or 1
+        t = st
+        for w in words:
+            d = (en - st) * (len(w) + 1) / total
+            out.append((w, t, t + d))
+            t += d
+    return out
+
+
+INTERRUPTED = "[interrupted by the user]"
+
+
+def truncated_message(words, played_s: float) -> str:
+    """What goes into history instead of the generated text: the words the user actually heard."""
+    heard, cut = heard_text(words, played_s)
+    return (heard + (" " if heard else "") + INTERRUPTED).strip()

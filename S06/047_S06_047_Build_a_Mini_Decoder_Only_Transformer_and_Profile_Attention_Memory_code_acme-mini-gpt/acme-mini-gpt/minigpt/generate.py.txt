@@ -1,0 +1,55 @@
+"""Sample text from the trained mini GPT.
+
+    python -m minigpt.generate --prompt "Parental leave in Germany is"
+    python -m minigpt.generate --chat "How many weeks of parental leave do I get in Germany?"
+
+--chat wraps the question in the chat format (<|user|>…<|end|><|assistant|>) and uses the
+chat-tuned checkpoint from `make chat`; it stops at <|end|>.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import torch
+
+from minigpt import tokenizer as tk
+from minigpt.model import generate, load
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Sample from the mini GPT.")
+    ap.add_argument("--prompt", default="Parental leave in Germany is")
+    ap.add_argument("--chat", help="a question, sent in the chat format to the chat-tuned checkpoint")
+    ap.add_argument("--tokens", type=int, default=60)
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top-k", type=int, default=40)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--samples", type=int, default=2)
+    ap.add_argument("--device", default="cpu")
+    a = ap.parse_args()
+
+    tok = tk.load()
+    ckpt = ROOT / "checkpoints" / ("mini-gpt-chat.pt" if a.chat else "mini-gpt.pt")
+    model, meta = load(ckpt, a.device)
+    prompt = f"<|user|>{a.chat}<|end|><|assistant|>" if a.chat else a.prompt
+    stop = tok.token_to_id("<|end|>") if a.chat else None
+    print(f"{ckpt.relative_to(ROOT)}: {model.n_params():,} parameters, step {meta['step']}, "
+          f"val loss {meta['val_loss']} · temperature {a.temperature}, top-k {a.top_k}, seed {a.seed}")
+    g = torch.Generator().manual_seed(a.seed)
+    for i in range(a.samples):
+        idx = torch.tensor([tok.encode(prompt).ids], device=a.device)
+        out = generate(model, idx, a.tokens, a.temperature, a.top_k, generator=g, stop_id=stop)
+        new = out[0, idx.size(1):].tolist()
+        if stop is not None and new and new[-1] == stop:
+            new = new[:-1]
+        text = tok.decode(new)
+        shown = f"{a.chat!r} -> {text.strip()}" if a.chat else prompt + text
+        print(f"--- sample {i + 1}\n{shown.strip()}")
+
+
+if __name__ == "__main__":
+    main()

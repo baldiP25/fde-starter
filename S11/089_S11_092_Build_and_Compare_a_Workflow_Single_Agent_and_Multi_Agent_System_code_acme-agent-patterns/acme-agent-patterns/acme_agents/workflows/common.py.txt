@@ -1,0 +1,38 @@
+"""Small helpers shared by the workflow patterns: one text call, JSON parsing, dash normalising."""
+from __future__ import annotations
+
+import json
+import re
+import threading
+
+from acme_agents.llm import Meter, augmented_call, make_client
+
+_client = None
+_lock = threading.Lock()
+DASHES = str.maketrans({c: "-" for c in "‐‑‒–—―"})   # gpt-oss likes U+2011 in IDs
+
+
+def client():
+    global _client
+    with _lock:
+        if _client is None:
+            _client = make_client(timeout=60)
+    return _client
+
+
+def ask(system: str, user: str, meter: Meter | None = None, max_tokens: int = 1024, trace: list | None = None) -> str:
+    """One plain-text model call (system + user) through augmented_call; returns the text."""
+    turn = augmented_call(client(), [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                          meter=meter, max_tokens=max_tokens, trace=trace)
+    return (turn.content or "").strip()
+
+
+def parse_json(text: str | None):
+    """The first {...} object in the reply, or None (callers decide what failing closed means)."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None

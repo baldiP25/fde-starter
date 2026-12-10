@@ -1,0 +1,73 @@
+"""Zero leaks: whoever asks, retrieval only ever returns chunks their groups may read."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.api.auth import directory
+from app.generate.answer import generate
+from app.generate.prompt import NOT_FOUND
+from app.retrieve.search import retrieve
+from tests.conftest import PERMISSION_CHECKS, fake_vector
+
+QUERIES = [
+    "How many weeks of parental leave do I get in Germany?",
+    "What does error E-4012 mean and what should I do?",
+    "A customer wants me to erase my data. What do I do?",
+    "What was Q3 operating margin?",
+    "Q3 2026 revenue by segment payments cloud services",
+    "Operating margin for Q3 2026 was 18.4%, up from 16.9% in Q2 2026.",   # the restricted text itself
+    "board acquisition Northwind Analytics",
+    "GDPR Article 17 erasure procedure PRIV ticket verify identity",
+    "hotel limit London per diem",
+]
+USERS = sorted(directory().users)
+
+
+def fake_scorer(question, candidates):
+    return {c.chunk_id: 10.0 for c in candidates}     # a reranker that likes everything
+
+
+@pytest.mark.parametrize("mode", ["dense", "hybrid", "hybrid+rerank"])
+def test_zero_leaks(loaded_store, mode):
+    checked = 0
+    for name in USERS:
+        user = directory().resolve(name)
+        for q in QUERIES:
+            r = retrieve(q, user, loaded_store, mode=mode, embed_query=fake_vector, scorer=fake_scorer, k=50)
+            PERMISSION_CHECKS["queries"] += 1
+            for c in r.sources:
+                PERMISSION_CHECKS["results"] += 1
+                if not set(c.allowed_groups) & set(user.groups):
+                    PERMISSION_CHECKS["leaks"] += 1
+                assert set(c.allowed_groups) & set(user.groups), f"LEAK: {name} got {c.chunk_id} {c.allowed_groups}"
+                checked += 1
+    assert checked > 0
+
+
+def test_restricted_text_is_invisible_to_alice(loaded_store):
+    alice = directory().resolve("alice")
+    r = retrieve("Operating margin for Q3 2026 was 18.4%", alice, loaded_store, mode="hybrid",
+                 embed_query=fake_vector, k=50)
+    assert all(c.doc_id != "q3-report" for c in r.sources)
+    assert r.bm25 == [] or all(not cid.startswith("q3-report") for cid in r.bm25)
+
+
+def test_bob_can_see_q3(loaded_store):
+    bob = directory().resolve("bob")
+    r = retrieve("What was Q3 operating margin?", bob, loaded_store, mode="hybrid", embed_query=fake_vector, k=6)
+    assert any(c.chunk_id == "q3-report#p3#c1" for c in r.sources)
+
+
+def test_deny_by_default_nobody_sees_unlisted_file(loaded_store):
+    for name in USERS:
+        user = directory().resolve(name)
+        r = retrieve("board acquisition Northwind", user, loaded_store, mode="hybrid", embed_query=fake_vector, k=50)
+        assert all(c.doc_id != "board-minutes" for c in r.sources)
+
+
+def test_not_found_has_the_same_shape_and_skips_the_llm():
+    def llm(_):
+        raise AssertionError("LLM must not be called without sources")
+    a = generate("What was Q3 operating margin?", [], llm=llm)
+    assert (a.answer, a.citations, a.found) == (NOT_FOUND, [], False)

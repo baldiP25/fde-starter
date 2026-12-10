@@ -1,0 +1,7 @@
+---
+name: release--notes
+description: Draft release notes for an Acme service. Use when someone asks for release notes.
+metadata:
+  version: "0.1.0"
+---
+Two hyphens in a row are not allowed in a skill name.

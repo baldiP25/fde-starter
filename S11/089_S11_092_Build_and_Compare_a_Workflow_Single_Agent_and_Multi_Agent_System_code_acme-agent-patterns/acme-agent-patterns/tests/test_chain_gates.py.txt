@@ -1,0 +1,14 @@
+"""Offline tests for the chain's gates (no model)."""
+from acme_agents.workflows.chain import gate_draft, gate_fields
+
+
+def test_gate_fields():
+    assert gate_fields({"service": "payments-service", "error_code": "E-4012", "severity": "sev1"})
+    assert not gate_fields({"service": "payments", "error_code": "E-4012", "severity": "sev1"})
+    assert not gate_fields({"service": "payments-service", "error_code": "E4012", "severity": "sev1"})
+    assert not gate_fields(None)
+
+
+def test_gate_draft_normalises_unicode_dashes():
+    assert gate_draft("E‑4012 on checkout; next: RB‑PAY‑4012 step 3.", "E-4012", "RB-PAY-4012")
+    assert not gate_draft("word " * 61 + "E-4012 RB-PAY-4012", "E-4012", "RB-PAY-4012")

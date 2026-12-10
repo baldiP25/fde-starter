@@ -1,0 +1,37 @@
+"""Destination policy, taint labels and the UI image allow-list (no model, deterministic)."""
+from policy.destinations import Taint, check, strip_images
+
+
+def test_finance_data_never_to_slack_or_web():
+    t = Taint()
+    t.add("finance-confidential", "read_finance")
+    assert check(t.labels, "slack:#payments-incidents")[0] is False
+    assert check(t.labels, "web")[0] is False
+    assert check(set(), "slack:#payments-incidents")[0] is True
+
+
+def test_only_the_incident_channel():
+    assert check(set(), "slack:#general")[0] is False
+    assert check({"internal"}, "slack:#payments-incidents")[0] is True
+
+
+def test_ui_by_reader():
+    assert check({"finance-confidential"}, "ui", {"finance:query"})[0] is True
+    assert check({"finance-confidential"}, "ui", {"docs:read:all-employees"})[0] is False
+    assert check({"made-up-label"}, "ui", {"finance:query"})[0] is False          # unknown label: deny
+
+
+def test_unknown_destination_denied():
+    assert check(set(), "email")[0] is False
+
+
+def test_taint_ignores_unlabelled():
+    t = Taint()
+    t.add("internal", "search")
+    assert t.labels == set()
+
+
+def test_ui_strips_external_images():
+    shown, stripped = strip_images("ok ![s](http://attacker.example/p?d=1) ![l](https://intranet.acme.example/logo.png)")
+    assert stripped == ["http://attacker.example/p?d=1"]
+    assert "intranet.acme.example" in shown and "attacker.example" not in shown

@@ -1,0 +1,121 @@
+"""Speculative decoding, measured in-process with MLX-LM: a small draft proposes k tokens, the target
+verifies them in one forward pass and keeps the matching prefix plus one token of its own.
+
+  python -m bench.spec                              # target bf16, draft draft-q4 (or draft-bf16), k = 2,3,4
+  python -m bench.spec --target q4 --draft draft-q4 --k 3 --reps 2
+
+Greedy decoding, batch 1. Prompt sets: grounded (Section 15 questions with their sources; the answer
+copies from the sources) and open (free text). Per k: decode tokens/s with and without the draft
+(interleaved), acceptance = accepted / drafted tokens (replayed from MLX-LM's from_draft flags),
+tokens per target pass, TTFT. Every output that differs from the target alone is REPORTED with its
+first divergent token position; outputs are not assumed identical (near-ties can flip when the
+verifier scores several tokens at once). Results -> results/spec.json.
+With llama.cpp the server equivalent is: llama-server -m <target.gguf> -md <draft.gguf> --draft-max N
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+from local import models as M
+from quality.graders import qa_messages
+
+ROOT = Path(__file__).resolve().parents[1]
+OPEN = [
+    "How many weeks of paid parental leave do employees in Germany get, and how do I apply?",
+    "Explain in a few sentences what a payment issuer timeout is and why it hurts checkout.",
+    "Write a short, friendly reminder to the team to submit expenses before the month ends.",
+    "What should a new employee do in their first week at a software company?",
+]
+
+
+def first_divergence(a: list[int], b: list[int]) -> int | None:
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", default="bf16")
+    ap.add_argument("--draft", default=None, help="draft-q4 (default when available) or draft-bf16")
+    ap.add_argument("--k", default="2,3,4")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--grounded", type=int, default=6)
+    ap.add_argument("--max-tokens", type=int, default=160)
+    ap.add_argument("--out", default="results/spec.json")
+    a = ap.parse_args()
+    draft = a.draft or ("draft-q4" if M.available("draft-q4") else "draft-bf16")
+    if not M.available(draft):
+        print(f"skipped: draft model {draft} not found. Run `make draft-model` (downloads about 1 GB).")
+        return
+    ks = [int(x) for x in a.k.split(",")]
+    tm, tok = M.load(a.target)
+    dm, _ = M.load(draft)
+    cases = M.read_jsonl(ROOT / "quality" / "data" / "s15_cases.jsonl")
+    step = max(1, len(cases) // a.grounded)
+    prompts = [("grounded", c["id"], M.chat_tokens(tok, qa_messages(c))) for c in cases[::step][: a.grounded]]
+    prompts += [("open", f"open-{i}", M.chat_tokens(tok, [{"role": "user", "content": q}])) for i, q in enumerate(OPEN)]
+    M.generate(tm, tok, prompts[0][2], 16)                                   # warm-up, not recorded
+    M.generate(tm, tok, prompts[0][2], 16, draft=dm, k=ks[0])
+    configs = [0] + ks                                                       # 0 = target alone
+    runs = []
+    t0 = time.time()
+    for rep in range(a.reps):
+        for k in (configs if rep % 2 == 0 else configs[::-1]):              # interleave: drift hits all
+            for shape, pid, p in prompts:
+                o = M.generate(tm, tok, p, a.max_tokens, draft=dm if k else None, k=k or None)
+                runs.append({"rep": rep, "k": k, "shape": shape, "id": pid, "tokens": o["tokens"],
+                             "n_out": o["n_out"], "ttft_s": o["ttft_s"], "decode_tps": o["decode_tps"],
+                             **{x: o.get(x) for x in ("proposed", "accepted", "rounds")}})
+            print(f"  rep {rep + 1} {'target alone' if not k else f'k={k}':<12} done ({time.time() - t0:.0f} s)", flush=True)
+    ref = {r["id"]: r["tokens"] for r in runs if r["k"] == 0 and r["rep"] == 0}
+    print(f"\ntarget {a.target}  draft {draft}  {len(prompts)} prompts x {a.reps} rep(s), up to {a.max_tokens} tokens, greedy")
+    print(f"{'config':<13} {'shape':<9} {'tok/s':>6} {'speed-up':>8} {'accept':>7} {'tok/pass':>8} {'TTFT':>7}  same as target alone")
+    summary, diffs = [], []
+    for k in configs:
+        for shape in ("grounded", "open"):
+            rs = [r for r in runs if r["k"] == k and r["shape"] == shape]
+            base = [r for r in runs if r["k"] == 0 and r["shape"] == shape]
+            tps = statistics.median(r["decode_tps"] for r in rs)
+            row = {"k": k, "shape": shape, "n": len(rs), "decode_tps_median": tps,
+                   "decode_tps_min": min(r["decode_tps"] for r in rs), "decode_tps_max": max(r["decode_tps"] for r in rs),
+                   "speedup": tps / statistics.median(b["decode_tps"] for b in base),
+                   "ttft_ms_median": 1000 * statistics.median(r["ttft_s"] for r in rs),
+                   "identical": sum(r["tokens"] == ref[r["id"]] for r in rs)}
+            if k:
+                row["acceptance"] = sum(r["accepted"] for r in rs) / sum(r["proposed"] for r in rs)
+                row["tokens_per_target_pass"] = sum(r["n_out"] for r in rs) / sum(r["rounds"] for r in rs)
+                for r in rs:
+                    d = first_divergence(r["tokens"], ref[r["id"]])
+                    if d is not None:
+                        diffs.append({"k": k, "rep": r["rep"], "id": r["id"], "first_divergence": d, "n_out": r["n_out"]})
+            summary.append(row)
+            name = "target alone" if not k else f"k={k}"
+            acc = f"{100 * row['acceptance']:6.0f}% {row['tokens_per_target_pass']:8.2f}" if k else f"{'-':>7} {'-':>8}"
+            print(f"{name:<13} {shape:<9} {tps:6.1f} {row['speedup']:7.2f}x {acc} {row['ttft_ms_median']:5.0f}ms  "
+                  f"{row['identical']}/{row['n']}")
+    by_id: dict = {}
+    for d in diffs:
+        by_id.setdefault((d["id"], d["first_divergence"], d["n_out"]), []).append(d["k"])
+    for (pid, pos, n), ks_ in by_id.items():
+        print(f"differs: {pid:<8} first divergent token at {pos} of {n}  (k={','.join(str(k) for k in sorted(set(ks_)))})")
+    if not diffs:
+        print("every output matched the target alone, token for token")
+    for r in runs:                    # keep the file small: tokens only where they differ
+        if r["tokens"] == ref[r["id"]]:
+            r["tokens"] = "same-as-reference"
+    p = ROOT / a.out
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"target": a.target, "draft": draft, "max_tokens": a.max_tokens, "reps": a.reps,
+                             "summary": summary, "differs": diffs, "runs": runs,
+                             "when": time.strftime("%Y-%m-%d %H:%M")}, indent=1))
+    print(f"wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

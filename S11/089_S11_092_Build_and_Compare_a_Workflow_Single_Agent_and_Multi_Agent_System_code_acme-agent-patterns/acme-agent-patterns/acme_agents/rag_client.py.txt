@@ -1,0 +1,51 @@
+"""Policy search = the running acme-rag service (Section 8), over HTTP, with the CALLER's token.
+
+We don't re-implement the permission filter: acme-rag resolves the user's groups from the token
+and filters inside retrieval. We also don't open its embedded Qdrant (one process only).
+
+    ACME_RAG_URL=http://127.0.0.1:8000   (acme-rag: `make serve` in its folder, ACME_DEV_TOKENS=1)
+
+Tokens come from acme-rag's local-dev endpoint /dev/token, for the acme-rag account mapped to the
+desk user in data/users.yaml (`rag_user`). The user is bound by our code, never by the model.
+"""
+from __future__ import annotations
+
+import os
+import time
+
+import httpx
+
+from acme_agents import data
+
+URL = os.environ.get("ACME_RAG_URL", "http://127.0.0.1:8000")
+_tokens: dict[str, tuple[str, float]] = {}
+
+
+class RagUnavailable(RuntimeError):
+    pass
+
+
+def _token(user: str) -> str:
+    rag_user = data.users()[user]["rag_user"]
+    hit = _tokens.get(rag_user)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    try:
+        r = httpx.get(f"{URL}/dev/token", params={"user": rag_user}, timeout=10)
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        raise RagUnavailable(f"acme-rag is not reachable at {URL} ({type(e).__name__}); start it with `make serve` in acme-rag") from None
+    tok = r.json()["token"]
+    _tokens[rag_user] = (tok, time.time())
+    return tok
+
+
+def ask(question: str, *, user: str, timeout: float = 90.0) -> dict:
+    """POST /ask as `user`. Returns acme-rag's {answer, citations:[{id,title,page,url}], trace_id}."""
+    try:
+        r = httpx.post(f"{URL}/ask", json={"question": question}, timeout=timeout,
+                       headers={"Authorization": f"Bearer {_token(user)}"})
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        raise RagUnavailable(f"acme-rag /ask failed ({type(e).__name__})") from None
+    return r.json()

@@ -1,0 +1,129 @@
+# Quiz: Numerics and Debugging Bridge · Section 5 · Video 2b (optional)
+
+Choose one answer per question. Video S05 2b and its lab (lab/). Terminal excerpts in questions 1, 3, 4, 5 and 6 are copied from real runs of the lab (casts/*.json, NumPy 2.3.4, synthetic data, 2026-11-04).
+
+## 1. (output-interpretation)
+
+A teammate's softmax prints:
+
+```
+logits [1000, 999, 998] float64
+  naive  softmax  [nan nan nan]
+    ! RuntimeWarning: invalid value in divide; overflow in exp
+```
+
+Which fix gives the correct probabilities for these logits, and why?
+
+- **A.** Cast the logits to float32 first; a smaller type rounds the huge values away.
+- **B.** Subtract max(x) from every logit before exp: softmax is unchanged by a constant shift, the largest exponent becomes e^0 = 1, and the sum is at least 1.
+- **C.** Clip the logits to [-50, 50] before exp: the probabilities stay the same as long as nothing overflows.
+- **D.** Replace NaN with 0 after the division with np.nan_to_num; the remaining values are correct.
+
+## 2. (code)
+
+You implement log-sum-exp for attention scores where some rows are fully masked (every score is -inf):
+
+```
+def logsumexp(x):
+    m = x.max(axis=-1, keepdims=True)
+    return (m + np.log(np.exp(x - m).sum(axis=-1, keepdims=True))).squeeze(-1)
+```
+
+What does it return for an all-masked row [-inf, -inf], and what is the fix?
+
+- **A.** -inf, which is correct; no fix needed.
+- **B.** 0.0, because exp(-inf) is 0 and log(1) is 0; add 1e-9 inside the log.
+- **C.** A ZeroDivisionError; wrap the call in try/except.
+- **D.** NaN, because -inf - (-inf) is NaN; when the max is not finite, shift by 0 instead, so the result is -inf.
+
+## 3. (output-interpretation)
+
+Two gradient checkers run on the same correct and buggy backward passes (cast 02):
+
+```
+backward    checker                                max error   verdict
+correct     one-sided h=1e-4, absolute tol 1e-4      2.5e-05   PASS
+            central h=1e-6, relative tol 1e-6        1.1e-08   PASS
+planted bug one-sided h=1e-4, absolute tol 1e-4      3.7e-05   PASS
+            central h=1e-6, relative tol 1e-6        8.9e-04   FAIL
+```
+
+Why did the first checker pass the buggy code?
+
+- **A.** Its own one-sided error (~2.5e-5 even on correct code) forces a loose tolerance, and an absolute tolerance of 1e-4 cannot see a missing term of about 1e-5 that is large relative to the gradient.
+- **B.** The bug only affects the bias, which a one-sided difference never perturbs.
+- **C.** h = 1e-4 is too small; with h = 1e-1 the one-sided check would catch it.
+- **D.** The planted bug is too small to matter for training, so passing is acceptable.
+
+## 4. (output-interpretation)
+
+The step-size sweep on a CORRECT gradient (excerpt, cast 03):
+
+```
+      h  central f64  one-sided f64  central f32
+  1e-02      3.0e-04        1.7e-01      5.7e-04
+  1e-05      2.1e-09        2.0e-04      5.7e-01
+  1e-08      9.7e-07        1.3e-06      1.0e+00
+  1e-11      1.2e-03        3.0e-03      1.0e+00
+```
+
+A colleague runs the central check in float32 with h = 1e-5 and gets 0.57. What should they conclude?
+
+- **A.** The gradient is wrong: 0.57 is far above any threshold.
+- **B.** Use an even smaller h, such as 1e-11, to reduce truncation error.
+- **C.** Nothing yet: in float32 round-off dominates at that h. Re-run the check in float64 with h around 1e-5 to 1e-6, where a correct gradient scores about 1e-8 or better.
+- **D.** Switch to the one-sided formula, which is more robust in float32.
+
+## 5. (output-interpretation)
+
+A nearest-neighbour model on the synthetic router data (cast 04):
+
+```
+split    train/test  exact dup       near dup  shared tmpl  1-NN acc
+random     1474/492         46     492 (100%)          119     1.000
+group      1471/495          0         0 (0%)            0     0.707
+```
+
+Which number should go in the report, and what is the evidence?
+
+- **A.** 1.000: the random split uses more of the data, so it is the better estimate.
+- **B.** The average, 0.85, to balance the optimistic and pessimistic splits.
+- **C.** 1.000, because 46 exact duplicates are only 9 % of the test rows.
+- **D.** 0.707: on the random split every test row has a near twin in training and 119 templates sit on both sides, so 1.000 measures memorisation, not generalisation to new templates.
+
+## 6. (scenario)
+
+In the lab, the broken-leak workspace fits the scaler on ALL rows before the group split. Its run:
+
+```
+group split, scaler fitted on:
+  all rows (leak)   1-NN acc 0.699   feature-0 mean 197.84
+  train rows only   1-NN acc 0.707   feature-0 mean 197.03
+```
+
+and only 2 of 72 tests fail. How do you guard against this leak in CI?
+
+- **A.** Assert that the fitted scaler's statistics equal those of the training rows, and that changing test rows cannot change the fitted pipeline.
+- **B.** Fail the build when test accuracy rises by more than 1 point.
+- **C.** Nothing: the leak lowered the score, so it is harmless.
+- **D.** Fit the scaler on the test rows only, so training cannot see them.
+
+## 7. (output-interpretation)
+
+The variance report (cast 05):
+
+```
+the claim: on training seed 4, B beats A by +1.0 points
+paired bootstrap, seed 4: B - A = +1.0 points, 95% CI [-0.2, +2.4]
+over 10 training seeds: B - A mean +0.08 points, sd 0.46, B wins 4, ties 3, loses 3
+  training seed (10 seeds)        0.798 .. 0.804   sd 0.002
+  test rows (bootstrap, 95% CI)   0.770 .. 0.840   point 0.804
+  split seed (10 group splits)    0.528 .. 0.804   sd 0.081
+```
+
+Which statement is supported by this output?
+
+- **A.** B is better: +1.0 points is larger than the training-seed sd of 0.002.
+- **B.** The improvement is not shown: the paired interval includes 0 and B wins only 4 of 10 seeds. And the choice of split moves A's score far more than the training seed does.
+- **C.** B is better, because the upper end of the interval (+2.4) is positive.
+- **D.** The test set is too small to say anything, so neither seeds nor intervals help.

@@ -1,0 +1,26 @@
+"""Weights on disk for every local variant that exists, and the effective bits per weight
+(file bytes x 8 / parameter count of the bf16 model, so scales and biases are included)."""
+from __future__ import annotations
+
+from local import models as M
+
+FAMILIES = [("Qwen2.5-1.5B-Instruct", ["bf16", "q8", "q4"]),
+            ("triage (Section 10, fine-tuned)", ["triage-bf16", "triage-q8", "triage-q4"]),
+            ("draft Qwen2.5-0.5B-Instruct", ["draft-bf16", "draft-q4"])]
+
+
+def main() -> None:
+    for fam, names in FAMILIES:
+        have = [n for n in names if M.available(n)]
+        if not have:
+            continue
+        params = M.weight_bytes(names[0]) / 2 if M.available(names[0]) else None   # bf16 = 2 bytes/param
+        print(fam)
+        for n in have:
+            b = M.weight_bytes(n)
+            bits = f"{8 * b / params:5.2f} bits/weight" if params else ""
+            print(f"  {n:<12} {b / 1e9:5.2f} GB  {bits}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+{"id": "R01", "request": "Ticket from a customer: payments error E-4012 at checkout. Which queue and priority?", "expect": "ticket-triage"}
+{"id": "R02", "request": "Draft the release notes for acme-router 0.4.0 from the merged pull requests", "expect": "release-notes"}
+{"id": "R03", "request": "Reconcile the September supplier invoices against our purchase orders and bank payments", "expect": "invoice-reconciliation"}
+{"id": "R04", "request": "A German-language support ticket arrived from Berlin; set its queue and priority", "expect": "ticket-triage"}
+{"id": "R05", "request": "What changed in version 2.3? Write a changelog entry", "expect": "release-notes"}
+{"id": "R06", "request": "Check invoices INV-2041 and INV-2042 for a duplicate payment", "expect": "invoice-reconciliation"}
+{"id": "R07", "request": "Customer complaint: the invoice email never arrived. Triage this support ticket", "expect": "ticket-triage"}
+{"id": "R08", "request": "How many weeks of parental leave does Lena get in Germany?", "expect": "none"}
+{"id": "R09", "request": "Book a meeting room in Berlin for Friday afternoon", "expect": "none"}
+{"id": "R10", "request": "Summarise Q3 operating margin for Bob in finance", "expect": "none"}

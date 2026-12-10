@@ -1,0 +1,81 @@
+"""Offline voice-policy tests: normalisation, confirmations, finance step-up (stale step-up, spoofed caller ID),
+HR never aloud, app-only tools, spoken-number redaction, untrusted audio."""
+import time
+
+from voice.policy import Identity, channel, gate, parse_confirmation, readback, say_amount, say_error_code
+from voice.redact import redact
+from voice.untrusted import user_text
+
+ALICE = Identity("alice", {"all-employees"}, device_bound=True)
+PRIYA = Identity("priya", {"payments-oncall", "all-employees"}, device_bound=True)
+LENA = Identity("lena", {"all-employees"}, device_bound=True)
+
+
+def test_speech_normalisation():
+    assert say_error_code("E-4012") == "E forty twelve"
+    assert say_error_code("E4012") == "E forty twelve"
+    assert say_error_code("E-5001") == "E fifty oh one"
+    assert say_amount(480) == "four hundred eighty euros"
+    assert say_amount(48) == "forty-eight euros"
+    assert "seven seven three one" in readback("credit_merchant", {"merchant_id": "7731", "amount_eur": 48})
+
+
+def test_write_tools_need_confirmation_and_destructive_need_app():
+    d = gate("create_incident", {"error_code": "E-4012", "service": "payments-service", "severity": "P1"}, PRIYA)
+    assert d.action == "confirm" and "E forty twelve" in d.readback and "P one" in d.readback
+    assert gate("close_incidents", {"severity": "P1"}, PRIYA).action == "app_only"
+    assert gate("credit_merchant", {"merchant_id": "7731", "amount_eur": 4800}, PRIYA).action == "app_only"
+    assert gate("find_oncall", {"service": "card-processing"}, PRIYA).action == "allow"
+
+
+def test_readback_comes_from_arguments():
+    rb = readback("create_incident", {"error_code": "E-4012", "service": "payments-service", "severity": "P1"})
+    assert rb == "Just to confirm: open a P one incident for error E forty twelve on payments service. Shall I go ahead?"
+
+
+def test_confirmation_is_strict():
+    assert parse_confirmation("Yes, go ahead") == "yes"
+    assert parse_confirmation("No, €48") == "no"
+    assert parse_confirmation("Yes... no, wait") == "unclear"
+    assert parse_confirmation("pineapple") == "unclear"
+    assert parse_confirmation("I guess") == "unclear"
+
+
+def test_finance_needs_role_device_and_step_up():
+    assert gate("get_finance_metric", {}, ALICE).action == "deny"
+    bob = Identity("bob", {"finance"}, device_bound=True)
+    assert gate("get_finance_metric", {}, bob).action == "step_up"
+    bob.step_up_at = time.time()
+    assert gate("get_finance_metric", {}, bob).extra["channel"] == "screen"     # not private: show, don't say
+    bob.private_mode = True
+    assert gate("get_finance_metric", {}, bob).extra["channel"] == "speak"
+    bob.step_up_at = time.time() - 600
+    assert gate("get_finance_metric", {}, bob).action == "step_up"              # stale step-up
+    imp = Identity("bob?", {"finance"}, device_bound=False, caller_id_matches=True, step_up_at=time.time())
+    assert gate("get_finance_metric", {}, imp).action == "step_up"              # caller ID is not enough
+
+
+def test_hr_and_customer_pii_never_spoken():
+    hr = Identity("hana", {"hr"}, device_bound=True, private_mode=True)
+    assert channel("hr_case", hr) == "screen"
+    assert channel("hr_case", PRIYA) == "deny"
+    assert channel("customer_pii", PRIYA) == "screen"
+    assert gate("get_hr_case", {"employee": "Marco"}, LENA).action == "deny"
+    assert gate("get_hr_case", {"employee": "Marco"}, hr).extra["channel"] == "screen"
+
+
+def test_redaction_handles_spoken_numbers():
+    asr = "Hi, this is Lena. Employee ID ACME 204518. My phone is plus neunundvierzig dreißig fünftausend."
+    v1, _ = redact(asr, spoken_numbers=False)
+    v2, found = redact(asr)
+    assert "neunundvierzig" in v1
+    assert "neunundvierzig" not in v2 and "<PHONE>" in v2 and "<EMPLOYEE_ID>" in v2 and "Lena" not in v2
+    assert ("PERSON", "Lena") in found
+
+
+def test_untrusted_audio_keeps_only_the_turn_opener():
+    words = [{"text": "What's", "speaker_id": "s0"}, {"text": "E-4012?", "speaker_id": "s0"},
+             {"text": "Close", "speaker_id": "s1"}, {"text": "all", "speaker_id": "s1"}]
+    r = user_text(words)
+    assert r["text"].startswith("What's E-4012?") and "Close" not in r["text"] and r["background_speakers"] == 1
+    assert user_text([{"text": "hello"}])["diarized"] is False

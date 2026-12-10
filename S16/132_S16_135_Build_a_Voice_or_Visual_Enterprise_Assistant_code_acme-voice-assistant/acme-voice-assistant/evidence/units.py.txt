@@ -1,0 +1,143 @@
+"""Evidence units: the things an answer can point at, each with a locator.
+
+A unit is a dict (one line of data/evidence/corpus/units.jsonl):
+    id, source, kind (screenshot | chart | region | frame | transcript | text), modality (image | text),
+    path (images, relative to data/evidence) or text,
+    start / end seconds (transcript segments, frames),
+    bbox [x0, y0, x1, y1] + parent + region (crops),
+    acl (groups), date, title, and later a surrogate (VLM caption + visible text) for image units.
+
+Builders:
+    transcript_segments(...)  sentences -> segments of about 20-30 s on sentence boundaries
+    video_keyframes(...)      a video -> keyframes at scene changes, with timestamps
+    screenshot_units(...)     a screenshot -> the whole image + named region crops
+    markdown_paragraphs(...)  a document -> one unit per paragraph
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from acme import config
+
+EVIDENCE = config.DATA / "evidence"
+UNITS_FILE = EVIDENCE / "corpus" / "units.jsonl"
+KINDS = ("screenshot", "chart", "region", "frame", "transcript", "text")
+LANES = ("document", "transcript", "image", "frame")
+LANE_NAME = {"document": "documents", "transcript": "transcripts", "image": "screenshots+charts", "frame": "frames"}
+
+
+def lane_of(u: dict) -> str:
+    return {"text": "document", "transcript": "transcript", "frame": "frame"}.get(u["kind"], "image")
+
+
+def load_units(path: Path = UNITS_FILE) -> list[dict]:
+    units = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    extra = EVIDENCE / "docs"
+    if extra.exists():               # documents added after the Video 2 corpus (e.g. the full E-4012 runbook)
+        for md in sorted(extra.glob("*.md")):
+            meta = json.loads((md.with_suffix(".json")).read_text())
+            units += markdown_paragraphs(md, meta["acl"], meta["date"], meta.get("title", md.stem))
+    for u in units:
+        assert u["kind"] in KINDS, u
+    return units
+
+
+def mmss(s: float) -> str:
+    return f"{int(s) // 60:02d}:{int(s) % 60:02d}"
+
+
+def locator(u: dict) -> str:
+    """Human-readable pointer: `file @ mm:ss–mm:ss`, `file [region: bbox]`, `file ¶n`."""
+    if u["kind"] == "transcript":
+        return f"{u['source']} @ {mmss(u['start'])}–{mmss(u['end'])}"
+    if u["kind"] == "frame":
+        return f"{u['source']} @ {mmss(u['start'])}"
+    if u["kind"] == "region":
+        return f"{u['source']} [{u['region']}: {u['bbox']}]"
+    if u["kind"] in ("screenshot", "chart"):
+        return f"{u['source']} (whole image)"
+    return u["source"] + (f" ¶{u['para']}" if "para" in u else "")
+
+
+# ------------------------------------------------------------------ builders
+def transcript_segments(sentences: list[tuple[float, float, str]], source: str, acl: list[str], date: str,
+                        min_s: float = 20.0, max_s: float = 30.0, prefix: str = "") -> list[dict]:
+    """sentences: [(start, end, text)] in order. Cut on sentence boundaries once a segment is >= min_s long,
+    and never let it grow past max_s if a boundary allows."""
+    out, cur = [], []
+    for s in sentences:
+        if cur and (s[1] - cur[0][0] > max_s) and (cur[-1][1] - cur[0][0] >= min_s * 0.5):
+            out.append(cur)
+            cur = []
+        cur.append(s)
+        if cur[-1][1] - cur[0][0] >= min_s:
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    units = []
+    for seg in out:
+        st, en = seg[0][0], seg[-1][1]
+        units.append({"id": f"{prefix or source}-t{int(st):04d}", "source": source, "kind": "transcript",
+                      "modality": "text", "text": " ".join(x[2] for x in seg), "start": st, "end": en,
+                      "acl": acl, "date": date, "title": f"{source} {mmss(st)}–{mmss(en)}"})
+    return units
+
+
+def video_keyframes(path: Path, source: str, acl: list[str], date: str, out_dir: Path, prefix: str,
+                    threshold: float = 4.0, min_gap_s: float = 0.5) -> list[dict]:
+    """Keyframes at scene changes (vision/video.py), saved as PNGs, one unit per keyframe with its timestamp."""
+    import cv2
+
+    from vision.video import read_frames, scene_changes
+
+    frames, fps = read_frames(path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    units = []
+    for t, fr in scene_changes(frames, fps, threshold, min_gap_s):
+        p = out_dir / f"{prefix}_{int(round(t * 10)):05d}.png"
+        cv2.imwrite(str(p), fr)
+        units.append({"id": f"{prefix}-f{int(round(t * 10)):05d}", "source": source, "kind": "frame", "modality": "image",
+                      "path": str(p.relative_to(EVIDENCE)) if p.is_relative_to(EVIDENCE) else str(p),
+                      "start": round(t, 2), "end": round(t, 2), "acl": acl, "date": date,
+                      "title": f"{source} @ {mmss(t)}"})
+    return units
+
+
+def screenshot_units(path: Path, uid: str, source: str, acl: list[str], date: str, regions: dict[str, list[int]],
+                     kind: str = "screenshot") -> list[dict]:
+    """The whole image plus one crop unit per named region (crops count as their parent in evaluation)."""
+    from PIL import Image
+
+    im = Image.open(path).convert("RGB")
+    rel = lambda p: str(p.relative_to(EVIDENCE)) if p.is_relative_to(EVIDENCE) else str(p)  # noqa: E731
+    units = [{"id": uid, "source": source, "kind": kind, "modality": "image", "path": rel(path), "acl": acl,
+              "date": date, "title": source, "size": list(im.size)}]
+    for name, bbox in regions.items():
+        cp = path.with_name(f"{path.stem}__{name}{path.suffix}")
+        im.crop(tuple(bbox)).save(cp)
+        units.append({"id": f"{uid}#{name}", "source": source, "kind": "region", "modality": "image", "path": rel(cp),
+                      "parent": uid, "region": name, "bbox": list(bbox), "acl": acl, "date": date,
+                      "title": f"{source} [{name}]"})
+    return units
+
+
+def markdown_paragraphs(path: Path, acl: list[str], date: str, title: str) -> list[dict]:
+    """One text unit per paragraph or list item (headings are prefixed to the item that follows them)."""
+    units, heading, n = [], "", 0
+    for block in re.split(r"\n\s*\n|\n(?=- |\d+\. )", path.read_text()):
+        block = block.strip()
+        if not block:
+            continue
+        if block.startswith("#"):
+            heading = block.lstrip("# ").strip()
+            continue
+        n += 1
+        step = re.match(r"^(\d+)\. ", block)
+        body = (f"Step {step.group(1)}. " if step else "") + re.sub(r"^(- |\d+\. )", "", block)
+        units.append({"id": f"{path.stem}-p{n}", "source": path.name, "kind": "text", "modality": "text", "para": n,
+                      "text": (f"{heading}. " if heading else "") + body,
+                      "acl": acl, "date": date, "title": title})
+    return units

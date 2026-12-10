@@ -1,0 +1,29 @@
+"""Tiny Markdown helpers shared by the gates: split a document into `## ` sections, list bullets."""
+
+from __future__ import annotations
+
+import re
+
+TODO = re.compile(r"\bTODO\b")
+
+
+def sections(text: str) -> dict[str, str]:
+    """Map each lower-cased `## Heading` to the text under it (up to the next `## `)."""
+    out: dict[str, str] = {}
+    current = None
+    for line in text.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            current = m.group(1).strip().lower()
+            out[current] = ""
+        elif current is not None:
+            out[current] += line + "\n"
+    return out
+
+
+def bullets(body: str) -> list[str]:
+    return [m.group(1).strip() for m in re.finditer(r"^\s*[-*]\s+(.+)$", body, re.M) if m.group(1).strip()]
+
+
+def backticked(s: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", s)

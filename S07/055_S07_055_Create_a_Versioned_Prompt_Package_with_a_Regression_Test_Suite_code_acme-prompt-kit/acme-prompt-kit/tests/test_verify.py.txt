@@ -1,0 +1,34 @@
+"""Offline tests for the RB-7 verifier (Section 7 Video 3)."""
+from acme_prompt_kit.render import load_golden
+from acme_prompt_kit.verify import check, recompute, rule_severity, minutes
+
+CASES = {c["id"]: c for c in load_golden("extract_incident")["cases"]}
+DUBLIN = CASES["dublin-ohio"]
+
+
+def test_golden_expected_follows_from_the_labelled_facts():
+    assert len(CASES) == 12
+    for c in CASES.values():
+        f = c["facts"]
+        assert rule_severity(f["impact"], minutes(f["start"], c["reported"]), f["sites"]) == c["expected"]
+    assert CASES["priya"]["expected"] == "SEV-2" and DUBLIN["expected"] == "SEV-1"
+
+
+def test_cold_open_record_is_rejected():
+    # The real low-effort record from Video 3's cold open: right facts, wrong arithmetic.
+    rec = {"impact": "blocked", "start": "10:58", "duration_min": 63, "sites": ["Dublin", "Ohio"],
+           "score": 4, "severity": "SEV-2"}
+    assert check(rec, DUBLIN["message"], DUBLIN["reported"]) == ["score does not add up", "severity does not follow RB-7"]
+    assert recompute(rec, DUBLIN["reported"]) == "SEV-1"
+
+
+def test_clean_record_is_verified():
+    rec = {"impact": "blocked", "start": "10:58", "duration_min": 63, "sites": ["Dublin", "Ohio"],
+           "score": 5, "severity": "SEV-1"}
+    assert check(rec, DUBLIN["message"], DUBLIN["reported"]) == []
+
+
+def test_numbers_must_appear_in_the_message():
+    rec = {"impact": "blocked", "start": "10:45", "duration_min": 76, "sites": ["Dublin", "Paris"],
+           "score": 5, "severity": "SEV-1"}
+    assert check(rec, DUBLIN["message"], DUBLIN["reported"]) == ["start time not in message", "site 'Paris' not in message/runbook"]

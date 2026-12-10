@@ -1,0 +1,233 @@
+"""The Acme Incident Desk as a LangGraph StateGraph (Section 11, Video 7).
+
+classify -> agent <-> tools -> inspect (incident loop) -> approve (interrupt) -> post_update
+         -> policy | finance | human
+
+Every node is a plain function of the state, so each can be unit-tested with a hand-made dict.
+Tools are the repo's registry tools (read-only ones in the loop); the only write, a ticket comment,
+happens in post_update after a human approved. Checked against langgraph 1.2.12.
+
+    python -m acme_agents.graphs.desk --user priya "E-4012 on payments-service again ..."
+"""
+from __future__ import annotations
+
+import json
+import operator
+import os
+from typing import Annotated, Literal, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, interrupt
+from pydantic import BaseModel
+
+from acme_agents import data
+from acme_agents.graphs.lc_tools import lc_tools, session_of
+from acme_agents.tools import execute
+
+MAX_STEPS = 6   # model calls inside the incident loop; recursion_limit is the outer hard cap
+INCIDENT_TOOL_NAMES = ["find_oncall", "search_runbook", "get_service_status", "find_open_tickets"]
+INCIDENT_TOOLS = lc_tools(INCIDENT_TOOL_NAMES)
+
+
+def finance_readers() -> set[str]:
+    return {u for u, spec in data.users().items() if "finance" in spec["groups"]}
+
+
+# ------------------------------------------------------------------ state
+class DeskState(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]   # reducer: append (update by id)
+    user: str                                            # who is asking (from the session, never from the model)
+    route: str                                           # no reducer: a write replaces the old value
+    steps: int                                           # model calls so far in the incident loop
+    ticket_id: str | None
+    draft: str | None
+    approved: bool | None
+    outcome: str
+    log: Annotated[list[str], operator.add]              # reducer: concatenate, one line per node
+
+
+class Route(BaseModel):
+    route: Literal["incident", "policy", "finance", "out_of_scope"]
+
+
+ROUTER_PROMPT = ("Classify the Acme employee's message. incident = an outage, alert or error code to handle; "
+                 "policy = HR or company policy question; finance = financial figures; out_of_scope = anything else.")
+AGENT_PROMPT = ("You are Acme's incident assistant for {user}. Use the tools to gather facts: owner and on-call, "
+                "runbook steps, status page, existing ticket. Never invent ticket ids, people or steps. When done, "
+                "reply with a status update for Marco (the manager) of at most 60 words.")
+
+
+def make_model(model: str | None = None):
+    from langchain_openai import ChatOpenAI   # imported here so the unit tests need no key
+    return ChatOpenAI(model=model or os.environ.get("ACME_MODEL", "openai/gpt-oss-20b"),
+                      base_url="https://integrate.api.nvidia.com/v1", api_key=os.environ.get("NVIDIA_API_KEY", "unset"),
+                      temperature=0, timeout=60, max_retries=2)
+
+
+# ------------------------------------------------------------------ routing functions
+def route_request(state: DeskState) -> str:
+    route = state.get("route")
+    return route if route in ("incident", "policy", "finance") else "human"
+
+
+def route_after_agent(state: DeskState) -> str:
+    last = state["messages"][-1]
+    return "tools" if isinstance(last, AIMessage) and last.tool_calls else "approve"
+
+
+def route_after_approval(state: DeskState) -> str:
+    return "post_update" if state.get("approved") else END
+
+
+# ------------------------------------------------------------------ nodes that call the model
+def make_classify(router):
+    def classify(state: DeskState) -> dict:
+        try:
+            r = router.invoke([SystemMessage(ROUTER_PROMPT), state["messages"][-1]])
+            route = r.route if isinstance(r, Route) else "out_of_scope"
+        except Exception as e:  # unparseable -> fail closed to a human
+            return {"route": "out_of_scope", "log": [f"classify: {type(e).__name__} -> human"]}
+        return {"route": route, "log": [f"classify: {route}"]}
+    return classify
+
+
+def make_agent(agent_model):
+    def agent(state: DeskState) -> dict:
+        system = SystemMessage(AGENT_PROMPT.format(user=state["user"]))
+        reply = agent_model.invoke([system] + state["messages"])
+        steps = state.get("steps", 0) + 1
+        calls = ", ".join(c["name"] for c in reply.tool_calls) or "final answer"
+        return {"messages": [reply], "steps": steps, "log": [f"agent: step {steps} -> {calls}"]}
+    return agent
+
+
+# ------------------------------------------------------------------ plain nodes
+def policy(state: DeskState, config: RunnableConfig = None) -> dict:
+    """acme-rag (Section 8) with the caller's token, through the search_policies tool."""
+    ctx = session_of(config)
+    res = execute(ctx, "search_policies", {"query": state["messages"][-1].content})
+    if not res.get("ok"):
+        return {"messages": [AIMessage("Policy search is unavailable right now.")], "outcome": "error",
+                "log": [f"policy: {res['error']['code']}"]}
+    cites = "; ".join(f"{c['title']} p.{c['page']}" for c in res["citations"])
+    return {"messages": [AIMessage(res["answer"] + (f" [{cites}]" if cites else ""))],
+            "outcome": "answered" if cites else "no permitted source", "log": [f"policy: {len(res['citations'])} citations"]}
+
+
+def finance(state: DeskState, config: RunnableConfig = None) -> dict:
+    """The permission check is code, not prompt: only finance readers get past it."""
+    if state["user"] not in finance_readers():
+        return {"messages": [AIMessage("Sorry, I can't share finance figures with you.")],
+                "outcome": "refused", "log": [f"finance: refused for {state['user']}"]}
+    if config is None or "session" not in (config.get("configurable") or {}):
+        return {"outcome": "forwarded", "log": ["finance: allowed, forwarded to finance search"]}
+    res = execute(session_of(config), "search_policies", {"query": state["messages"][-1].content})
+    answer = res.get("answer", "Finance search is unavailable right now.")
+    return {"messages": [AIMessage(answer)], "outcome": "forwarded", "log": ["finance: allowed, forwarded to finance search"]}
+
+
+def inspect(state: DeskState) -> Command[Literal["agent", "human"]]:
+    """Video 4's Inspect step as its own node: update the state AND choose the next node."""
+    update: dict = {"log": []}
+    for m in reversed(state["messages"]):
+        if not isinstance(m, ToolMessage):
+            break
+        if m.name == "find_open_tickets":
+            hits = json.loads(m.content).get("tickets", [])
+            if hits:
+                update["ticket_id"] = hits[0]["id"]
+    seen = [(c["name"], json.dumps(c["args"], sort_keys=True))
+            for m in state["messages"] if isinstance(m, AIMessage) for c in m.tool_calls]
+    if len(seen) != len(set(seen)):
+        update["outcome"] = "escalated: repeated call"
+        update["log"].append("inspect: repeated call -> human")
+        return Command(update=update, goto="human")
+    if state.get("steps", 0) >= MAX_STEPS:
+        update["outcome"] = "escalated: step budget"
+        update["log"].append("inspect: step budget used -> human")
+        return Command(update=update, goto="human")
+    update["log"].append("inspect: ok" + (f", ticket {update['ticket_id']}" if "ticket_id" in update else ""))
+    return Command(update=update, goto="agent")
+
+
+def approve(state: DeskState) -> dict:
+    """The run pauses here. No side effects: this node re-runs on resume."""
+    draft = state["messages"][-1].content
+    decision = interrupt({"question": "Post this update to the ticket?", "ticket": state.get("ticket_id"), "draft": draft})
+    return {"approved": bool(decision.get("approved")), "draft": decision.get("edited") or draft,
+            "log": [f"approve: {'approved' if decision.get('approved') else 'rejected'} by {decision.get('by')}"]}
+
+
+def post_update(state: DeskState, config: RunnableConfig = None) -> dict:
+    """The only write, after approval: a comment on the ticket (idempotent: keyed by thread)."""
+    if not state.get("ticket_id"):
+        return {"outcome": "approved, no ticket to update", "log": ["post_update: no ticket"]}
+    ctx = session_of(config)
+    thread = ((config or {}).get("configurable") or {}).get("thread_id", "t")
+    res = execute(ctx, "add_ticket_comment", {"ticket_id": state["ticket_id"], "text": state["draft"][:600]},
+                  idempotency_key=f"desk:{thread}:post_update")
+    return {"outcome": f"posted to {state['ticket_id']}" if res.get("ok") else f"post failed: {res['error']['code']}",
+            "log": [f"post_update: {json.dumps(res)[:120]}"]}
+
+
+def human(state: DeskState) -> dict:
+    return {"outcome": state.get("outcome") or "sent to the human queue", "log": ["human: queued"]}
+
+
+# ------------------------------------------------------------------ the graph
+def build_desk(model, checkpointer=None):
+    g = StateGraph(DeskState)
+    g.add_node("classify", make_classify(model.with_structured_output(Route, method="json_schema")))
+    g.add_node("policy", policy)
+    g.add_node("finance", finance)
+    g.add_node("agent", make_agent(model.bind_tools(INCIDENT_TOOLS)))
+    g.add_node("tools", ToolNode(INCIDENT_TOOLS))
+    g.add_node("inspect", inspect)
+    g.add_node("approve", approve)
+    g.add_node("post_update", post_update)
+    g.add_node("human", human)
+
+    g.add_edge(START, "classify")
+    g.add_conditional_edges("classify", route_request,
+                            {"incident": "agent", "policy": "policy", "finance": "finance", "human": "human"})
+    g.add_conditional_edges("agent", route_after_agent, {"tools": "tools", "approve": "approve"})
+    g.add_edge("tools", "inspect")   # inspect routes itself with Command(goto=...)
+    g.add_conditional_edges("approve", route_after_approval, {"post_update": "post_update", END: END})
+    for n in ("policy", "finance", "post_update", "human"):
+        g.add_edge(n, END)
+    return g.compile(checkpointer=checkpointer)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from acme_agents.tools import Session
+    from acme_agents.tools.tickets import LocalJira, TicketStore
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", default="priya")
+    ap.add_argument("--approve", choices=["yes", "no"], default="yes", help="the scripted human decision")
+    ap.add_argument("message", nargs="+")
+    a = ap.parse_args()
+    ctx = Session(a.user, LocalJira(TicketStore(world="existing")), run_id="desk-cli")
+    graph = build_desk(make_model(), checkpointer=InMemorySaver())
+    cfg = {"configurable": {"thread_id": "cli-1", "session": ctx}, "recursion_limit": 25}
+    for part in graph.stream({"user": a.user, "messages": [HumanMessage(" ".join(a.message))]}, cfg, stream_mode="updates"):
+        for node, upd in part.items():
+            print(f"[{node}]", *(upd or {}).get("log", []) if isinstance(upd, dict) else [str(upd)[:120]])
+    st = graph.get_state(cfg)
+    if st.next == ("approve",):
+        print("PAUSED for approval:", st.tasks[0].interrupts[0].value["draft"][:200])
+        out = graph.invoke(Command(resume={"approved": a.approve == "yes", "by": "marco (scripted)"}), cfg)
+    else:
+        out = st.values
+    print("outcome:", out.get("outcome"))
+    if out.get("messages"):
+        print(out["messages"][-1].content[:400])

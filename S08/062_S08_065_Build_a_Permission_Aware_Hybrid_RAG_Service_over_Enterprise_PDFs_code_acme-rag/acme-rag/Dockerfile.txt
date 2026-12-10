@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV HOST=0.0.0.0 PORT=8000
+EXPOSE 8000
+# Ingest on start (idempotent: unchanged chunks are skipped), then serve.
+CMD ["sh", "-c", "python -m app.ingest.pipeline && python -m app.api.main"]

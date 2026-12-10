@@ -1,0 +1,117 @@
+"""The NVIDIA summariser against a MOCKED HTTP transport: no network, no key, no cost.
+
+openai 3.x sends requests through httpx2, so we plug an httpx2.MockTransport into the
+client (the same idea as respx for httpx): every request hits `handler` below.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import httpx2
+import openai
+import pytest
+
+from acme_docs.models import Department, Document
+from acme_docs.pipeline import Pipeline
+from acme_docs.sinks import JsonlSink
+from acme_docs.sources import LocalFolderSource
+from acme_docs.summarise import FakeSummariser, NvidiaSummariser, SummariseError, make_client
+
+DOC = Document(id="eng/runbook-payments.md", path=Path("eng/runbook-payments.md"), department=Department.ENG,
+               text="E-4012: card-network timeout. Retry with the same idempotency key.",
+               sha256=hashlib.sha256(b"x").hexdigest(), size=64)
+REPLY = {"department": "eng", "doc_type": "runbook", "summary": "How to handle E-4012.",
+         "key_facts": ["E-4012 = card-network timeout", "retry with the same idempotency key"]}
+
+
+def completion(content: str) -> dict[str, object]:
+    return {"id": "x", "object": "chat.completion", "created": 0, "model": "openai/gpt-oss-20b",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+
+def summariser(handler, **kw) -> NvidiaSummariser:  # type: ignore[no-untyped-def]
+    client = make_client("test-key", "https://api.test/v1", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+    return NvidiaSummariser(client, "openai/gpt-oss-20b", **kw)
+
+
+async def test_parses_and_validates_the_json_reply() -> None:
+    seen = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen.append(json.loads(req.content))
+        return httpx2.Response(200, json=completion(json.dumps(REPLY)))
+
+    s = await summariser(handler).summarise(DOC)
+    assert (s.department, s.doc_type) == ("eng", "runbook") and "E-4012 = card-network timeout" in s.key_facts
+    body = seen[0]
+    assert body["model"] == "openai/gpt-oss-20b" and body["response_format"] == {"type": "json_object"}
+    assert "eng/runbook-payments.md" in body["messages"][1]["content"]
+
+
+async def test_429_is_retried_after_retry_after() -> None:
+    calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx2.Response(429, headers={"retry-after": "0"}, json={"error": "rate limited"})
+        return httpx2.Response(200, json=completion(json.dumps(REPLY)))
+
+    summ = summariser(handler)
+    assert (await summ.summarise(DOC)).summary == "How to handle E-4012."
+    assert calls == 3 and summ.retries == 2
+
+
+async def test_invalid_json_gives_up_and_quarantines() -> None:
+    summ = summariser(lambda req: httpx2.Response(200, json=completion("Sure! Here is a summary.")), max_attempts=2)
+    summ._wait = staticmethod(lambda state: 0.0)                  # type: ignore[method-assign]
+    with pytest.raises(SummariseError, match="gave up after 2 attempts"):
+        await summ.summarise(DOC)
+
+
+async def test_bad_key_is_systemic_not_retried() -> None:
+    calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(401, json={"error": "unauthorized"})
+
+    with pytest.raises(openai.AuthenticationError):
+        await summariser(handler).summarise(DOC)
+    assert calls == 1
+
+
+async def test_semaphore_caps_calls_in_flight() -> None:
+    in_flight = peak = 0
+
+    async def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        return httpx2.Response(200, json=completion(json.dumps(REPLY)))
+
+    summ = summariser(handler, concurrency=3)
+    await asyncio.gather(*(summ.summarise(DOC) for _ in range(10)))
+    assert peak == 3
+
+
+async def test_pipeline_runs_concurrently(tmp_path: Path) -> None:
+    for i in range(16):
+        (tmp_path / "in" / "hr").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "in" / "hr" / f"{i:02d}.md").write_text(f"# doc {i}", encoding="utf-8")
+    with JsonlSink(tmp_path / "r.jsonl", mode="w") as sink, JsonlSink(tmp_path / "q.jsonl", mode="w") as q:
+        pipe = Pipeline(LocalFolderSource(tmp_path / "in"),
+                        FakeSummariser(latency=0.1), sink, q, concurrency=8)
+        t0 = asyncio.get_running_loop().time()
+        stats = await pipe.run()
+        took = asyncio.get_running_loop().time() - t0
+    assert stats.processed == 16
+    assert took < 0.6                     # 16 x 0.1 s one by one would take 1.6 s

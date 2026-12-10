@@ -1,0 +1,33 @@
+"""GPU sizing estimate reproduces Video 5's checkpoint numbers (s17-v5)."""
+import json
+from argparse import Namespace
+
+from calc import plan
+
+
+def a(**kw):
+    d = dict(ctx=8192, concurrency=32, gpu_gb=80, usable=0.9, gpus_per_node=8)
+    d.update(kw)
+    return Namespace(**d)
+
+
+def model(cfg, prec):
+    return plan.model_for(json.loads((plan.CFG / cfg).read_text()), prec, plan.label_of(cfg))
+
+
+def test_minimum_gpus_for_acme():
+    got = {}
+    for cfg, prec in plan.DEFAULT:
+        lines, r = plan.report(model(cfg, prec), a())
+        got[(cfg, prec)] = (r["tp"], r["pp"], r["gpus"])
+    assert list(got.values()) == [(4, 1, 4), (4, 1, 4), (2, 1, 2), (8, 2, 16)]
+
+
+def test_deepseek_expert_parallel_16():
+    lines, _ = plan.report(model("deepseek-v3.config.json", "fp8"), a())
+    assert any("EP=16" in x and "58.0 GB" in x and "1.2 GB" in x for x in lines)
+
+
+def test_more_memory_needs_fewer_gpus():
+    _, r = plan.report(model("llama-3.1-70b-instruct-fp8.nvidia.config.json", "bf16"), a(gpu_gb=141))
+    assert r["gpus"] == 2

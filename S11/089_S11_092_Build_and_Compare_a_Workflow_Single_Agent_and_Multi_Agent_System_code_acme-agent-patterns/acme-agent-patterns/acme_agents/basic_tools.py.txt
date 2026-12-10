@@ -1,0 +1,41 @@
+"""The two tools of Video 1: lookup_oncall (a roster lookup) and search_policies (acme-rag over HTTP).
+
+The tool schemas are what the model sees. The user is bound by OUR code (run_tool(..., user=)),
+never a schema field the model could change. Video 6 replaces these with the typed tools package.
+"""
+from __future__ import annotations
+
+from acme_agents import data, rag_client
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_policies",
+        "description": "Search Acme's internal documents the current user may read. Returns an answer with title and page citations.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to look for, in plain words."}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "lookup_oncall",
+        "description": "Return the owning team, the on-call engineer and the manager for an Acme service.",
+        "parameters": {"type": "object", "properties": {
+            "service": {"type": "string", "description": "Service id, e.g. payments-service"}},
+            "required": ["service"]}}},
+]
+
+
+def lookup_oncall(service: str) -> dict:
+    row = data.oncall().get(service.strip().lower())
+    return {"service": service, **row} if row else {"service": service, "error": "unknown service"}
+
+
+def search_policies(query: str, *, user: str) -> dict:
+    res = rag_client.ask(query, user=user)
+    return {"answer": res["answer"], "citations": [{"title": c["title"], "page": c["page"]} for c in res["citations"]]}
+
+
+def run_tool(name: str, args: dict, *, user: str):
+    if name == "search_policies":
+        return search_policies(args["query"], user=user)
+    if name == "lookup_oncall":
+        return lookup_oncall(args["service"])
+    return {"error": f"unknown tool {name}"}

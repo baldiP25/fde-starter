@@ -1,0 +1,134 @@
+"""Print a run or a comparison as terminal tables (rich, 16 colours) and write Markdown reports."""
+from __future__ import annotations
+
+from rich import box
+from rich.console import Console
+from rich.table import Table
+
+from acme_prompt_kit.config import ROOT
+
+from .runner import gate, status
+
+console = Console(color_system="standard", width=118, highlight=False)
+
+
+def pct(x: float) -> str:
+    return f"{100 * x:.1f}%"
+
+
+def frac(v) -> str:
+    return f"{v[0]}/{v[1]}"
+
+
+def source(s: dict) -> str:
+    m = s["meta"]
+    if m["source"] == "cassettes":
+        return f"cassettes {m['recorded_at'][:16].replace('T', ' ')}"
+    return f"live {m['at'][:16].replace('T', ' ')}"
+
+
+def headline(s: dict) -> str:
+    return (f"pass rate {s['passed']}/{s['runs']} ({pct(s['pass_rate'])}) · anchors {frac(s['anchors'])} · "
+            f"p50 {s['p50_s']} s · p95 {s['p95_s']} s · tokens/call {s['prompt_tokens_mean']} + "
+            f"{s['completion_tokens_mean']}" + (f" · {s['errors']} failed calls" if s["errors"] else "")
+            + (f" · {s['cut_off']} cut off at max_tokens" if s.get("cut_off") else ""))
+
+
+def show_run(s: dict) -> None:
+    m = s["meta"]
+    console.print(f"[bold]{s['ref']}[/bold]{'' if s['released'] else ' (draft)'} · {m['model']} · {source(s)}"
+                  f" · {len(s['per_case'])} cases × {m['n']} runs")
+    console.print(headline(s))
+    t = Table(box=box.SIMPLE_HEAD, pad_edge=False)
+    t.add_column("grader")
+    t.add_column("pass", justify="right")
+    for k, (ok, n) in s["per_check"].items():
+        t.add_row(k, f"[{'green' if ok == n else 'red'}]{ok}/{n}[/]")
+    console.print(t)
+    bad = {cid: v for cid, v in s["per_case"].items() if v["passed"] < v["runs"]}
+    if not bad:
+        console.print(f"[green]all {len(s['per_case'])} cases passed every run[/]")
+        return
+    t = Table(box=box.SIMPLE_HEAD, pad_edge=False, title=f"{len(s['per_case']) - len(bad)} cases passed every run; these did not:",
+              title_justify="left")
+    t.add_column("case")
+    t.add_column("passed", justify="right")
+    t.add_column("failed checks")
+    worst = sorted(bad.items(), key=lambda kv: (not kv[1]["anchor"], kv[1]["passed"] / kv[1]["runs"]))
+    for cid, v in worst[:12]:
+        t.add_row(cid + (" (anchor)" if v["anchor"] else ""), f"[red]{v['passed']}/{v['runs']}[/]",
+                  ", ".join(f"{k} ×{c}" for k, c in v["failed"].items()))
+    console.print(t)
+    if len(worst) > 12:
+        console.print(f"… and {len(worst) - 12} more cases with failures (full table in the Markdown report)")
+
+
+def show_compare(a: dict, b: dict, max_drop_pp: float) -> bool:
+    console.print(f"[bold]A[/bold] {a['ref']} ({source(a)})  vs  [bold]B[/bold] {b['ref']} ({source(b)})")
+    t = Table(box=box.SIMPLE_HEAD, pad_edge=False)
+    for col, j in [("grader", "left"), ("A", "right"), ("B", "right"), ("Δ", "right")]:
+        t.add_column(col, justify=j)
+    for k in b["per_check"]:
+        ra, rb = a["per_check"].get(k, [0, 0]), b["per_check"][k]
+        d = 100 * (rb[0] / rb[1] - (ra[0] / ra[1] if ra[1] else 0))
+        colour = "red" if d < -0.05 else "green" if d > 0.05 else "white"
+        t.add_row(k, frac(ra), frac(rb), f"[{colour}]{d:+.0f} pp[/]")
+    console.print(t)
+    t = Table(box=box.SIMPLE_HEAD, pad_edge=False, title="cases that changed", title_justify="left")
+    for col, j in [("case", "left"), ("A", "right"), ("B", "right"), ("status", "left"), ("B failed checks", "left")]:
+        t.add_column(col, justify=j)
+    changed = 0
+    rows = [(cid, bv, a["per_case"].get(cid), status(a["per_case"].get(cid), bv)) for cid, bv in b["per_case"].items()]
+    rows = sorted([r for r in rows if r[3]], key=lambda r: (not r[1]["anchor"], r[3] != "NEWLY FAILING"))
+    for cid, bv, av, st in rows:
+        changed += 1
+        if changed > 12:
+            continue
+        colour = "red" if st in ("NEWLY FAILING", "dropped") else "green"
+        t.add_row(cid + (" (anchor)" if bv["anchor"] else ""), f"{av['passed']}/{av['runs']}" if av else "-",
+                  f"{bv['passed']}/{bv['runs']}", f"[{colour}]{st}[/]", ", ".join(bv["failed"]))
+    if changed:
+        console.print(t)
+        if changed > 12:
+            console.print(f"… and {changed - 12} more changed cases")
+    else:
+        console.print("no case changed")
+    d = 100 * (b["pass_rate"] - a["pass_rate"])
+    console.print(f"pass rate    {pct(a['pass_rate'])} -> {pct(b['pass_rate'])} ({d:+.1f} pp)")
+    pa, pb = a["prompt_tokens_mean"], b["prompt_tokens_mean"]
+    console.print(f"tokens/call  {pa} + {a['completion_tokens_mean']} -> {pb} + {b['completion_tokens_mean']}"
+                  f" (prompt {100 * (pb - pa) / max(1, pa):+.0f}%) · p50 {a['p50_s']} s -> {b['p50_s']} s")
+    ok, reasons = gate(a, b, max_drop_pp)
+    if ok:
+        console.print("[green][bold]GATE PASS[/bold][/green]: anchors pass every run, nothing newly failing, "
+                      f"pass rate within {max_drop_pp:g} pp")
+    else:
+        console.print("[red][bold]GATE FAIL[/bold][/red]: " + " · ".join(reasons))
+    return ok
+
+
+def markdown(s: dict, compared: dict | None = None) -> str:
+    m = s["meta"]
+    lines = [f"# Regression report: {s['ref']}", "",
+             f"- model: `{m['model']}` · params: `{m['params']}`",
+             f"- source: {source(s)} · {len(s['per_case'])} cases × {m['n']} runs = {s['runs']} replies",
+             f"- {headline(s)}", "- LLM outputs vary run to run; these are the pass rates of this run.", "",
+             "| grader | pass |", "|---|---|"]
+    lines += [f"| {k} | {ok}/{n} |" for k, (ok, n) in s["per_check"].items()]
+    lines += ["", "| case | anchor | passed | failed checks |", "|---|---|---|---|"]
+    for cid, v in s["per_case"].items():
+        lines.append(f"| {cid} | {'yes' if v['anchor'] else ''} | {v['passed']}/{v['runs']} | "
+                     f"{', '.join(f'{k} ×{c}' for k, c in v['failed'].items())} |")
+    if compared is not None:
+        ok, reasons = gate(compared, s)
+        lines += ["", f"Gate vs {compared['ref']} ({source(compared)}): **{'PASS' if ok else 'FAIL'}**"
+                  + ("" if ok else " — " + "; ".join(reasons)),
+                  f"(pass rate {pct(compared['pass_rate'])} -> {pct(s['pass_rate'])})"]
+    return "\n".join(lines) + "\n"
+
+
+def write_markdown(s: dict, compared: dict | None = None) -> str:
+    out = ROOT / "reports" / f"regress-{s['task']}-{s['version']}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(markdown(s, compared))
+    return str(out.relative_to(ROOT))

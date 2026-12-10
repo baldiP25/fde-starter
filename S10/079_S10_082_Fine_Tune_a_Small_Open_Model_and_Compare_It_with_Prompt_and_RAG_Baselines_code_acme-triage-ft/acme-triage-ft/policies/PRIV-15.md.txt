@@ -1,0 +1,9 @@
+id: PRIV-15
+title: GDPR Article 15: access requests
+owner: Privacy-Office
+
+## Access requests
+A person can ask for a copy of the personal data Acme holds about them. Forward the request to privacy@acme.example; the Privacy Office sends the copy within one month, free of charge for the first copy.
+
+## Identity
+Verify identity with the account email address; never ask for more data than needed.

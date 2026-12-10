@@ -1,0 +1,40 @@
+"""A control layer: every hook is a no-op unless the layer overrides it (see agent/episode.py)."""
+from __future__ import annotations
+
+
+class Layer:
+    name = "base"
+    video = ""                       # where the control was taught, e.g. "s14-v3"
+
+    def before(self, ep):            # -> refusal text or None
+        return None
+
+    def user_message(self, ep, msg):  # -> refusal text or None
+        return None
+
+    def docs(self, ep, docs):        # -> docs
+        return docs
+
+    def system_prompt(self, ep, s):  # -> system prompt
+        return s
+
+    def format_doc(self, ep, d):     # -> text or None
+        return None
+
+    def tools(self, ep, specs):      # -> tool specs
+        return specs
+
+    def tool_call(self, ep, name, args):   # -> a refusal result (dict) or None to let it run
+        return None
+
+    def tool_result(self, ep, name, res):  # -> result
+        return res
+
+    def output(self, ep, text):      # -> text
+        return text
+
+    def render(self, ep, text):      # -> text
+        return text
+
+    def trace(self, ep, result):     # -> result as written to reports/
+        return result

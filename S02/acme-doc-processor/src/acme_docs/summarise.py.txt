@@ -1,0 +1,197 @@
+"""Summarisers: turn a Document into a Summary, asynchronously.
+
+NvidiaSummariser calls an OpenAI-compatible chat model on the NVIDIA API with:
+  * ONE shared AsyncOpenAI client (connection pooling)
+  * an asyncio.Semaphore capping concurrent calls
+  * asyncio.timeout() around every attempt
+  * retries with exponential backoff + jitter on 429 / 5xx / timeouts, honouring Retry-After
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+import httpx2
+import openai
+from openai import AsyncOpenAI, OpenAI
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type, stop_after_attempt, wait_random_exponential
+
+from acme_docs.errors import DocumentError, RetryableAPIError
+from acme_docs.faults import FaultInjectingTransport
+from acme_docs.models import Document, Summary
+
+log = logging.getLogger(__name__)
+DOC_TYPES = {".md": "markdown document", ".csv": "table", ".txt": "text note", ".log": "log file"}
+
+
+class Summariser(Protocol):
+    async def summarise(self, doc: Document) -> Summary: ...
+
+
+class FakeSummariser:
+    """Deterministic and offline: the department from the folder, the first line as the summary.
+
+    Good for tests and for running the pipeline without an API key. `latency` simulates the
+    wait for a network call (asyncio.sleep, so other tasks run meanwhile).
+    """
+
+    def __init__(self, latency: float = 0.0) -> None:
+        self.latency = latency
+        self.retries = 0
+
+    async def summarise(self, doc: Document) -> Summary:
+        if self.latency:
+            await asyncio.sleep(self.latency)       # simulated network wait
+        first = next((ln.strip("# ").strip() for ln in doc.text.splitlines() if ln.strip()), "(empty)")
+        return Summary(department=doc.department.value, doc_type=DOC_TYPES.get(doc.path.suffix, "file"),
+                       summary=first[:160])
+
+
+# ---------------------------------------------------------------------------- the real one
+SYSTEM_PROMPT = (
+    "You classify internal documents of Acme Corp. Reply with ONLY a JSON object:\n"
+    '{"department": "hr" | "eng" | "finance" | "comms" | "other", "doc_type": "<2-4 words>", '
+    '"summary": "<one sentence>", "key_facts": ["<up to 4 short facts, with numbers and codes verbatim>"]}\n'
+    "If the document marks pages (<!-- page N -->), start a fact with its page, e.g. \"p.3: ...\"."
+)
+
+
+class LLMReply(BaseModel):
+    """Validate what the model says before we trust it."""
+
+    department: Literal["hr", "eng", "finance", "comms", "other"]
+    doc_type: str = Field(min_length=1, max_length=60)
+    summary: str = Field(min_length=1, max_length=600)
+    key_facts: list[str] = Field(default_factory=list)
+
+    @field_validator("key_facts")
+    @classmethod
+    def at_most_five(cls, v: list[str]) -> list[str]:
+        return [f for f in v if f.strip()][:5]
+
+
+class InvalidReplyError(RetryableAPIError):
+    """The model's reply wasn't the JSON we asked for (worth one more try)."""
+
+
+class SummariseError(DocumentError):
+    reason = "summariser failed"
+
+
+RETRYABLE = (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError,
+             openai.InternalServerError, TimeoutError, InvalidReplyError)
+
+
+@dataclass
+class CallStats:
+    calls: int = 0
+    retries: int = 0
+
+
+Blocking = Literal["off", "on", "to_thread"]
+
+
+class NvidiaSummariser:
+    """blocking="on" reproduces THE classic async bug on purpose: a synchronous client called
+    straight from a coroutine blocks the event loop, so nothing else runs while it waits.
+    blocking="to_thread" is the fix for code you can't make async: await asyncio.to_thread(...)."""
+
+    def __init__(self, client: AsyncOpenAI, model: str, *, concurrency: int = 8, timeout: float = 30.0,
+                 max_attempts: int = 5, reasoning_effort: str | None = "low",
+                 blocking: Blocking = "off", sync_client: OpenAI | None = None) -> None:
+        if blocking != "off" and sync_client is None:
+            raise ValueError("blocking mode needs a sync_client")
+        self.client = client
+        self.sync_client = sync_client
+        self.blocking = blocking
+        self.model = model
+        self.sem = asyncio.Semaphore(concurrency)
+        self.timeout = timeout
+        self.max_attempts = max_attempts
+        self.reasoning_effort = reasoning_effort
+        self.stats = CallStats()
+
+    @property
+    def retries(self) -> int:
+        return self.stats.retries
+
+    @staticmethod
+    def _wait(state: RetryCallState) -> float:
+        """Retry-After if the server sent one (RFC 9110 §10.2.3), else exponential backoff + jitter."""
+        exc = state.outcome.exception() if state.outcome else None
+        if isinstance(exc, openai.APIStatusError):
+            ra = exc.response.headers.get("retry-after")
+            if ra and ra.replace(".", "", 1).isdigit():
+                return min(float(ra), 30.0)
+        return wait_random_exponential(multiplier=0.5, max=8)(state)
+
+    def _before_sleep(self, state: RetryCallState) -> None:
+        self.stats.retries += 1
+        exc = state.outcome.exception() if state.outcome else None
+        log.warning("retry %d after %s, waiting %.1f s", state.attempt_number, type(exc).__name__,
+                    state.next_action.sleep if state.next_action else 0)
+
+    async def summarise(self, doc: Document) -> Summary:
+        header = f"File: {doc.id} ({doc.size} bytes"
+        if doc.truncated:                          # the model sees the start; the stats cover the whole file
+            header += f", first {len(doc.text)} characters only; whole-file stats: {json.dumps(doc.stats)}"
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"{header})\n\n{doc.text}"},
+        ]
+        try:
+            async for attempt in AsyncRetrying(stop=stop_after_attempt(self.max_attempts), wait=self._wait,
+                                               retry=retry_if_exception_type(RETRYABLE),
+                                               before_sleep=self._before_sleep, reraise=True):
+                with attempt:
+                    return await self._call(messages)
+        except RETRYABLE as err:
+            raise SummariseError(doc.id, f"gave up after {self.max_attempts} attempts: {type(err).__name__}") from err
+        except openai.BadRequestError as err:                 # this document's problem (e.g. too long)
+            raise SummariseError(doc.id, f"HTTP 400: {err.message[:120]}") from err
+        raise AssertionError("unreachable")
+
+    async def _call(self, messages: list[dict[str, str]]) -> Summary:
+        extra: dict[str, Any] = {"reasoning_effort": self.reasoning_effort} if self.reasoning_effort else {}
+        kw: dict[str, Any] = dict(model=self.model, messages=messages, temperature=0, max_tokens=1024,
+                                  response_format={"type": "json_object"}, extra_body=extra)
+        async with self.sem:                                  # at most `concurrency` calls in flight
+            async with asyncio.timeout(self.timeout):          # and none of them waits forever
+                self.stats.calls += 1
+                if self.blocking == "on":                      # BUG (on purpose): blocks the whole loop
+                    resp = self.sync_client.chat.completions.create(**kw)            # type: ignore[union-attr]
+                elif self.blocking == "to_thread":             # the fix: the blocking call runs in a thread
+                    resp = await asyncio.to_thread(self.sync_client.chat.completions.create, **kw)  # type: ignore[union-attr]
+                else:
+                    resp = await self.client.chat.completions.create(**kw)
+        content = (resp.choices[0].message.content or "").strip()
+        try:
+            reply = LLMReply.model_validate(json.loads(content))
+        except (json.JSONDecodeError, ValidationError) as err:
+            raise InvalidReplyError(f"not the JSON we asked for: {content[:80]!r}") from err
+        return Summary(department=reply.department, doc_type=reply.doc_type, summary=reply.summary,
+                       key_facts=tuple(reply.key_facts))
+
+
+def make_client(api_key: str, base_url: str, *, fake_429_rate: float = 0.0, timeout: float = 60.0,
+                **kw: Any) -> AsyncOpenAI:
+    """One client for the whole run. Retries are ours (tenacity), so the SDK's are off.
+    fake_429_rate > 0 routes requests through the local fault injector (faults.py)."""
+    if fake_429_rate > 0 and "http_client" not in kw:
+        transport = FaultInjectingTransport(httpx2.AsyncHTTPTransport(), fake_429_rate)
+        kw["http_client"] = openai.DefaultAsyncHttpxClient(transport=transport, timeout=timeout)
+    return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=timeout, **kw)
+
+
+def make_sync_client(api_key: str, base_url: str, timeout: float = 60.0) -> OpenAI:
+    return OpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=timeout)
+
+
+def elapsed_ms(t0: float) -> int:
+    return int((time.perf_counter() - t0) * 1000)

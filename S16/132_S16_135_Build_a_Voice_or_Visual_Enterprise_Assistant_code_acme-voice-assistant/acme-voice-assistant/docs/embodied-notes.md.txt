@@ -1,0 +1,28 @@
+# Embodied extension: notes
+
+Section 16, Video 6 (embodied and vision-language-action agents) is theory in this course: nothing here drives a robot. These notes record how an assistant like this one would connect to robots at a customer site, and where the hard limits are.
+
+## 1. Where a robot plugs in
+
+- The assistant calls the site's **fleet manager / dispatch API** to create tasks ("bring part 7-114 to line 3") and reads task status back. It never sends motion commands, joint targets or velocities.
+- The robot's own stack (navigation, manipulation, its safety controller) plans and executes the task inside its envelope.
+- **Permission check before dispatch**, in code, like every write tool in `voice/policy.py`: is this user allowed to request this task here (for example, Marco may request a part for his line), and does the request need a read-back and an explicit yes?
+- Status comes back as data (queued, en route, blocked, done) and is shown or spoken like any other tool result.
+
+## 2. The safety layer
+
+- Speed and force limits, keep-out zones, slow-down near people, and an emergency stop live **below** the LLM, in deterministic, safety-rated controllers. The assistant cannot override them, and a prompt cannot reach them.
+- Relevant standards include ISO 10218-1 and ISO 10218-2 (2025 editions, industrial robot safety). Certification belongs to the robot vendor and the integrator's safety engineers, not to the assistant team.
+
+## 3. Evaluation plan
+
+- Success rate in simulation first, then on a test track, before any production area.
+- Intervention rate: how often a person had to step in, and why.
+- A near-miss log, reviewed like incidents (blameless post-mortems, action items with owners).
+- Staged rollout: one aisle, one shift; widen only when the numbers hold.
+- The Section 14 kill switch works as an e-stop for the assistant's dispatch rights: one switch removes its ability to create tasks.
+
+## 4. Out of scope
+
+- Motion control, trajectory planning and any low-level robot command.
+- Safety certification of the robot cell.

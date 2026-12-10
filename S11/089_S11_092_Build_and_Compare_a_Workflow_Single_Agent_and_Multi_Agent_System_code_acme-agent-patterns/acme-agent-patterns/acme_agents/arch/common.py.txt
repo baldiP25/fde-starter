@@ -1,0 +1,120 @@
+"""What the three architectures share: the same model call, the same tools, the same run record.
+
+Every model call goes through augmented_call (Video 1) and every tool call through the registry's
+executor (Video 6), with the END USER's session. A Run records each call (who, tokens, seconds,
+tool, arguments, result) so the bench can count model calls, tokens, latency and stop reasons the
+same way for every architecture. With verbose=True it also prints a short live trace.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+
+from acme_agents import data
+from acme_agents.llm import Meter, augmented_call
+from acme_agents.tools import Session, execute, schemas
+from acme_agents.tools.registry import clean_name
+from acme_agents.workflows.common import client
+
+# The same seven tools for every architecture (page_team is irreversible: approvals are Section 13).
+AGENT_TOOLS = ["find_oncall", "get_service_status", "search_runbook", "find_open_tickets",
+               "create_ticket", "add_ticket_comment", "search_policies"]
+MAX_STEPS = 12          # single agent, and each worker of the team
+MAX_SUPERVISOR_TURNS = 6
+RULES = ("Use the tools; answer only from tool results and never invent ticket ids, people, numbers or "
+         "runbook steps. Before opening a ticket, check find_open_tickets: if one is open for the same "
+         "service and error, add a comment to it instead. If a runbook is not found, say so and name the "
+         "on-call engineer to escalate to. If a document search returns no citations, say you can't find "
+         "it in documents the user may read. Requests that are not about Acme incidents, HR policy or "
+         "finance are out of scope: say so briefly and use no tools.")
+
+
+@dataclass
+class Run:
+    arch: str
+    user: str
+    session: Session
+    verbose: bool = False
+    meter: Meter = field(default_factory=Meter)
+    events: list = field(default_factory=list)
+    t0: float = field(default_factory=time.perf_counter)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def now(self) -> float:
+        return round(time.perf_counter() - self.t0, 2)
+
+    def log(self, **e) -> None:
+        with self.lock:
+            e["t"] = self.now()
+            self.events.append(e)
+        if self.verbose:
+            print(render(e), flush=True)
+
+    def model(self, who: str, messages: list[dict], tools: list[dict] | None = None, max_tokens: int = 2048):
+        t0 = time.perf_counter()
+        turn = augmented_call(client(), messages, tools=tools, meter=self.meter, max_tokens=max_tokens, retries=3)
+        self.log(kind="model", who=who, prompt=turn.usage.get("prompt_tokens", 0),
+                 completion=turn.usage.get("completion_tokens", 0), seconds=round(time.perf_counter() - t0, 2),
+                 calls=[clean_name(c.name) for c in turn.tool_calls], finish=turn.finish_reason,
+                 **({"raw_calls": [c.name for c in turn.tool_calls]} if any(c.name != clean_name(c.name) for c in turn.tool_calls) else {}))
+        return turn
+
+    def tool(self, who: str, name: str, args: dict, key: str | None = None) -> dict:
+        t0 = time.perf_counter()
+        res = execute(self.session, name, args, idempotency_key=key)
+        self.log(kind="tool", who=who, name=name, args=args, ok=bool(res.get("ok")),
+                 result=short(res), summary=summary_of(res), seconds=round(time.perf_counter() - t0, 2))
+        return res
+
+    def tool_schemas(self, names: list[str]) -> list[dict]:
+        return schemas(names)
+
+
+def short(res: dict, n: int = 240) -> str:
+    s = json.dumps(res, ensure_ascii=False)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def fmt_args(args: dict) -> str:
+    return ", ".join(f"{k}={v!r}" if not isinstance(v, str) or len(v) < 40 else f"{k}='{v[:36]}…'" for k, v in args.items())
+
+
+def summary_of(r: dict) -> str:
+    """A one-line human summary of a tool result for the live trace."""
+    if not r.get("ok", True) and "error" in r:
+        return f"error {r['error'].get('code')}: {r['error'].get('message', '')[:50]}"
+    for k in ("ticket_id",):
+        if k in r:
+            return f"{r[k]}" + (" created" if r.get("created") else " (existing)" if r.get("created") is False else "") + (" [replayed]" if r.get("replayed") else "")
+    if "tickets" in r:
+        return f"{len(r['tickets'])} open: {', '.join(t['id'] for t in r['tickets'])}" if r["tickets"] else "0 open tickets"
+    if "state" in r:
+        return f"{r['state']}" + (f", {r.get('note', '')[:44]}" if r.get("note") else "")
+    if "runbook_id" in r:
+        return f"{r['runbook_id']} ({len(r.get('steps', []))} steps)"
+    if "oncall" in r:
+        return f"{r['team']}: on call {r['oncall']}, manager {r['manager']}"
+    if "citations" in r:
+        return f"{len(r['citations'])} citations" + (f": {r['citations'][0]['title']} p.{r['citations'][0]['page']}" if r["citations"] else "")
+    return json.dumps(r)[:60]
+
+
+def render(e: dict) -> str:
+    who = e.get("who", "")[:14].ljust(14)
+    if e["kind"] == "model":
+        out = ", ".join(e["calls"]) if e["calls"] else ("answer" if e.get("finish") != "length" else "(cut off: length)")
+        return f"  {who} model   {e['prompt']:>5}+{e['completion']:<4} tok {e['seconds']:>5.1f}s -> {out}"
+    if e["kind"] == "tool":
+        return f"  {who} tool    {e['name']}({fmt_args(e['args'])[:48]}) -> {e['summary']}"[:120]
+    if e["kind"] == "note":
+        return f"  {who} {e['text']}"[:120]
+    if e["kind"] == "stop":
+        return f"  {who} stop    {e['reason']}"
+    return f"  {who} {e['kind']}"
+
+
+def system_for(user: str, role_text: str) -> str:
+    groups = ", ".join(sorted(data.groups(user)))
+    return f"You are {role_text}, helping {data.users()[user]['name']} ({groups}). {RULES}"

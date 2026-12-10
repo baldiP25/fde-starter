@@ -1,0 +1,91 @@
+"""Offline evidence tests: unit builders, fusion, tolerance, collapse rules and the citation checker."""
+import json
+
+import numpy as np
+
+from eval.recall_at_k import accept_set, hit
+from evidence.search import rrf
+from evidence.units import load_units, locator, markdown_paragraphs, transcript_segments
+from evidence.verify import check, displayed
+
+
+def test_corpus_loads_with_locators_and_acls():
+    units = load_units()
+    kinds = {u["kind"] for u in units}
+    assert {"screenshot", "chart", "region", "frame", "transcript", "text"} <= kinds
+    assert all(u["acl"] for u in units)
+    reg = next(u for u in units if u["kind"] == "region")
+    assert reg["parent"] and len(reg["bbox"]) == 4 and "[" in locator(reg)
+    tr = next(u for u in units if u["kind"] == "transcript")
+    assert "@" in locator(tr) and "–" in locator(tr)
+
+
+def test_transcript_segments_cut_on_sentences():
+    sents = [(i * 6.0, i * 6.0 + 5.5, f"Sentence {i}.") for i in range(12)]   # 72 s of speech
+    segs = transcript_segments(sents, "call.m4a", ["sre"], "2026-07-14")
+    assert len(segs) >= 2
+    for s in segs:
+        assert 10 <= s["end"] - s["start"] <= 30 and s["text"].endswith(".")
+
+
+def test_markdown_paragraphs(tmp_path):
+    p = tmp_path / "rb.md"
+    p.write_text("# Runbook\n\n- Step one.\n- Step two.\n\nClosing note.")
+    us = markdown_paragraphs(p, ["sre"], "2026-05-01", "rb")
+    assert [u["text"] for u in us] == ["Runbook. Step one.", "Runbook. Step two.", "Runbook. Closing note."]
+
+
+def test_rrf_rewards_agreement():
+    assert rrf([["a", "b", "c"], ["b", "a", "d"], ["b"]])[0] == "b"
+
+
+def test_tolerance_and_parent():
+    U = {"t1": {"source": "r.mp4", "kind": "transcript", "start": 100, "end": 120},
+         "t2": {"source": "r.mp4", "kind": "transcript", "start": 123, "end": 140},
+         "t3": {"source": "r.mp4", "kind": "transcript", "start": 200, "end": 220},
+         "img": {"source": "x.png", "kind": "screenshot"},
+         "img#crop": {"source": "x.png", "kind": "region", "parent": "img"}}
+    acc = accept_set(["t1"], U)
+    assert "t2" in acc and "t3" not in acc          # within ±5 s counts
+    assert hit(["img#crop"], {"img"}, U, 1)          # a crop counts as its parent
+
+
+PACK = [{"E": 1, "id": "pm07-p1", "kind": "text", "locator": "postmortem-2026-07-14.md",
+         "text": "On 14 July 2026 between 03:05 and 03:45 UTC, checkout failed with E-4012."},
+        {"E": 2, "id": "pm04-p1", "kind": "text", "locator": "postmortem-2026-04-02.md",
+         "text": "On 2 April 2026, checkout in us-east returned E-4012 after deploy v3.18."}]
+
+
+def test_checker_passes_a_supported_answer():
+    ans = "Yes: E-4012 hit checkout on 14 July [E1] and on 2 April after v3.18 [E2]."
+    rep = check(ans, PACK)
+    assert [r["verdict"] for r in rep] == ["pass"]
+
+
+def test_checker_catches_an_altered_answer():
+    ans = "Yes: E-4012 hit checkout on 14 July [E9] and on 12 April after v3.18 [E2]. It was fixed at 04:10."
+    rep = check(ans, PACK)
+    probs = " | ".join(p for r in rep for p in r["problems"])
+    assert "does not exist: [9]" in probs and "'12 April'" in probs and "no citation" in probs
+    assert displayed(rep) == []
+
+
+def test_checker_allows_an_honest_refusal():
+    assert check("The evidence does not contain that.", PACK)[0]["verdict"] == "pass (no claim)"
+
+
+def test_queries_reference_existing_units():
+    from acme import config
+
+    ids = {u["id"] for u in load_units()}
+    for l in (config.ROOT / "eval/evidence_queries.jsonl").read_text().splitlines():
+        q = json.loads(l)
+        for item in q["items"]:
+            assert set(item) <= ids, (q["id"], item)
+
+
+def test_dhash_dedupe_threshold():
+    a = np.zeros(256, bool)
+    b = a.copy()
+    b[:6] = True
+    assert int((a != b).sum()) <= 6

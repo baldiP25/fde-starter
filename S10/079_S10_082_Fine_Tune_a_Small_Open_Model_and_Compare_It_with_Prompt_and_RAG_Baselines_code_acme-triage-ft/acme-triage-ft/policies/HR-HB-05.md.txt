@@ -1,0 +1,9 @@
+id: HR-HB-05
+title: HR Handbook 2026: annual and sick leave
+owner: HR-Ops
+
+## Annual leave
+Germany: 30 days plus public holidays. United Kingdom: 28 days including bank holidays. France: 25 days plus RTT days. Up to 5 days carry over until 31 March.
+
+## Sick leave
+Tell your manager before 10:00 on the first day. A doctor's certificate is required from the fourth calendar day of absence; in Germany the doctor sends it electronically.

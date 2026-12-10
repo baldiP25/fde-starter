@@ -1,0 +1,182 @@
+"""Install, update, uninstall and verify skills in a FAKE host folder (a sandbox, never a real ~/.claude).
+
+The fake host copies the layout Claude Code documents (checked 2026-11-02):
+    <host>/project/.claude/skills/<name>/SKILL.md     project scope (one repository)
+    <host>/user/.claude/skills/<name>/SKILL.md        user ("personal") scope (every project)
+and its precedence for a name clash: personal over project. Other hosts use other folders; that is why the
+paths are data here. A lock file <host>/skills-lock.json records, per skill: scope, version, source and the
+SHA-256 of every file, so `verify` can prove what is installed is what was reviewed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from .frontmatter import list_files
+from .validate import NAME_RE, validate
+
+SCOPES = {"project": Path("project/.claude/skills"), "user": Path("user/.claude/skills")}
+PRECEDENCE = ["user", "project"]          # first wins on a name clash (mock of Claude Code: personal > project)
+LOCK = "skills-lock.json"
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+class LifecycleError(Exception):
+    pass
+
+
+def sha256(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def digests(folder: Path) -> dict[str, str]:
+    return {rel: sha256(folder / rel) for rel in list_files(folder)}
+
+
+def parse_version(v: str) -> tuple[int, int, int]:
+    m = SEMVER.match(v or "")
+    if not m:
+        raise LifecycleError(f"version '{v}' is not MAJOR.MINOR.PATCH")
+    return tuple(int(x) for x in m.groups())  # type: ignore[return-value]
+
+
+def read_lock(host: Path) -> dict:
+    p = Path(host) / LOCK
+    return json.loads(p.read_text()) if p.exists() else {"skills": {}}
+
+
+def write_lock(host: Path, lock: dict) -> None:
+    lock["skills"] = dict(sorted(lock["skills"].items()))
+    (Path(host) / LOCK).write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
+
+
+def key(scope: str, name: str) -> str:
+    return f"{scope}:{name}"
+
+
+def skill_dir(host: Path, scope: str, name: str) -> Path:
+    if scope not in SCOPES:
+        raise LifecycleError(f"unknown scope '{scope}' (project or user)")
+    if not NAME_RE.match(name or ""):
+        raise LifecycleError(f"refusing unsafe skill name '{name}'")
+    return Path(host) / SCOPES[scope] / name
+
+
+def _checked(src: Path):
+    rep = validate(src)
+    if not rep.ok:
+        raise LifecycleError(f"{src.name}: validation failed: " + "; ".join(sorted({i.code for i in rep.errors})))
+    if not rep.skill.version:
+        raise LifecycleError(f"{src.name}: metadata.version is required to install")
+    parse_version(rep.skill.version)
+    return rep.skill
+
+
+def _copy(src: Path, dest: Path) -> None:
+    shutil.copytree(src, dest, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".git"))
+
+
+def install(src: Path | str, host: Path | str, scope: str = "project") -> dict:
+    src, host = Path(src), Path(host)
+    skill = _checked(src)
+    dest = skill_dir(host, scope, skill.name)
+    lock = read_lock(host)
+    if dest.exists() or key(scope, skill.name) in lock["skills"]:
+        raise LifecycleError(f"{skill.name} is already installed in {scope} scope; use update")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _copy(src, dest)
+    entry = {"name": skill.name, "scope": scope, "version": skill.version, "source": src.name, "files": digests(dest)}
+    lock["skills"][key(scope, skill.name)] = entry
+    write_lock(host, lock)
+    return entry
+
+
+def update(src: Path | str, host: Path | str, scope: str = "project") -> tuple[str, str]:
+    src, host = Path(src), Path(host)
+    skill = _checked(src)
+    lock = read_lock(host)
+    k = key(scope, skill.name)
+    if k not in lock["skills"]:
+        raise LifecycleError(f"{skill.name} is not installed in {scope} scope; use install")
+    old = lock["skills"][k]["version"]
+    if parse_version(skill.version) <= parse_version(old):
+        raise LifecycleError(f"{skill.name}: new version {skill.version} must be greater than installed {old}")
+    dest = skill_dir(host, scope, skill.name)
+    staging = dest.with_name(dest.name + ".staging")
+    if staging.exists():
+        shutil.rmtree(staging)
+    _copy(src, staging)                     # copy first, then swap: a failed copy leaves the old version intact
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.rename(dest)
+    lock["skills"][k].update(version=skill.version, source=src.name, files=digests(dest))
+    write_lock(host, lock)
+    return old, skill.version
+
+
+def uninstall(name: str, host: Path | str, scope: str = "project") -> None:
+    host = Path(host)
+    dest = skill_dir(host, scope, name)
+    lock = read_lock(host)
+    k = key(scope, name)
+    if k not in lock["skills"] and not dest.exists():
+        raise LifecycleError(f"{name} is not installed in {scope} scope")
+    if dest.exists():
+        shutil.rmtree(dest)
+    lock["skills"].pop(k, None)
+    write_lock(host, lock)
+
+
+@dataclass(frozen=True)
+class Finding:
+    status: str        # OK | MODIFIED | MISSING | EXTRA_FILE | UNTRACKED
+    scope: str
+    name: str
+    detail: str = ""
+
+    def __str__(self) -> str:
+        return f"{self.status:10} {self.scope}:{self.name}" + (f"  {self.detail}" if self.detail else "")
+
+
+def verify(host: Path | str) -> list[Finding]:
+    """Compare every installed folder with the lock file. Anything not OK means: do not trust it until re-reviewed."""
+    host = Path(host)
+    lock = read_lock(host)
+    out = []
+    for k, e in sorted(lock["skills"].items()):
+        d = skill_dir(host, e["scope"], e["name"])
+        if not d.is_dir():
+            out.append(Finding("MISSING", e["scope"], e["name"], "folder is gone"))
+            continue
+        now = digests(d)
+        changed = sorted(f for f in e["files"] if f in now and now[f] != e["files"][f])
+        gone = sorted(set(e["files"]) - set(now))
+        extra = sorted(set(now) - set(e["files"]))
+        if changed or gone:
+            out.append(Finding("MODIFIED", e["scope"], e["name"], "changed: " + ", ".join(changed + gone)))
+        elif extra:
+            out.append(Finding("EXTRA_FILE", e["scope"], e["name"], "not in lock: " + ", ".join(extra)))
+        else:
+            out.append(Finding("OK", e["scope"], e["name"], f"v{e['version']}, {len(now)} files"))
+    for scope, rel in SCOPES.items():
+        base = host / rel
+        if base.is_dir():
+            for d in sorted(p for p in base.iterdir() if p.is_dir()):
+                if key(scope, d.name) not in lock["skills"] and not d.name.endswith(".staging"):
+                    out.append(Finding("UNTRACKED", scope, d.name, "installed by hand, not in the lock"))
+    return out
+
+
+def resolve(host: Path | str, name: str) -> tuple[str | None, list[str]]:
+    """Which scope's copy the (mock) host would load for `name`, and which scopes it shadows."""
+    present = [s for s in PRECEDENCE if skill_dir(Path(host), s, name).is_dir()]
+    return (present[0] if present else None), present[1:]
+
+
+def installed(host: Path | str) -> list[dict]:
+    return list(read_lock(Path(host))["skills"].values())

@@ -1,0 +1,53 @@
+# Deploy runbook: acme-assistant on ECS Fargate (for Priya, on call)
+
+Reference -- **not run in this course** (no AWS account). Account `111122223333`, Region `eu-central-1`,
+cluster `acme`, ECR repository `acme-assistant`, container `web`. Every command needs credentials for a
+role that may do it; nobody uses long-lived access keys.
+
+## Before you deploy: the local checks (these really run, Section 4 Video 8)
+
+```bash
+make image && make scan        # builds; no fixable CRITICAL/HIGH left (or a decision recorded)
+make secrets && make up        # every service healthy
+make smoke BASE=http://localhost:8000
+make registry && make push     # note the digest: it is what you deploy
+make down
+```
+
+## Deploy (normally the pipeline does this, Video 7)
+
+1. Build once, push once, and note the digest (`sha256:...`). Tags in `acme-assistant` are immutable.
+   ```bash
+   aws ecr get-login-password --region eu-central-1 \
+     | docker login --username AWS --password-stdin 111122223333.dkr.ecr.eu-central-1.amazonaws.com
+   docker tag acme-assistant:dev 111122223333.dkr.ecr.eu-central-1.amazonaws.com/acme-assistant:<git-sha>
+   docker push 111122223333.dkr.ecr.eu-central-1.amazonaws.com/acme-assistant:<git-sha>   # prints the digest
+   ```
+2. Deploy that digest, never a tag:
+   ```bash
+   cd infra && npx aws-cdk@2 deploy AcmeAssistantService -c image_digest=sha256:<digest> \
+     -c certificate_arn=<acm certificate arn> --require-approval broadening
+   ```
+   Infrastructure-only changes must also pass the **currently deployed** digest, or the deploy rolls the image back.
+
+## Verify
+
+- `scripts/smoke.sh https://assistant.acme.example` -- `/healthz`, `/readyz`, and one cited answer.
+- Deployment state: `aws ecs describe-services --cluster acme --services <service> --query 'services[0].deployments'`
+  -- the new deployment reaches `COMPLETED`; `rolloutState` `FAILED` means the circuit breaker rolled it back.
+- Logs: CloudWatch log group `/ecs/acme-assistant`.
+
+## Roll back by hand
+
+1. Find the previous good digest in ECR:
+   ```bash
+   aws ecr describe-images --repository-name acme-assistant \
+     --query 'sort_by(imageDetails,&imagePushedAt)[-5:].[imagePushedAt,imageDigest,imageTags[0]]' --output table
+   ```
+2. Deploy the service with that digest (pipeline: run `deploy` by hand with `image-digest`; or the
+   `cdk deploy ... -c image_digest=sha256:<previous>` from above).
+3. Watch `/healthz` and the deployment events until the rollback deployment is `COMPLETED`; then
+   tell the channel which digest is live and why.
+
+The deployment circuit breaker already rolls back a deploy whose tasks never become healthy.
+This page is for the other case: the new version is healthy but wrong.

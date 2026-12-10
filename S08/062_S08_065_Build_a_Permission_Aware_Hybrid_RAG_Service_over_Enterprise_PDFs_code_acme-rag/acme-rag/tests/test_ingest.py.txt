@@ -1,0 +1,59 @@
+"""Re-ingesting is predictable: same result twice, ACL-only changes don't re-embed, stale chunks go."""
+
+from __future__ import annotations
+
+import shutil
+
+from app.config import settings
+from app.ingest.pipeline import ingest_all
+from tests.conftest import CountingEmbedder
+
+quiet = dict(log=lambda _: None)
+
+
+def test_ingest_twice_is_a_no_op(store, corpus):
+    first = ingest_all(corpus, settings.manifest, store, CountingEmbedder(), **quiet)
+    n = store.count()
+    emb = CountingEmbedder()
+    second = ingest_all(corpus, settings.manifest, store, emb, **quiet)
+    assert first.upserted == n > 0
+    assert (second.upserted, second.acl_updated, second.deleted, second.unchanged) == (0, 0, 0, n)
+    assert emb.calls == 0 and store.count() == n
+
+
+def test_acl_change_updates_payload_without_reembedding(store, corpus, tmp_path):
+    ingest_all(corpus, settings.manifest, store, CountingEmbedder(), **quiet)
+    manifest = tmp_path / "acl_manifest.csv"
+    manifest.write_text(settings.manifest.read_text().replace("q3-report.pdf,finance", "q3-report.pdf,finance;leadership"))
+    emb = CountingEmbedder()
+    stats = ingest_all(corpus, manifest, store, emb, **quiet)
+    q3 = [c for c in store.all_chunks() if c.doc_id == "q3-report"]
+    assert emb.calls == 0 and stats.upserted == 0
+    assert stats.acl_updated == len(q3) > 0
+    assert all(c.allowed_groups == ["finance", "leadership"] for c in q3)
+
+
+def test_unlisted_file_gets_empty_acl(store, corpus):
+    ingest_all(corpus, settings.manifest, store, CountingEmbedder(), **quiet)
+    board = [c for c in store.all_chunks() if c.doc_id == "board-minutes"]
+    assert board and all(c.allowed_groups == [] for c in board)
+
+
+def test_removed_pdf_is_deleted(store, corpus, tmp_path):
+    pdfs = tmp_path / "pdfs"
+    shutil.copytree(corpus, pdfs)
+    ingest_all(pdfs, settings.manifest, store, CountingEmbedder(), **quiet)
+    before = store.count()
+    (pdfs / "travel-policy.pdf").unlink()
+    stats = ingest_all(pdfs, settings.manifest, store, CountingEmbedder(), **quiet)
+    assert stats.deleted > 0 and store.count() == before - stats.deleted
+    assert all(c.doc_id != "travel-policy" for c in store.all_chunks())
+
+
+def test_chunks_carry_page_section_hash_and_acl(store, corpus):
+    ingest_all(corpus, settings.manifest, store, CountingEmbedder(), **quiet)
+    c = store.get("hr-handbook-2026#p14#c2")
+    assert c is not None
+    assert c.page == 14 and c.section_path == ["13. Parental leave", "Parental leave by country"]
+    assert "| Germany | 16 weeks |" in c.text and c.content_hash.startswith("sha256:")
+    assert c.allowed_groups == ["all-employees"]

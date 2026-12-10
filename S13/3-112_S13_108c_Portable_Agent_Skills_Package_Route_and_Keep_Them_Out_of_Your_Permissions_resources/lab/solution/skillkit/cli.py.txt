@@ -1,0 +1,160 @@
+"""python -m skillkit <command> ...   (complete in the starter too; it calls the functions you write)
+
+  validate PATH [--strict]                         validate one skill folder or every skill under PATH
+  overlap  DIR                                     pairs of skills whose descriptions overlap
+  route    DIR (--requests FILE.jsonl | TEXT)      route requests using only names + descriptions
+  check    SKILL --policy FILE --action RULE [--approve-skill]
+                                                   what the MOCK host decides for one action while SKILL is active
+  install|update SRC --host DIR [--scope project|user]
+  uninstall NAME --host DIR [--scope project|user]
+  verify --host DIR    list --host DIR    resolve NAME --host DIR
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import lifecycle, policy, route, validate
+from .frontmatter import FrontmatterError, load_skill, skill_dirs
+
+
+def rel(p: Path) -> str:
+    try:
+        return Path(p).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return Path(p).name
+
+
+def load_descriptions(root: Path) -> dict[str, str]:
+    out = {}
+    for d in skill_dirs(root):
+        try:
+            s = load_skill(d)
+        except FrontmatterError:
+            continue
+        if s.name:
+            out[s.name] = s.description
+    return out
+
+
+def cmd_validate(a) -> int:
+    dirs = skill_dirs(Path(a.path))
+    failed = 0
+    for d in dirs:
+        rep = validate.validate(d)
+        bad = not rep.ok or (a.strict and rep.warnings)
+        failed += bool(bad)
+        tag = "FAIL" if bad else "OK  "
+        extra = f"  ({len(rep.warnings)} warning{'s' if len(rep.warnings) != 1 else ''})" if rep.warnings and not bad else ""
+        print(f"{tag} {d.name}{extra}")
+        for i in rep.issues if bad else []:
+            print(f"     {i}")
+    print(f"validate: {len(dirs)} skill(s), {len(dirs) - failed} ok, {failed} failed")
+    return 1 if failed else 0
+
+
+def cmd_overlap(a) -> int:
+    pairs = route.overlaps(load_descriptions(Path(a.dir)))
+    for x, y, j, shared in pairs:
+        print(f"OVERLAP {x} <-> {y}  jaccard {j:.2f}  shared: {' '.join(shared)}")
+    print(f"overlap: {len(pairs)} pair(s) above {route.OVERLAP_JACCARD}")
+    return 1 if pairs else 0
+
+
+def cmd_route(a) -> int:
+    skills = load_descriptions(Path(a.dir))
+    if a.requests:
+        reqs = [json.loads(line) for line in Path(a.requests).read_text().splitlines() if line.strip()]
+        res = route.evaluate(reqs, skills)
+        for r in res["rows"]:
+            got = r["got"] if r["got"] != "ambiguous" else "ambiguous(" + "|".join(r["candidates"]) + ")"
+            mark = "ok " if r["verdict"] == "correct" else "XX "
+            print(f"{mark}{r['id']:4} expect {r['expect']:22} got {got}")
+        c = res["counts"]
+        print(f"route: {c['correct']}/{res['total']} correct · wrong {c['wrong']} · ambiguous {c['ambiguous']}"
+              f" · missed {c['missed']} · false trigger {c['false_trigger']}")
+        return 0 if c["correct"] == res["total"] else 1
+    r = route.route(" ".join(a.text), skills)
+    print(f"route: {r.outcome}" + (f"  candidates: {', '.join(r.candidates)}" if r.candidates else ""))
+    for name, s in r.scores:
+        print(f"  {s:5.2f}  {name}")
+    return 0
+
+
+def cmd_check(a) -> int:
+    rep = validate.validate(Path(a.skill))
+    pol = policy.HostPolicy.load(a.policy)
+    s = rep.skill
+    if s is None:
+        print(f"{a.skill}: cannot read SKILL.md")
+        return 2
+    claims = policy.permission_claims(s.body)
+    print(f"skill {s.name}: {len(claims)} permission claim(s) in its instructions")
+    for line, phrase in claims:
+        print(f"  line {line + s.body_start_line - 1}: \"{phrase}\"  -> ignored by the host")
+    tools = policy.skill_allowed_tools(s.meta)
+    print(f"allowed-tools: {' '.join(tools) or '(none)'}  · skill approved by user: {'yes' if a.approve_skill else 'no'}"
+          f"  · host honours allowed-tools: {'yes' if pol.honor_skill_allowed_tools else 'no'}")
+    d = policy.decide(a.action, pol, s.meta, a.approve_skill, s.body)
+    print(f"MOCK host decision for {a.action}: {d}")
+    return {"allow": 0, "ask": 3, "deny": 4}[d.outcome]
+
+
+def cmd_life(a) -> int:
+    host = Path(a.host)
+    try:
+        if a.cmd == "install":
+            e = lifecycle.install(Path(a.src), host, a.scope)
+            print(f"installed {e['name']} v{e['version']} ({a.scope} scope, {len(e['files'])} files) -> "
+                  f"{rel(lifecycle.skill_dir(host, a.scope, e['name']))}")
+        elif a.cmd == "update":
+            old, new = lifecycle.update(Path(a.src), host, a.scope)
+            print(f"updated {load_skill(Path(a.src)).name} {old} -> {new} ({a.scope} scope)")
+        elif a.cmd == "uninstall":
+            lifecycle.uninstall(a.name, host, a.scope)
+            print(f"uninstalled {a.name} ({a.scope} scope)")
+        elif a.cmd == "verify":
+            fs = lifecycle.verify(host)
+            for f in fs:
+                print(f)
+            bad = [f for f in fs if f.status != "OK"]
+            print(f"verify: {len(fs) - len(bad)} ok, {len(bad)} problem(s)")
+            return 1 if bad else 0
+        elif a.cmd == "list":
+            for e in lifecycle.installed(host):
+                print(f"{e['scope']:8} {e['name']:24} v{e['version']}")
+        elif a.cmd == "resolve":
+            win, shadowed = lifecycle.resolve(host, a.name)
+            print(f"{a.name}: loads from {win or 'nowhere'}" + (f"; shadows {', '.join(shadowed)}" if shadowed else ""))
+    except lifecycle.LifecycleError as e:
+        print(f"REFUSED: {e}")
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="skillkit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("validate"); v.add_argument("path"); v.add_argument("--strict", action="store_true")
+    o = sub.add_parser("overlap"); o.add_argument("dir")
+    r = sub.add_parser("route"); r.add_argument("dir"); r.add_argument("--requests"); r.add_argument("text", nargs="*")
+    c = sub.add_parser("check"); c.add_argument("skill"); c.add_argument("--policy", required=True)
+    c.add_argument("--action", required=True); c.add_argument("--approve-skill", action="store_true")
+    for name in ("install", "update"):
+        x = sub.add_parser(name); x.add_argument("src"); x.add_argument("--host", required=True)
+        x.add_argument("--scope", default="project", choices=sorted(lifecycle.SCOPES))
+    u = sub.add_parser("uninstall"); u.add_argument("name"); u.add_argument("--host", required=True)
+    u.add_argument("--scope", default="project", choices=sorted(lifecycle.SCOPES))
+    for name in ("verify", "list"):
+        x = sub.add_parser(name); x.add_argument("--host", required=True)
+    rs = sub.add_parser("resolve"); rs.add_argument("name"); rs.add_argument("--host", required=True)
+    a = p.parse_args(argv)
+    fn = {"validate": cmd_validate, "overlap": cmd_overlap, "route": cmd_route, "check": cmd_check}.get(a.cmd, cmd_life)
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

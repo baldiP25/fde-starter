@@ -1,0 +1,50 @@
+"""route(text) -> (label, probability), from models/router.pt.
+
+    python -m acme_router.predict "How many weeks of parental leave in Germany?"
+
+Section 11's router pattern calls route() (and compares it with an LLM-based router).
+"""
+import sys
+from functools import lru_cache
+
+import torch
+
+from acme_router.features import featurize
+from acme_router.model import RouterMLP
+
+MODEL_PATH = "models/router.pt"
+
+
+def model_kwargs(config: dict) -> dict:
+    return {k: config[k] for k in ("activation", "depth", "dropout", "norm")}
+
+
+@lru_cache(maxsize=4)
+def load(path: str = MODEL_PATH):
+    ck = torch.load(path, map_location="cpu", weights_only=True)  # tensors and plain values only
+    model = RouterMLP(**model_kwargs(ck["config"]))
+    model.load_state_dict(ck["model"])
+    model.eval()
+    return model, ck["keep"], ck["labels"]
+
+
+def route_many(texts: list[str], path: str = MODEL_PATH) -> list[tuple[str, float]]:
+    model, keep, labels = load(path)
+    with torch.no_grad():
+        probs = model(featurize(texts) * keep).softmax(dim=1)
+    p, i = probs.max(dim=1)
+    return [(labels[k], float(v)) for k, v in zip(i.tolist(), p.tolist())]
+
+
+def route(text: str, path: str = MODEL_PATH) -> tuple[str, float]:
+    return route_many([text], path)[0]
+
+
+def main(argv=None) -> None:
+    texts = argv if argv else [line.strip() for line in sys.stdin if line.strip()]
+    for text, (label, p) in zip(texts, route_many(texts)):
+        print(f"{label:16} {p:.3f}  {text}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

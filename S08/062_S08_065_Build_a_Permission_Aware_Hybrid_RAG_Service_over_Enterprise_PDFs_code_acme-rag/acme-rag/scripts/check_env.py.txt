@@ -1,0 +1,31 @@
+"""Check .env without ever printing the key: masked key, model ping, embedding size."""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app import nvidia  # noqa: E402
+from app.config import settings  # noqa: E402
+
+
+def mask(key: str) -> str:
+    return f"{key[:6]}****…**** ({len(key)} chars)" if len(key) > 12 else "(not set)"
+
+
+if __name__ == "__main__":
+    key = settings.nvidia_api_key
+    print(f"NVIDIA_API_KEY : {mask(key)}")
+    print(f"JWT_SECRET     : {'set (' + str(len(settings.jwt_secret)) + ' chars)' if settings.jwt_secret else '(not set)'}")
+    if not key.startswith("nvapi-"):
+        sys.exit("NVIDIA_API_KEY missing: copy .env.example to .env and paste your key")
+    t0 = time.time()
+    reply = nvidia.chat([{"role": "user", "content": "Reply with the single word: pong"}], max_tokens=200)
+    print(f"chat   {settings.chat_model:<40} -> {reply!r} ({time.time() - t0:.1f} s)")
+    t0 = time.time()
+    dim = len(nvidia.embed(["hello"], "query")[0])
+    print(f"embed  {settings.embed_model:<40} -> {dim} dims ({time.time() - t0:.1f} s)")
+    print("OK")

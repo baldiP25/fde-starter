@@ -1,0 +1,6 @@
+# Matching rules (synthetic)
+
+1. Same supplier id and same PO number.
+2. Amount within 0.01 of the PO amount (same currency, EUR).
+3. A second invoice with the same supplier, PO and amount is a duplicate.
+4. An invoice with no bank payment after 30 days is "missing payment".

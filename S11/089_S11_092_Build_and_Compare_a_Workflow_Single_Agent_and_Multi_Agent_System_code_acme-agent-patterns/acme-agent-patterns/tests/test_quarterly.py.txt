@@ -1,0 +1,58 @@
+"""Offline tests for graphs/quarterly.py: a fake model, real LangGraph. No API key needed."""
+import re
+
+import pytest
+
+from acme_agents.graphs import quarterly as q
+
+
+def fake_chat(who, system, user):
+    if who == "synthesise":
+        ids = sorted(set(re.findall(r"INC-\d{4}-\d{4}", user)))
+        return f"Theme: everything broke [{ids[0]}]", "stop"
+    return f"{who}: something happened, it was fixed.", "stop"
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(q, "chat", fake_chat)
+
+
+def rows(n):
+    return [{"id": f"INC-2026-{i:04d}", "service": "payments-service", "opened": "2026-07-01",
+             "severity": "SEV3", "title": f"incident {i}"} for i in range(1, n + 1)]
+
+
+def run(monkeypatch, n, missing=()):
+    monkeypatch.setattr(q, "find_rows", lambda **_: rows(n))
+
+    def load(i):
+        if i in missing:
+            raise LookupError(f"no post-mortem for {i}")
+        return f"post-mortem of {i}"
+    monkeypatch.setattr(q, "load_postmortem", load)
+    return q.build().invoke({"scope": {"service": None, "quarter": None}})
+
+
+def test_zero_incidents_skips_the_map(monkeypatch):
+    out = run(monkeypatch, 0)
+    assert out.get("summaries", []) == []
+    assert out["report"].startswith("Summarised 0 of 0")
+
+
+def test_one_incident(monkeypatch):
+    out = run(monkeypatch, 1)
+    assert [s["id"] for s in out["summaries"]] == ["INC-2026-0001"]
+
+
+def test_cap_25_runs_20_and_reports_5(monkeypatch):
+    out = run(monkeypatch, 25)
+    assert len(out["summaries"]) == q.MAX_FANOUT == 20
+    assert out["over_cap"] == [f"INC-2026-{i:04d}" for i in range(21, 26)]
+    assert "Over the fan-out cap of 20" in out["report"]
+
+
+def test_one_bad_branch_does_not_kill_the_run(monkeypatch):
+    out = run(monkeypatch, 5, missing={"INC-2026-0003"})
+    assert sum(s["ok"] for s in out["summaries"]) == 4
+    assert "NOT summarised: INC-2026-0003 (no post-mortem for INC-2026-0003)" in out["report"]

@@ -1,0 +1,96 @@
+"""Read a skill folder: YAML frontmatter + Markdown body of SKILL.md, and the files around it.
+
+This module is complete in the starter too: you build on it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+TEXT_SUFFIXES = {".md", ".txt", ".py", ".sh", ".js", ".json", ".yaml", ".yml", ".toml", ".csv", ".cfg", ".ini"}
+
+
+class FrontmatterError(ValueError):
+    """SKILL.md is missing, or its frontmatter block is absent or not a YAML mapping."""
+
+
+@dataclass
+class Skill:
+    path: Path                      # the skill folder
+    meta: dict                      # parsed frontmatter (may be missing fields)
+    body: str                       # Markdown after the frontmatter
+    body_start_line: int = 1        # 1-based line number in SKILL.md where the body starts
+    files: list[str] = field(default_factory=list)   # every file, relative POSIX paths, sorted
+
+    @property
+    def dir_name(self) -> str:
+        return self.path.name
+
+    @property
+    def name(self) -> str:
+        v = self.meta.get("name")
+        return v if isinstance(v, str) else ""
+
+    @property
+    def description(self) -> str:
+        v = self.meta.get("description")
+        return v if isinstance(v, str) else ""
+
+    @property
+    def version(self) -> str:
+        md = self.meta.get("metadata")
+        v = md.get("version") if isinstance(md, dict) else None
+        return v if isinstance(v, str) else ""
+
+    def text_files(self) -> dict[str, str]:
+        """relative path -> text, for files that look like text (used by the secret / path scans)."""
+        out = {}
+        for rel in self.files:
+            p = self.path / rel
+            if p.suffix.lower() in TEXT_SUFFIXES:
+                out[rel] = p.read_text(encoding="utf-8", errors="replace")
+        return out
+
+
+def split_frontmatter(text: str) -> tuple[dict, str, int]:
+    """'---\\n<yaml>\\n---\\n<body>' -> (mapping, body, body_start_line). Raises FrontmatterError."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        raise FrontmatterError("SKILL.md must start with a '---' frontmatter block")
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            raw = "".join(lines[1:i])
+            try:
+                data = yaml.safe_load(raw) if raw.strip() else {}
+            except yaml.YAMLError as e:
+                raise FrontmatterError(f"frontmatter is not valid YAML: {e}") from e
+            if not isinstance(data, dict):
+                raise FrontmatterError("frontmatter must be a YAML mapping (key: value lines)")
+            return data, "".join(lines[i + 1:]), i + 2
+    raise FrontmatterError("frontmatter block is not closed with '---'")
+
+
+def list_files(folder: Path) -> list[str]:
+    skip = {"__pycache__", ".DS_Store", ".git"}
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")
+                  if p.is_file() and not any(part in skip for part in p.relative_to(folder).parts))
+
+
+def load_skill(folder: Path | str) -> Skill:
+    folder = Path(folder)
+    md = folder / "SKILL.md"
+    if not md.is_file():
+        raise FrontmatterError(f"{folder.name}: no SKILL.md")
+    meta, body, start = split_frontmatter(md.read_text(encoding="utf-8"))
+    return Skill(path=folder, meta=meta, body=body, body_start_line=start, files=list_files(folder))
+
+
+def skill_dirs(root: Path | str) -> list[Path]:
+    """Folders directly under root that contain a SKILL.md (sorted by name), or [root] if root is itself a skill."""
+    root = Path(root)
+    if (root / "SKILL.md").is_file():
+        return [root]
+    return sorted(p for p in root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())

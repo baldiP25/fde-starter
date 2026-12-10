@@ -1,0 +1,182 @@
+"""Synthetic Acme router messages: python data/make_tickets.py  ->  data/tickets.csv
+
+Each row: text, label, template_id, created_at, assigned_team.
+Rows from one template are near-duplicates (same sentence frame, different slot fills
+and small surface changes), so splits must keep a template on one side (group split).
+Some templates only start appearing in September (drift, for the time split).
+assigned_team is the team that finally handled the ticket: it encodes the label
+(target leakage) and is never used as a feature.
+Deterministic: the same seed always writes the same file. Acme is fictional.
+"""
+import csv
+import datetime as dt
+import random
+
+SLOTS = {
+    "country": ["Germany", "France", "India", "Spain", "the UK", "Poland", "Japan", "Brazil"],
+    "city": ["Berlin", "Munich", "Paris", "Pune", "Madrid", "London", "Warsaw", "Tokyo"],
+    "leave": ["parental leave", "sick leave", "annual leave", "bereavement leave", "unpaid leave"],
+    "benefit": ["health insurance", "pension plan", "gym allowance", "childcare voucher", "meal card"],
+    "hrdoc": ["payslip", "employment letter", "tax form", "contract", "visa letter"],
+    "device": ["laptop", "monitor", "docking station", "headset", "keyboard", "phone"],
+    "app": ["VPN", "Outlook", "Slack", "Zoom", "Jira", "the wiki", "Okta"],
+    "itverb": ["keeps crashing", "drops every morning", "won't start", "is very slow", "logs me out"],
+    "code": ["E-4012", "E-4013", "E-4020", "E-4031", "E-4050", "E-4107"],
+    "pay": ["checkout", "card payments", "refunds", "the payment gateway", "settlement", "payouts"],
+    "payverb": ["spiking", "failing", "timing out", "erroring", "down", "throwing 500s"],
+    "region": ["EMEA", "APAC", "North America", "LATAM", "DACH"],
+    "metric": ["operating margin", "gross margin", "revenue", "opex", "EBITDA", "cash flow"],
+    "q": ["Q1", "Q2", "Q3", "Q4", "H1", "FY25"],
+    "fin": ["budget", "forecast", "invoice", "purchase order", "expense report", "accrual"],
+}
+
+# (template, first_month) — first_month > 1 means the template only appears from that month.
+TEMPLATES = {
+    "hr": [
+        ("How many weeks of {leave} do I get in {country}?", 1),
+        ("what is the {leave} policy for staff in {country}", 1),
+        ("Can I carry over unused {leave} to next year?", 1),
+        ("I need a copy of my {hrdoc} for my bank", 1),
+        ("Where do I download my {hrdoc}?", 1),
+        ("How do I enrol my partner in the {benefit}?", 1),
+        ("Is the {benefit} available to part-time staff in {city}?", 1),
+        ("My manager approved my {leave} but it is not showing in Workday", 1),
+        ("Who do I talk to about relocating from {city} to {country}?", 1),
+        ("When is the open enrolment window for the {benefit}?", 1),
+        ("I am going on {leave} next month, what do I need to submit?", 1),
+        ("Does Acme top up statutory {leave} pay in {country}?", 1),
+        ("Need to update my home address and bank details for payroll", 1),
+        ("How do I report a concern about my team lead confidentially?", 1),
+        ("What is the notice period in my {contract_word} in {country}?", 1),
+        ("Can I work remotely from {country} for a month?", 1),
+        ("Is there an allowance for working from home in {city}?", 1),
+        ("My {hrdoc} shows the wrong job title", 1),
+        ("How many public holidays do we get in {country} this year?", 1),
+        ("Please erase my personal data, I am leaving Acme", 1),
+        ("New hire in {city} starting Monday, who sends the onboarding pack?", 1),
+        ("Does the new hybrid work policy mean three office days for me?", 9),
+        ("When will the 2027 salary bands be published?", 9),
+        ("Where is the new self-assessment form for the review cycle?", 9),
+    ],
+    "it": [
+        ("{app} {itverb}", 1),
+        ("My {device} {itverb_dev}", 1),
+        ("Can I get a second {device} for home?", 1),
+        ("{app} {itverb} since the update", 1),
+        ("I forgot my password and {app} is locked", 1),
+        ("How do I install {app} on a new {device}?", 1),
+        ("Request admin rights on my {device}", 1),
+        ("The office wifi in {city} {itverb}", 1),
+        ("Printer on floor 3 in {city} is jammed again", 1),
+        ("My {device} was stolen in {city}, what do I do?", 1),
+        ("Need access to the shared drive for my team", 1),
+        ("{app} shows a certificate error on my {device}", 1),
+        ("Can you reset two-factor for {app}?", 1),
+        ("Meeting room screen in {city} won't connect to my {device}", 1),
+        ("Is there a licence available for {app}?", 1),
+        ("My email signature disappeared in Outlook", 1),
+        ("Disk is full on my laptop", 1),
+        ("{app} asks me to sign in again every hour", 1),
+        ("How do I set up the VPN on my phone?", 1),
+        ("Ordered a {device} two weeks ago, any update?", 1),
+        ("Passkey enrolment fails on the new sign-in page", 9),
+        ("The new Copilot add-in makes Excel freeze", 9),
+        ("After the macOS 27 upgrade my files are missing", 9),
+    ],
+    "payments-oncall": [
+        ("{code} {payverb} on {pay} again", 1),
+        ("Seeing lots of {code} on {pay} in {region}", 1),
+        ("{pay} {payverb} for {region} customers", 1),
+        ("Alert: {code} rate above threshold on {pay}", 1),
+        ("Is anyone looking at {code}? {pay} is {payverb}", 1),
+        ("Customers report double charges on {pay}", 1),
+        ("PSP latency is high, {pay} {payverb}", 1),
+        ("Pager fired for {pay} in {region}", 1),
+        ("{code} after the last deploy, rollback?", 1),
+        ("Card declines jumped on {pay} in the last 10 minutes", 1),
+        ("Webhook retries piling up for {pay}", 1),
+        ("3-D Secure challenge {payverb} for {region} cards", 1),
+        ("Incident: {pay} {payverb}, need the on-call engineer", 1),
+        ("Apple Pay sheet hangs on the v2 checkout API", 9),
+        ("Wallet tokens rejected after the SDK upgrade", 9),
+    ],
+    "finance": [
+        ("What was the {q} {metric} by region?", 1),
+        ("Can you share {q} {metric} for {region}?", 1),
+        ("How do I submit an {fin}?", 1),
+        ("My {fin} was rejected, who approves it?", 1),
+        ("When is the {q} close deadline?", 1),
+        ("Need the {fin} template for {region}", 1),
+        ("Is travel to {city} within the {fin} policy?", 1),
+        ("Who owns the {fin} for the {region} cost centre?", 1),
+        ("Variance between {fin} and actuals for {q}", 1),
+        ("How is {metric} calculated in the board pack?", 1),
+        ("Reimbursement for my {city} trip has not arrived", 1),
+        ("Please send the vendor payment run schedule", 1),
+        ("Which cost centre should I charge the {device} to?", 1),
+        ("Can I see the {q} {metric} versus plan?", 1),
+        ("Capex request for new {device}s in {city}", 1),
+        ("How do I code a supplier bill in the new Coupa flow?", 9),
+        ("Are FY27 planning submissions open yet?", 9),
+    ],
+}
+EXTRA = {"contract_word": ["contract", "offer letter"],
+         "itverb_dev": ["won't charge", "overheats", "has a cracked screen", "keeps restarting", "is very slow"]}
+
+COUNTS = {"hr": 1300, "it": 1250, "finance": 950, "payments-oncall": 500}
+OPENERS = ["", "", "", "Hi, ", "Hello team, ", "Quick one: ", "Hey - ", "Urgent: "]
+CLOSERS = ["", "", "", " Thanks!", " thx", " Please help.", " Any idea?", " Cheers"]
+
+
+def fill(tpl, rng):
+    out = tpl
+    for k, vals in {**SLOTS, **EXTRA}.items():
+        while "{" + k + "}" in out:
+            out = out.replace("{" + k + "}", rng.choice(vals), 1)
+    return out
+
+
+def paraphrase(text, rng):
+    t = rng.choice(OPENERS) + text + rng.choice(CLOSERS)
+    r = rng.random()
+    if r < 0.2:
+        t = t.lower()
+    elif r < 0.25:
+        t = t.upper()
+    if rng.random() < 0.3:
+        t = t.rstrip("?.!") + ("??" if rng.random() < 0.5 else "")
+    return t
+
+
+def main(path="data/tickets.csv", seed=0):
+    rng = random.Random(seed)
+    rows = []
+    start = dt.date(2026, 1, 1)
+    for label, n in COUNTS.items():
+        tpls = TEMPLATES[label]
+        old = [j for j, (_, m) in enumerate(tpls) if m == 1]
+        new = [j for j, (_, m) in enumerate(tpls) if m > 1]
+        for i in range(n):
+            day = start + dt.timedelta(days=rng.randrange(273))  # 1 Jan .. 30 Sep 2026
+            j = rng.choice(new if day.month == 9 and rng.random() < 0.5 else old)
+            tpl = tpls[j][0]
+            text = paraphrase(fill(tpl, rng), rng)
+            team = label if rng.random() < 0.97 else rng.choice(list(COUNTS))
+            rows.append({"text": text, "label": label, "template_id": f"{label}-{j:02d}",
+                         "created_at": day.isoformat(), "assigned_team": team})
+    rng.shuffle(rows)
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    return rows
+
+
+if __name__ == "__main__":
+    from collections import Counter
+
+    rows = main()
+    counts = Counter(r["label"] for r in rows)
+    print(f"wrote data/tickets.csv: {len(rows):,} messages, {len({r['template_id'] for r in rows})} templates")
+    for label in COUNTS:
+        print(f"  {label:16}{counts[label]:6,}  ({counts[label] / len(rows):.1%})")

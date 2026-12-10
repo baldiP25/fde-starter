@@ -1,0 +1,91 @@
+"""Part 4 - shadow comparison and the canary decision (TODO 12-13)."""
+
+import pytest
+from conftest import mod
+
+shadow = mod("shadow")
+canary = mod("canary")
+A = canary.ArmStats
+CFG = canary.CanaryConfig(alpha=0.001, min_sample=150, guard_min_n=20, max_amplification=1.5, burn_bad_rate=0.03,
+                          min_bad_events=5)
+
+
+def pair(i, served="v1", ok=True, cc=True, kind="ok", sc=True, lat=1.0, slat=1.2, cost=0.001):
+    return shadow.Pair(i, served, ok, cc, lat, kind, sc, slat, cost)
+
+
+def test_shadow_summary_counts_quality_latency_and_cost():
+    pairs = [pair(i, cc=(i % 10 != 0), sc=(i % 5 != 0), lat=1.0 + i / 100, slat=2.0 + i / 100) for i in range(100)]
+    pairs.append(pair(100, kind="timeout", sc=None, slat=5.0))
+    r = shadow.compare(pairs, "v2")
+    assert r.pairs == 101 and r.user_impact == 0 and r.judged == 100
+    assert r.control_correct_rate == pytest.approx(0.90) and r.shadow_correct_rate == pytest.approx(0.80)
+    assert r.agreement == pytest.approx(0.90)
+    assert r.shadow_ok_rate == pytest.approx(100 / 101)
+    assert r.shadow_p95_s == pytest.approx(2.95) and r.control_p95_s == pytest.approx(1.94)
+    assert r.shadow_cost_eur == pytest.approx(0.101)
+
+
+def test_shadow_flags_user_impact_when_a_candidate_answer_reached_a_user():
+    r = shadow.compare([pair(1), pair(2, served="v2")], "v2")
+    assert r.user_impact == 1
+
+
+def test_shadow_summary_of_nothing_is_zeros_not_a_crash():
+    r = shadow.compare([], "v2")
+    assert r.pairs == 0 and r.agreement == 0.0 and r.shadow_p95_s == 0.0
+
+
+def test_wait_until_the_guard_minimum():
+    v = canary.decide(A(1000, 1, 1000), A(19, 19, 76), CFG)
+    assert v.action == "wait" and v.rule == "min_sample"
+
+
+def test_amplification_guard_halts_a_retry_storm_even_when_answers_look_fine():
+    v = canary.decide(A(1000, 1, 1000), A(40, 0, 100), CFG)       # 2.5 attempts per request, nothing "bad" yet
+    assert v.action == "halt" and v.rule == "amplification"
+
+
+@pytest.mark.parametrize("attempts,halts", [(30, False), (31, True)])
+def test_amplification_boundary(attempts, halts):
+    v = canary.decide(A(1000, 1, 1000), A(20, 0, attempts), CFG)   # 1.50x vs 1.55x
+    assert (v.action == "halt") == halts
+
+
+def test_burn_guard_halts_on_a_sure_disaster_with_a_small_sample():
+    v = canary.decide(A(1000, 2, 1000), A(25, 10, 26), CFG)
+    assert v.action == "halt" and v.rule == "burn"
+
+
+def test_burn_guard_needs_the_lower_bound_not_the_point_estimate():
+    # 1 bad in 20 is a 5 % point estimate, but the 95 % lower bound is ~0.9 %: not sure enough to halt
+    v = canary.decide(A(1000, 2, 1000), A(20, 1, 20), CFG)
+    assert v.action == "wait"
+
+
+def test_guards_use_the_recent_window_when_given():
+    long = A(400, 6, 410)          # diluted by healthy history: 1.5 % bad, 1.03x
+    recent = A(40, 20, 90)         # the last minute: on fire
+    v = canary.decide(A(4000, 8, 4000), long, CFG, recent=recent)
+    assert v.action == "halt" and v.rule in ("amplification", "burn")
+
+
+def test_statistical_comparison_waits_for_min_sample():
+    v = canary.decide(A(3000, 6, 3000), A(149, 4, 149), CFG)
+    assert v.action == "wait" and v.rule == "min_sample"
+
+
+@pytest.mark.parametrize("bad,halts", [(4, False), (5, True)])
+def test_min_bad_events_boundary(bad, halts):
+    v = canary.decide(A(30000, 30, 30000), A(300, bad, 300), CFG)   # control 0.1 %; canary 1.3 % / 1.7 %
+    assert (v.action == "halt" and v.rule == "worse_than_control") == halts
+
+
+def test_healthy_canary_is_ok():
+    v = canary.decide(A(3000, 6, 3010), A(160, 0, 161), CFG)
+    assert v.action == "ok"
+
+
+def test_a_canary_better_than_control_is_ok():
+    v = canary.decide(A(3000, 30, 3000), A(800, 2, 800), CFG)
+    assert v.action == "ok"

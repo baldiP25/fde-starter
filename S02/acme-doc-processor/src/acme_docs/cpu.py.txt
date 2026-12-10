@@ -1,0 +1,106 @@
+"""CPU-bound work: hash, UTF-8-check and extract statistics from a whole file.
+
+This runs in WORKER PROCESSES (ProcessPoolExecutor), so:
+  * it is a top-level function (picklable by reference),
+  * its arguments and result are small (a path in, a Document with at most MAX_TEXT_CHARS
+    characters out): we never ship the 5 MB file across the process boundary,
+  * it holds the GIL while it parses lines, which is exactly why threads don't speed it up.
+
+Files are streamed in 1 MB chunks; only the first MAX_TEXT_CHARS characters are kept.
+Non-UTF-8 text is quarantined with a hint, never guessed: a wrong guess silently corrupts
+names like "Müller".
+"""
+
+from __future__ import annotations
+
+import codecs
+import hashlib
+import re
+import stat
+from collections import Counter
+from pathlib import Path
+
+from acme_docs.errors import DocumentDecodeError, EmptyDocumentError, UnreadableDocumentError
+from acme_docs.models import Department, Document
+
+CHUNK = 1 << 20              # 1 MB
+MAX_TEXT_CHARS = 12_000      # what we keep (and later send to the LLM) per document
+BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
+CODE = re.compile(r"\bE-\d{4}\b")
+LEVELS = frozenset({"DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL"})
+
+
+def _decoder_for(first: bytes) -> codecs.IncrementalDecoder:
+    """An incremental decoder chosen by the BOM (these codecs consume it); UTF-8 by default."""
+    for bom, enc in BOMS:
+        if first.startswith(bom):
+            return codecs.getincrementaldecoder(enc)()
+    return codecs.getincrementaldecoder("utf-8")()
+
+
+class _Stats:
+    """Line-by-line statistics over the whole file (pure Python: this is the CPU-bound part)."""
+
+    def __init__(self) -> None:
+        self.lines = self.words = 0
+        self.levels: Counter[str] = Counter()
+        self.codes: Counter[str] = Counter()
+        self._rest = ""
+
+    def feed(self, text: str, final: bool = False) -> None:
+        text = self._rest + text
+        lines = text.split("\n")
+        self._rest = "" if final else lines.pop()
+        for line in lines:
+            if not line:
+                continue
+            self.lines += 1
+            parts = line.split()
+            self.words += len(parts)
+            if len(parts) > 1 and parts[1] in LEVELS:
+                self.levels[parts[1]] += 1
+            if "E-" in line:
+                self.codes.update(CODE.findall(line))
+
+    def as_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {"lines": self.lines, "words": self.words}
+        if self.levels:
+            out["levels"] = dict(self.levels.most_common())
+        if self.codes:
+            out["codes"] = dict(self.codes.most_common(5))
+        return out
+
+
+def hash_and_extract(root: Path, path: Path, department: Department, max_chars: int = MAX_TEXT_CHARS) -> Document:
+    """Stream one file into a Document, or raise a DocumentError that says why not."""
+    doc_id = path.relative_to(root).as_posix()
+    try:
+        fh = path.open("rb")
+    except PermissionError as err:
+        raise UnreadableDocumentError(doc_id, f"mode {stat.S_IMODE(path.lstat().st_mode):03o}") from err
+    with fh:
+        chunk = fh.read(CHUNK)
+        if not chunk:
+            raise EmptyDocumentError(doc_id, "0 bytes")
+        dec = _decoder_for(chunk)
+        sha, size, head, kept, stats = hashlib.sha256(), 0, [], 0, _Stats()
+        while chunk:
+            sha.update(chunk)
+            try:
+                text = dec.decode(chunk)
+            except UnicodeDecodeError as err:
+                bad = err.object[err.start]
+                hint = "; looks like Latin-1/cp1252" if 0x80 <= bad <= 0xFF else ""
+                raise DocumentDecodeError(doc_id, f"byte 0x{bad:02x} at offset {size + err.start}{hint}") from err
+            if kept < max_chars:
+                head.append(text[: max_chars - kept])
+                kept += len(head[-1])
+            stats.feed(text)
+            size += len(chunk)
+            chunk = fh.read(CHUNK)
+        try:
+            stats.feed(dec.decode(b"", final=True), final=True)
+        except UnicodeDecodeError as err:
+            raise DocumentDecodeError(doc_id, "truncated multi-byte character at end of file") from err
+    return Document(id=doc_id, path=path, department=department, text="".join(head).lstrip("﻿"),
+                    sha256=sha.hexdigest(), size=size, stats=stats.as_dict())

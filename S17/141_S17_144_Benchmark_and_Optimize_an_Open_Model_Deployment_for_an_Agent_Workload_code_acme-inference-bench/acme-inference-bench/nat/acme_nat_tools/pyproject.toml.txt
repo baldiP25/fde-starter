@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "acme-nat-tools"
+version = "0.1.0"
+description = "Two fictional Acme tools registered as NeMo Agent Toolkit functions (course demo)"
+requires-python = ">=3.11,<3.14"
+dependencies = ["nvidia-nat==1.9.0"]
+
+[project.entry-points."nat.components"]
+acme_nat_tools = "acme_nat_tools.register"
+
+[tool.setuptools.packages.find]
+where = ["src"]

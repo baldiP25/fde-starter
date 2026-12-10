@@ -1,0 +1,43 @@
+# acme-assistant-api. Windows without make: .\tasks.ps1 <target> (see README.md).
+PYTHON ?= python3.12
+PY := $(if $(wildcard .venv/bin/python),.venv/bin/python,$(PYTHON))
+PORT ?= 8000
+
+.PHONY: help setup db dev serve smoke test test-live cov lint clean
+
+help:
+	@echo "make setup | db | dev | serve | smoke | test | test-live | cov | lint | clean"
+
+setup:                 ## virtual environment + pinned requirements
+	$(PYTHON) -m venv .venv
+	.venv/bin/pip install -r requirements.txt
+
+db:                    ## migrations (alembic upgrade head) + Section 2's records (idempotent)
+	$(PY) -m alembic upgrade head
+	$(PY) -m app.seed
+
+dev: db                ## auto-reload while you edit
+	$(PY) -m fastapi dev app/main.py --port $(PORT)
+
+serve: db              ## run the API (no reload)
+	$(PY) -m uvicorn app.main:app --port $(PORT)
+
+smoke:                 ## requests against the running server (make serve in another terminal)
+	BASE=http://localhost:$(PORT) bash scripts/smoke.sh
+
+test:                  ## the offline suite: fakes and mock transports, no key, no network
+	$(PY) -m pytest -q
+
+test-live:             ## ONE real call to the NVIDIA API (needs NVIDIA_API_KEY in .env)
+	$(PY) -m pytest -m live -q -s
+
+cov:                   ## coverage: files with gaps on screen, the full table in docs/coverage.txt
+	$(PY) -m pytest -q --cov=app --cov-report=term-missing:skip-covered
+	$(PY) -m coverage report -m > docs/coverage.txt
+
+lint:
+	$(PY) -m ruff check app tests scripts migrations
+
+clean:                 ## caches and the dev database (not the venv)
+	rm -rf .pytest_cache .ruff_cache .coverage htmlcov acme.db
+	find . -name __pycache__ -prune -not -path "./.venv/*" -exec rm -rf {} +

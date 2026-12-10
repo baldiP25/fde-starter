@@ -1,0 +1,62 @@
+"""Shared fixtures: a temporary dev key pair and a helper that starts the MCP server over HTTP
+on a free localhost port (no network beyond 127.0.0.1, no API key)."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import dev_tokens  # noqa: E402
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="session")
+def keydir(tmp_path_factory) -> Path:
+    d = tmp_path_factory.mktemp("devkeys")
+    dev_tokens.keys(d)
+    return d
+
+
+@contextmanager
+def mcp_server(keydir: Path, variant: str = "clean", extra_env: dict | None = None):
+    port = free_port()
+    env = {**os.environ, "ACME_MCP_PORT": str(port), "ACME_JWT_PUBLIC_KEY": str(keydir / "dev_public.pem"),
+           "ACME_TOOLS_VARIANT": variant, "PYTHONUNBUFFERED": "1", **(extra_env or {})}
+    p = subprocess.Popen([sys.executable, "-m", "server.acme_mcp", "--http"], cwd=ROOT, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f"http://127.0.0.1:{port}/mcp"
+    try:
+        for _ in range(300):
+            try:
+                httpx.get(f"http://127.0.0.1:{port}/.well-known/oauth-protected-resource/mcp", timeout=1)
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("MCP server did not start")
+        yield url
+    finally:
+        p.terminate()
+        p.wait(5)
+
+
+@pytest.fixture(scope="module")
+def mcp_url(keydir):
+    with mcp_server(keydir) as url:
+        yield url

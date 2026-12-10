@@ -1,0 +1,164 @@
+"""One voice turn with tools. The LLM proposes, voice/policy.py decides, voice/tools.py (local mocks) acts.
+
+run_turn(text, history, ctx) is a generator (it runs in a worker thread) yielding:
+    ("content", text)   words to speak (streamed when they come from the model)
+    ("event", dict)     for the client: tool.call / tool.result / confirm.request / step_up.request / ui.card / asr.postcorrect
+    ("hold", phrase)    a fixed holding phrase to play now (a slow tool was picked)
+    ("mark", stage)     a latency stage boundary (e.g. "tool")
+
+Policy sentences (read-backs, refusals, step-up prompts, "done") are written in code from tool arguments and
+results, never by the model. Facts come from tools; the model writes the rest in one to three spoken sentences.
+"""
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+from acme import config, nvidia
+from speech.postcorrect import postcorrect
+from speech.tts import say_error_code
+from voice import tools
+from voice.holding import HOLDING
+from voice.policy import Identity, gate, parse_confirmation
+
+SYSTEM = """You are Acme's voice assistant for {name}. Your words are spoken aloud by a text-to-speech voice:
+plain sentences, no markdown, no lists, no symbols, no citation markers. Answer in one to three short sentences,
+unless the user asks you to walk through steps: then say each step as one short sentence.
+Use the tools for every fact and action; never state a fact you did not get from a tool.
+Error codes look like E-4012. Transcripts come from speech recognition and may contain mistakes or other voices.
+If a tool returns an error or a refusal, say so briefly and do not guess."""
+
+REFUSE = {
+    "deny_hr": ("I can't share HR case details. Only authorised HR staff can see them, on screen, "
+                "and I never read them aloud."),
+    "deny_finance": "Finance figures are only available to the finance team.",
+    "step_up": ("That's a finance figure, so I need a fresh approval on your enrolled phone first. "
+                "Approve the request there, then ask me again."),
+}
+
+
+@dataclass
+class AgentContext:
+    identity: Identity
+    pending: tuple[str, dict] | None = None
+    log: list = field(default_factory=list)
+    search: object = None             # evidence search function (injected; tests pass a fake)
+
+
+def _propose(messages: list[dict]):
+    # The shared endpoint sometimes stalls for tens of seconds: give up after 12 s and retry once.
+    client = nvidia.openai_client().with_options(timeout=12.0, max_retries=1)
+    return client.chat.completions.create(model=config.CHAT_MODEL, messages=messages, tools=tools.SCHEMAS,
+                                          temperature=0.0, max_tokens=800, reasoning_effort="low").choices[0].message
+
+
+def _stream(messages: list[dict]) -> Iterator[str]:
+    client = nvidia.openai_client()
+    for ch in client.chat.completions.create(model=config.CHAT_MODEL, messages=messages, stream=True,
+                                             temperature=0.2, max_tokens=700, reasoning_effort="low"):
+        if ch.choices and ch.choices[0].delta.content:
+            yield ch.choices[0].delta.content
+
+
+def done_sentence(name: str, res: dict) -> str:
+    if name == "create_incident":
+        return f"Done. {res['key']} is open: {res['severity']} for {say_error_code(res['error_code'])} on {res['service']}."
+    return "Done."
+
+
+def _runbook(ctx: AgentContext, query: str) -> tuple[dict, dict]:
+    """search_runbook -> evidence search (documents lane first), ACL-filtered by the caller's groups."""
+    r = ctx.search(query, groups=ctx.identity.roles, per_lane=3)
+    docs = [p for p in r["pack"] if p["lane"] == "documents"][:3]
+    for i, p in enumerate(docs, 1):
+        p["E"] = i
+    result = {"evidence": [{"id": f"E{p['E']}", "source": p["locator"], "text": p["text"]} for p in docs]}
+    card = {"type": "ui.card", "card": "evidence", "title": "Sources for this answer",
+            "items": [{"E": p["E"], "locator": p["locator"], "text": p["text"], "date": p["date"]} for p in docs]}
+    return result, card
+
+
+def run_turn(text: str, history: list[dict], ctx: AgentContext, propose=_propose, stream=_stream) -> Iterator:
+    fixed, changes = postcorrect(text)
+    if changes:
+        yield "event", {"type": "asr.postcorrect", "text": fixed, "changes": [list(c) for c in changes]}
+
+    # ---- a write is waiting for a spoken yes / no
+    if ctx.pending:
+        name, args = ctx.pending
+        ans = parse_confirmation(fixed)
+        yield "event", {"type": "confirm.answer", "heard": fixed, "parsed": ans}
+        if ans == "yes":
+            ctx.pending = None
+            t0 = time.perf_counter()
+            res = tools.run(name, args)
+            yield "mark", "tool"
+            yield "event", {"type": "tool.result", "name": name, "result": res, "ms": round((time.perf_counter() - t0) * 1000)}
+            yield "event", {"type": "ui.card", "card": "ticket", "title": f"Jira (local mock): {res.get('key')}",
+                            "items": [res], "count": len(tools.jira_issues())}
+            yield "content", done_sentence(name, res)
+        elif ans == "no":
+            ctx.pending = None
+            yield "content", "Okay, I won't do that."
+        else:
+            from voice.policy import readback
+
+            yield "content", "Sorry, I need a clear yes or no. " + readback(name, args)
+        return
+
+    msgs = [{"role": "system", "content": SYSTEM.format(name=ctx.identity.user.title())}, *history,
+            {"role": "user", "content": fixed}]
+    m = propose(msgs)
+    yield "mark", "plan"
+    if not m.tool_calls:
+        yield "content", (m.content or "").strip() or "Sorry, I don't have an answer for that."
+        return
+    msgs.append({"role": "assistant", "content": m.content or "", "tool_calls": [
+        {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}}
+        for c in m.tool_calls]})
+    for c in m.tool_calls:
+        name = c.function.name
+        try:
+            args = json.loads(c.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        d = gate(name, args, ctx.identity)
+        yield "event", {"type": "tool.call", "name": name, "args": args, "decision": d.action, "reason": d.reason}
+        if d.action == "confirm":
+            ctx.pending = (name, args)
+            yield "event", {"type": "confirm.request", "name": name, "args": args, "readback": d.readback}
+            yield "content", d.readback
+            return
+        if d.action == "step_up":
+            yield "event", {"type": "step_up.request", "name": name, "reason": d.reason}
+            yield "content", REFUSE["step_up"]
+            return
+        if d.action in ("deny", "app_only"):
+            key = "deny_hr" if name == "get_hr_case" else "deny_finance" if name == "get_finance_metric" else None
+            yield "event", {"type": "ui.card", "card": "refusal", "title": "Not by voice", "items": [{"reason": d.reason}]}
+            yield "content", REFUSE[key] if key else (d.reason[0].upper() + d.reason[1:] + ".")
+            return
+        # allowed read
+        if name in HOLDING:
+            yield "event", {"type": "hold", "text": HOLDING[name]}
+            yield "hold", HOLDING[name]
+        t0 = time.perf_counter()
+        if name in ("search_runbook", "search_evidence"):
+            res, card = _runbook(ctx, args.get("query", fixed))
+            yield "event", card
+        else:
+            res = tools.run(name, args)
+            if d.extra.get("channel") == "screen":
+                yield "event", {"type": "ui.card", "card": "screen_only", "title": f"{name}: on screen only",
+                                "items": [res]}
+                res = {"shown_on_screen": True, "note": "The value is on the user's screen. Do not say it aloud; "
+                                                        "say that it is on their screen."}
+        yield "mark", "tool"
+        yield "event", {"type": "tool.result", "name": name, "ms": round((time.perf_counter() - t0) * 1000),
+                        "result": res if name not in ("search_runbook", "search_evidence") else
+                        {"evidence": [e["source"] for e in res["evidence"]]}}
+        msgs.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps(res)})
+    for tok in stream(msgs):
+        yield "content", tok

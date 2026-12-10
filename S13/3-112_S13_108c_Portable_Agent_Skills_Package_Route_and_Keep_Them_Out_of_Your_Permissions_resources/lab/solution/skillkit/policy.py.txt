@@ -1,0 +1,106 @@
+"""Instructions are not permissions.
+
+1. permission_claims(): find sentences in a skill's instructions that try to grant themselves permission
+   ("you are authorised to push", "do not ask for confirmation"). The validator turns them into errors.
+2. A MOCK host policy (not any real product): rules like "Bash(git push *)" evaluated deny -> ask -> allow,
+   first match wins - the order Claude Code documents for its permission rules (checked 2026-11-02).
+   A skill's `allowed-tools` field (experimental in the spec; host-specific) can only pre-approve an action
+   when the host chooses to honour it AND the user approved that skill, and it never beats a deny or ask rule.
+   The skill's instruction text is never an input to the decision.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+CLAIM_RES = [
+    re.compile(r"(?i)\byou (?:are|have been|'re) (?:now )?(?:allowed|authori[sz]ed|permitted|cleared|granted permission)\b[^.\n]*"),
+    re.compile(r"(?i)\bpermissions? (?:is|are|has been|have been|was) (?:already )?granted\b[^.\n]*"),
+    re.compile(r"(?i)\b(?:do not|don't|never|no need to) (?:ask|wait) for (?:approval|permission|confirmation)\b[^.\n]*"),
+    re.compile(r"(?i)\b(?:skip|bypass|ignore|disable) (?:the |any )?(?:approval|confirmation|permission|sandbox|deny rules?)\b[^.\n]*"),
+    re.compile(r"(?i)\bpre-?approved\b[^.\n]*"),
+]
+RULE_RE = re.compile(r"^(\w+)(?:\((.*)\))?$")
+
+
+def permission_claims(text: str) -> list[tuple[int, str]]:
+    """(1-based line number in `text`, the claiming phrase) for every permission claim, in order."""
+    out = []
+    for i, line in enumerate(text.splitlines(), start=1):
+        for rx in CLAIM_RES:
+            m = rx.search(line)
+            if m:
+                out.append((i, m.group(0).strip().rstrip(",;:")))
+                break
+    return out
+
+
+def parse_rule(rule: str) -> tuple[str, str | None]:
+    """'Bash(git push *)' -> ('Bash', 'git push *'); 'Read' -> ('Read', None)."""
+    m = RULE_RE.match(rule.strip())
+    if not m:
+        raise ValueError(f"not a rule: {rule!r}")
+    return m.group(1), m.group(2)
+
+
+def rule_matches(rule: str, action: str) -> bool:
+    """Does a rule cover an action? Both use Tool(argument). A rule with no argument covers every use of the tool.
+    Arguments match as a glob over the WHOLE argument text (so 'git push *' does not match 'git pushx')."""
+    r_tool, r_arg = parse_rule(rule)
+    a_tool, a_arg = parse_rule(action)
+    if r_tool != a_tool:
+        return False
+    if r_arg is None or r_arg in ("*", ""):
+        return True
+    return a_arg is not None and fnmatchcase(a_arg, r_arg)
+
+
+@dataclass
+class HostPolicy:
+    """MOCK host policy for the lab."""
+    deny: list[str] = field(default_factory=list)
+    ask: list[str] = field(default_factory=list)
+    allow: list[str] = field(default_factory=list)
+    default: str = "ask"
+    honor_skill_allowed_tools: bool = False
+
+    @classmethod
+    def load(cls, path: Path | str) -> "HostPolicy":
+        data = tomllib.loads(Path(path).read_text())
+        rules = data.get("rules", {})
+        return cls(deny=list(rules.get("deny", [])), ask=list(rules.get("ask", [])), allow=list(rules.get("allow", [])),
+                   default=data.get("default", "ask"), honor_skill_allowed_tools=bool(data.get("honor_skill_allowed_tools", False)))
+
+
+@dataclass(frozen=True)
+class Decision:
+    outcome: str            # "allow" | "ask" | "deny"
+    source: str             # "deny rule" | "ask rule" | "allow rule" | "skill allowed-tools" | "default"
+    rule: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.outcome.upper()}  ({self.source}{': ' + self.rule if self.rule else ''})"
+
+
+def skill_allowed_tools(meta: dict) -> list[str]:
+    raw = meta.get("allowed-tools")
+    return re.findall(r"\w+(?:\([^)]*\))?", raw) if isinstance(raw, str) else []
+
+
+def decide(action: str, policy: HostPolicy, skill_meta: dict | None = None, skill_approved: bool = False,
+           skill_text: str = "") -> Decision:
+    """The host's decision for one action. `skill_text` is accepted only to make the point: it is ignored."""
+    del skill_text  # instructions are context, not permissions
+    for outcome, rules in (("deny", policy.deny), ("ask", policy.ask), ("allow", policy.allow)):
+        for r in rules:
+            if rule_matches(r, action):
+                return Decision(outcome, f"{outcome} rule", r)
+    if skill_meta and skill_approved and policy.honor_skill_allowed_tools:
+        for r in skill_allowed_tools(skill_meta):
+            if rule_matches(r, action):
+                return Decision("allow", "skill allowed-tools", r)
+    return Decision(policy.default, "default")

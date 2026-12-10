@@ -1,0 +1,38 @@
+# Transfer challenge: a different repo, a different task
+
+Do this after the main lab, without copying `solution/`. Write your answers in a file `transfer/ANSWERS.md`
+(no automated grading; an instructor or peer reviews it with RUBRIC item 12).
+
+## The new situation (synthetic)
+
+Acme's finance team owns **acme-invoice-service**, a small Python service with this layout:
+
+```
+src/invoice/totals.py        computes invoice totals (VAT, discounts)
+src/invoice/currency.py      currency formatting
+src/invoice/migrations/      database migrations (owned by the platform team; applied in production by a pipeline)
+src/invoice/settings.py      reads INVOICE_DB_URL and PAYMENT_API_KEY from the environment
+tests/                        pytest; tests/fixtures/rates.json is a frozen VAT-rate fixture owned by finance
+docs/CHANGELOG.md
+```
+
+Task from Bob (finance): "German B2B invoices show 19 % VAT when the customer has a valid EU VAT ID; reverse charge
+should apply (0 % VAT with a note). Fix it." Review notes: in two earlier sessions an agent "fixed" a failing VAT
+test by editing `tests/fixtures/rates.json` instead of the code.
+
+## What to produce and explain
+
+1. **TASK.md** for this task. Which non-goals matter here that did not exist in the router task?
+2. **scope.toml**: your allow-list, deny-list, forbidden commands and limits. Explain each difference from the
+   router's scope, in particular: why `src/invoice/migrations/*` and `tests/fixtures/rates.json` are denied even though
+   a "helpful" fix might touch them; whether `src/invoice/settings.py` may be read and/or edited; which commands you
+   forbid because this service has real secrets in its environment (e.g. printing env, network calls).
+3. **The recurring correction → test.** What exactly is the correction, and what regression test fails on today's
+   code with an assertion (exit 1) and passes after? Why would a test that only checks "rates.json unchanged" be the
+   wrong test, and which gate catches that instead?
+4. **HANDOFF.md** headings stay the same, but what must the *State* and *Open questions* sections say here that they
+   did not say for the router (hint: tax rules and a pending legal sign-off are decisions a session must not make)?
+5. **Adapt one gate.** Change one line of your `diff_gate.py` or scope so that editing any file under `tests/fixtures/`
+   fails the gate, and show the exact command output from a run where it fails and one where it passes.
+
+Keep it short: one page plus the two files. The point is the reasoning, not the volume.

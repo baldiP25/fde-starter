@@ -1,0 +1,18 @@
+"""Derived data takes the STRICTEST ACL of its sources.
+
+A summary, digest, long-term memory (Section 13) or extracted fact may be read only by people who
+may read every one of its sources: the intersection of the sources' ACLs. An empty intersection
+means nobody (deny by default), never "everyone".
+
+    derived_acl([["docs:read:all-employees"], ["docs:read:finance"]])  ->  []
+"""
+from __future__ import annotations
+
+
+def derived_acl(sources: list[list[str]]) -> list[str]:
+    if not sources:
+        return []
+    allowed = set(sources[0])
+    for acl in sources[1:]:
+        allowed &= set(acl)
+    return sorted(allowed)

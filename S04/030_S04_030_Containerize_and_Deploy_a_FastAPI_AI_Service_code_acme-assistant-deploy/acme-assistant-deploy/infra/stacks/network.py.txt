@@ -1,0 +1,28 @@
+# infra/stacks/network.py -- reference, not run in this course (Section 4, Video 2).
+from aws_cdk import Stack, aws_ec2 as ec2
+from constructs import Construct
+
+class NetworkStack(Stack):
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+        sub = ec2.SubnetConfiguration
+        self.vpc = ec2.Vpc(
+            self, "AssistantVpc",
+            ip_addresses=ec2.IpAddresses.cidr("10.20.0.0/16"),
+            max_azs=2,
+            nat_gateways=1,  # dev; production: one per AZ
+            subnet_configuration=[
+                sub(name="public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24),
+                sub(name="app", subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS, cidr_mask=24),
+                sub(name="data", subnet_type=ec2.SubnetType.PRIVATE_ISOLATED, cidr_mask=24),
+            ],
+            gateway_endpoints={"S3": ec2.GatewayVpcEndpointOptions(
+                service=ec2.GatewayVpcEndpointAwsService.S3)},
+        )
+        # Exposed so ServiceStack (Video 6) can take them as arguments.
+        self.alb_sg = ec2.SecurityGroup(self, "AlbSg", vpc=self.vpc)
+        self.api_sg = ec2.SecurityGroup(self, "ApiSg", vpc=self.vpc)
+        self.db_sg = ec2.SecurityGroup(self, "DbSg", vpc=self.vpc)
+        self.alb_sg.add_ingress_rule(ec2.Peer.any_ipv4(), ec2.Port.tcp(443))
+        self.api_sg.add_ingress_rule(self.alb_sg, ec2.Port.tcp(8000))
+        self.db_sg.add_ingress_rule(self.api_sg, ec2.Port.tcp(5432))

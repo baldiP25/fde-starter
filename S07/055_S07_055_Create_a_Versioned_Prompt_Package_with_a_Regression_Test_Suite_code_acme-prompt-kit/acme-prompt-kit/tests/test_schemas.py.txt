@@ -1,0 +1,42 @@
+"""Offline tests for the output contracts (Section 7 Video 4)."""
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from acme_prompt_kit.client import structure_kwargs
+from acme_prompt_kit.render import load_prompt, render
+from acme_prompt_kit.schemas import CitedAnswer, Incident, RouteDecision
+
+
+@pytest.mark.parametrize("model", [Incident, CitedAnswer, RouteDecision])
+def test_schemas_are_strict_mode_compatible(model):
+    s = model.model_json_schema()
+    assert s["additionalProperties"] is False
+    assert set(s["required"]) == set(s["properties"])
+
+
+def test_incident_rejects_a_sentence_for_customer_impact():
+    good = {"service": "payments", "error_code": "E-4012", "severity": "SEV-2", "customer_impact": True,
+            "next_action": "fail over to the secondary payment gateway, page payments on-call"}
+    assert Incident.model_validate(good).error_code == "E-4012"
+    with pytest.raises(ValidationError):
+        Incident.model_validate({**good, "customer_impact": "customers can't pay"})
+    with pytest.raises(ValidationError):
+        Incident.model_validate({**good, "error_code": "4012"})
+    with pytest.raises(ValidationError):
+        Incident.model_validate({**good, "ticket": "extra field"})
+
+
+def test_json_schema_mode_sends_the_pydantic_schema():
+    kw = structure_kwargs("json_schema", Incident)
+    assert kw["response_format"]["json_schema"]["strict"] is True
+    assert kw["response_format"]["json_schema"]["schema"] == Incident.model_json_schema()
+    tool = structure_kwargs("tool", Incident)
+    assert tool["tool_choice"]["function"]["name"] == tool["tools"][0]["function"]["name"]
+
+
+def test_extract_incident_2_renders_the_schema_into_the_prompt():
+    sys_msg, user = render(load_prompt("extract_incident", "2.0.0"), message="E-4012 spiking")
+    assert json.dumps(Incident.model_json_schema()) in sys_msg["content"]
+    assert "E-4xxx payments" in sys_msg["content"] and user["content"] == "E-4012 spiking"

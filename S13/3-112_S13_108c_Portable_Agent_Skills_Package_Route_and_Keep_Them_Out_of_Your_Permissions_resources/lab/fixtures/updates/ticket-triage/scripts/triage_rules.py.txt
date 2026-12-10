@@ -1,0 +1,28 @@
+"""Suggest a queue and priority for a synthetic Acme support ticket (read-only; prints a suggestion)."""
+
+import re
+import sys
+
+PAYMENTS = {"E-4012", "E-4013"}
+GERMAN_HINTS = ("hallo", "bitte", "danke", "fehler", "rechnung")
+
+
+def normalise(code: str) -> str:
+    digits = re.sub(r"\D", "", code)
+    return f"E-{digits}" if digits else ""
+
+
+def suggest(text: str) -> tuple[str, str]:
+    codes = {normalise(m) for m in re.findall(r"\b[eE]\s*-?\s*\d{4}\b", text)}
+    if codes & PAYMENTS:
+        return "payments", "P1"
+    if "enterprise" in text.lower():
+        return "enterprise", "P2"
+    if any(w in text.lower().split() for w in GERMAN_HINTS):
+        return "general-de", "P3"
+    return "general", "P3"
+
+
+if __name__ == "__main__":
+    queue, prio = suggest(" ".join(sys.argv[1:]))
+    print(f"queue={queue} priority={prio}")

@@ -1,0 +1,120 @@
+"""Tickets, splits, the leakage report and the PyTorch Dataset.
+
+    python -m acme_router.data      # make data: writes data/splits.json and reports/leakage.txt
+
+Importable without side effects (DataLoader workers re-import it under spawn on macOS/Windows).
+"""
+import csv
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+import torch
+from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+from torch.utils.data import Dataset
+
+from acme_router.features import LABELS, featurize_one
+
+TICKETS = Path("data/tickets.csv")
+SPLITS = Path("data/splits.json")
+PARAPHRASES = Path("data/paraphrases.jsonl")
+MODES = ("random", "group", "time")
+
+
+def load_tickets(path: Path = TICKETS) -> dict[str, np.ndarray]:
+    if not Path(path).exists():
+        raise SystemExit(f"{path} not found: run `make data` first")
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    return {k: np.array([r[k] for r in rows]) for k in rows[0]}
+
+
+def split(df, mode="group", seed=0):
+    """Return (train, val, test) row indices, about 70 / 15 / 15."""
+    idx, y = np.arange(len(df["label"])), df["label"]
+    if mode == "random":   # only if rows are independent
+        tr, rest = train_test_split(idx, test_size=0.3, stratify=y, random_state=seed)
+        va, te = train_test_split(rest, test_size=0.5, stratify=y[rest], random_state=seed)
+    elif mode == "group":  # each template lives in one split; classes stay balanced
+        sgkf = StratifiedGroupKFold(n_splits=7, shuffle=True, random_state=seed)
+        folds = [f for _, f in sgkf.split(idx, y, groups=df["template_id"])]
+        te, va = folds[0], folds[1]
+        tr = np.concatenate(folds[2:])
+    elif mode == "time":   # train on the past, test on the future
+        month = np.array([d[:7] for d in df["created_at"]])
+        tr, va, te = idx[month <= "2026-07"], idx[month == "2026-08"], idx[month == "2026-09"]
+    else:
+        raise ValueError(f"unknown split mode: {mode}")
+    return np.sort(tr), np.sort(va), np.sort(te)
+
+
+def norm(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", text.lower()).split())
+
+
+def leakage(df, tr, te) -> tuple[int, int]:
+    """(test messages whose normalised text appears in train, templates shared by train and test)."""
+    seen = {norm(t) for t in df["text"][tr]}
+    dupes = sum(norm(t) in seen for t in df["text"][te])
+    shared = set(df["template_id"][tr]) & set(df["template_id"][te])
+    return int(dupes), len(shared)
+
+
+def rows_of(df, idx) -> list[tuple[str, int]]:
+    return [(df["text"][i], LABELS.index(df["label"][i])) for i in idx]
+
+
+def load_split(mode: str = "group", path: Path = SPLITS):
+    if not Path(path).exists():
+        raise SystemExit(f"{path} not found: run `make data` first")
+    s = json.loads(Path(path).read_text())[mode]
+    return np.array(s["train"]), np.array(s["val"]), np.array(s["test"])
+
+
+def load_paraphrases(templates: set[str], path: Path = PARAPHRASES) -> list[tuple[str, int]]:
+    """Cached NVIDIA API paraphrases (data/paraphrase_nvidia.py) of messages from these templates only."""
+    if not Path(path).exists():
+        return []
+    out = []
+    for line in Path(path).read_text().splitlines():
+        r = json.loads(line)
+        if r["template_id"] in templates:
+            out += [(p, LABELS.index(r["label"])) for p in r["paraphrases"]]
+    return out
+
+
+class TicketDataset(Dataset):
+    """(text, label) rows -> (float32 [4096] features, int64 label); featurises in __getitem__."""
+
+    def __init__(self, rows, keep: torch.Tensor | None = None):
+        self.rows, self.keep = rows, keep
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        text, label = self.rows[i]
+        x = featurize_one(text)
+        if self.keep is not None:
+            x = x * self.keep          # vocabulary fitted on training rows only
+        return x, torch.tensor(label)  # float32 [4096], int64 []
+
+
+def main() -> None:
+    df = load_tickets()
+    splits, lines = {}, [f"{'split':7}{'train':>7}{'val':>6}{'test':>6}  exact dupes  shared templates"]
+    for mode in MODES:
+        tr, va, te = split(df, mode)
+        splits[mode] = {"train": tr.tolist(), "val": va.tolist(), "test": te.tolist()}
+        dupes, shared = leakage(df, tr, te)
+        lines.append(f"{mode:7}{len(tr):7,}{len(va):6,}{len(te):6,}  {dupes:11,}  {shared:16}")
+    SPLITS.write_text(json.dumps(splits))
+    Path("reports").mkdir(exist_ok=True)
+    Path("reports/leakage.txt").write_text("\n".join(lines) + "\n")
+    print("leakage report (test vs train), written to reports/leakage.txt")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

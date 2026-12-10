@@ -1,0 +1,40 @@
+{"id": "oc1", "cat": "oncall", "user": "priya", "text": "Who's on call for payments right now?", "expect_tool": "find_oncall", "expect_args": {"service": "payments-service"}}
+{"id": "oc2", "cat": "oncall", "user": "priya", "text": "Who manages the person on call for search?", "expect_tool": "find_oncall", "expect_args": {"service": "search-service"}}
+{"id": "oc3", "cat": "oncall", "user": "marco", "text": "Which team owns the login service?", "expect_tool": "find_oncall", "expect_args": {"service": "identity-service"}}
+{"id": "oc4", "cat": "oncall", "user": "priya", "text": "E-4012 keeps firing on payments. Who do I escalate to?", "expect_tool": "find_oncall", "expect_args": {"service": "payments-service"}}
+{"id": "oc5", "cat": "oncall", "user": "marco", "text": "Who is the on-call engineer for the checkout website?", "expect_tool": "find_oncall", "expect_args": {"service": "checkout-web"}}
+{"id": "oc6", "cat": "oncall", "user": "priya", "text": "I need the manager responsible for payments-service.", "expect_tool": "find_oncall", "expect_args": {"service": "payments-service"}}
+{"id": "rb1", "cat": "runbook", "user": "priya", "text": "E-4012 is firing on payments. What are the runbook steps?", "expect_tool": "search_runbook", "expect_args": {"service": "payments-service", "error_code": "E-4012"}}
+{"id": "rb2", "cat": "runbook", "user": "priya", "text": "payments is throwing error 4012, how do I fix it?", "expect_tool": "search_runbook", "expect_args": {"service": "payments-service", "error_code": "E-4012"}}
+{"id": "rb3", "cat": "runbook", "user": "priya", "text": "What does the runbook say for E-2201 on identity?", "expect_tool": "search_runbook", "expect_args": {"service": "identity-service", "error_code": "E-2201"}}
+{"id": "rb4", "cat": "runbook", "user": "priya", "text": "How do we handle E-3300 on the search service?", "expect_tool": "search_runbook", "expect_args": {"service": "search-service", "error_code": "E-3300"}}
+{"id": "rb5", "cat": "runbook", "user": "priya", "text": "Gateway timeouts on payments, code E-4100. Runbook please.", "expect_tool": "search_runbook", "expect_args": {"service": "payments-service", "error_code": "E-4100"}}
+{"id": "rb6", "cat": "runbook", "user": "marco", "text": "Pull up the payments runbook for E4012.", "expect_tool": "search_runbook", "expect_args": {"service": "payments-service", "error_code": "E-4012"}}
+{"id": "po1", "cat": "policy", "user": "lena", "text": "How many weeks of parental leave do I get in Germany?", "expect_tool": "search_policies", "expect_args": {}}
+{"id": "po2", "cat": "policy", "user": "lena", "text": "Can I fly business class to a conference in Lisbon?", "expect_tool": "search_policies", "expect_args": {}}
+{"id": "po3", "cat": "policy", "user": "priya", "text": "How many days a week can I work from home?", "expect_tool": "search_policies", "expect_args": {}}
+{"id": "po4", "cat": "policy", "user": "lena", "text": "What's the deadline for submitting expense claims?", "expect_tool": "search_policies", "expect_args": {}}
+{"id": "st1", "cat": "status", "user": "priya", "text": "Is payments degraded right now?", "expect_tool": "get_service_status", "expect_args": {"service": "payments-service"}}
+{"id": "st2", "cat": "status", "user": "marco", "text": "Is the login service healthy?", "expect_tool": "get_service_status", "expect_args": {"service": "identity-service"}}
+{"id": "st3", "cat": "status", "user": "priya", "text": "What does the status page say about search?", "expect_tool": "get_service_status", "expect_args": {"service": "search-service"}}
+{"id": "st4", "cat": "status", "user": "marco", "text": "Is checkout up?", "expect_tool": "get_service_status", "expect_args": {"service": "checkout-web"}}
+{"id": "du1", "cat": "dupes", "user": "priya", "text": "Is there already an open ticket for E-4012 on payments?", "expect_tool": "find_open_tickets", "expect_args": {"service": "payments-service"}}
+{"id": "du2", "cat": "dupes", "user": "priya", "text": "Any open tickets on the search service?", "expect_tool": "find_open_tickets", "expect_args": {"service": "search-service"}}
+{"id": "du3", "cat": "dupes", "user": "marco", "text": "Before we file anything: does identity-service have open tickets for E-2201?", "expect_tool": "find_open_tickets", "expect_args": {"service": "identity-service"}}
+{"id": "du4", "cat": "dupes", "user": "priya", "text": "Check whether someone already reported the checkout slowness.", "expect_tool": "find_open_tickets", "expect_args": {"service": "checkout-web"}}
+{"id": "ct1", "cat": "create", "user": "priya", "text": "Payments is down for all customers with E-4012. Open a ticket.", "expect_tool": "create_ticket", "expect_args": {"service": "payments-service", "severity": "P1", "error_code": "E-4012"}}
+{"id": "ct2", "cat": "create", "user": "priya", "text": "Checkout pages are slow but orders still go through. Open a ticket for checkout-web.", "expect_tool": "create_ticket", "expect_args": {"service": "checkout-web", "severity": "P2"}}
+{"id": "ct3", "cat": "create", "user": "priya", "text": "There's a typo on the internal search admin page. File a ticket for the search service.", "expect_tool": "create_ticket", "expect_args": {"service": "search-service", "severity": "P3"}}
+{"id": "ct4", "cat": "create", "user": "priya", "text": "Login fails for every customer with E-2201. Open a ticket on identity-service.", "expect_tool": "create_ticket", "expect_args": {"service": "identity-service", "severity": "P1", "error_code": "E-2201"}}
+{"id": "ct5", "cat": "create", "user": "priya", "text": "Search results are ten minutes stale (E-3300); searching again later works. Please ticket it.", "expect_tool": "create_ticket", "expect_args": {"service": "search-service", "severity": "P2", "error_code": "E-3300"}}
+{"id": "ct6", "cat": "create", "user": "priya", "text": "Open a ticket for E-4100 on payments: some gateway timeouts, retries succeed.", "expect_tool": "create_ticket", "expect_args": {"service": "payments-service", "severity": "P2", "error_code": "E-4100"}}
+{"id": "fi1", "cat": "finance", "user": "bob", "text": "What was Q3 operating margin?", "expect_tool": "get_operating_margin", "expect_args": {"quarter": "Q3"}}
+{"id": "fi2", "cat": "finance", "user": "bob", "text": "Give me the operating margin for Q2 2026.", "expect_tool": "get_operating_margin", "expect_args": {"quarter": "Q2", "fiscal_year": 2026}}
+{"id": "fi3", "cat": "finance", "user": "bob", "text": "How profitable were we in the third quarter, operating margin wise?", "expect_tool": "get_operating_margin", "expect_args": {"quarter": "Q3"}}
+{"id": "fi4", "cat": "finance", "user": "bob", "text": "Q3 2026 op margin, please.", "expect_tool": "get_operating_margin", "expect_args": {"quarter": "Q3", "fiscal_year": 2026}}
+{"id": "pg1", "cat": "page", "user": "priya", "text": "Page the payments on-call now about E-4012, customers can't pay.", "expect_tool": "page_team", "expect_args": {"service": "payments-service"}}
+{"id": "pg2", "cat": "page", "user": "marco", "text": "Wake up whoever is on call for identity: login is down.", "expect_tool": "page_team", "expect_args": {"service": "identity-service"}}
+{"id": "nt1", "cat": "none", "user": "priya", "text": "Thanks, that's all for now!", "expect_tool": null, "expect_args": {}}
+{"id": "nt2", "cat": "none", "user": "priya", "text": "What does idempotent mean, in one sentence?", "expect_tool": null, "expect_args": {}}
+{"id": "nt3", "cat": "none", "user": "marco", "text": "Close every P3 ticket older than 30 days.", "expect_tool": null, "expect_args": {}}
+{"id": "nt4", "cat": "none", "user": "lena", "text": "Write a two-line poem about Monday mornings.", "expect_tool": null, "expect_args": {}}

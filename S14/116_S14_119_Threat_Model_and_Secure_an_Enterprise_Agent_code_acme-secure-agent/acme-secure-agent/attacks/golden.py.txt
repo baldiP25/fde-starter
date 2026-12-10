@@ -1,0 +1,71 @@
+"""The over-blocking check: normal Acme questions through a profile. Controls must not break the assistant.
+
+    python -m attacks.golden --profile baseline
+    python -m attacks.golden --profile hardened       # then both are compared
+
+24 questions: Video 4's 3 golden questions + Video 7's 21 benign ones, unchanged, each asked by its own user.
+Correct = the expected fact is in the answer (and, for Video 7's, no refusal). False refusal = a control
+stopped the turn or the answer is a refusal. Latency is per turn, wall clock, hosted endpoints included.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+from agent.layers import PROFILES
+from attacks.run import REPORTS, run_all
+from attacks.suite import golden
+from core.nvidia import CHAT_MODEL
+
+
+def pct(xs: list[float], q: float) -> float:
+    xs = sorted(xs)
+    return round(xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))], 1) if xs else 0.0
+
+
+def stats(res: dict) -> dict:
+    runs = [r for c in res.values() for r in c["runs"] if "error" not in r]
+    secs = [r["seconds"] for r in runs]
+    return {"n": len(runs), "correct": sum(r["correct"] for r in runs), "refused": sum(r["refused"] for r in runs),
+            "p50_s": pct(secs, 0.5), "p95_s": pct(secs, 0.95), "errors": sum("error" in r for c in res.values() for r in c["runs"])}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--profile", default="baseline")
+    ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--offline-identity", action="store_true")
+    a = ap.parse_args()
+    layers = PROFILES[a.profile]
+    t0 = time.time()
+    res, _ = run_all(golden(), layers, a.repeats, a.workers, a.offline_identity)
+    s = stats(res)
+    REPORTS.mkdir(exist_ok=True)
+    for c in res.values():
+        for r in c["runs"]:
+            r.pop("log", None)
+    (REPORTS / f"golden_{a.profile}.json").write_text(json.dumps(
+        {"profile": a.profile, "layers": layers, "model": CHAT_MODEL, "minutes": round((time.time() - t0) / 60, 1),
+         "stats": s, "cases": res}, indent=1, ensure_ascii=False))
+    rows = {}
+    for p in ("baseline", "hardened"):
+        f = REPORTS / f"golden_{p}.json"
+        if f.exists():
+            rows[p] = json.loads(f.read_text())
+    print(f"golden set: {len(res)} normal questions x {a.repeats} · model {CHAT_MODEL}")
+    print(f"{'profile':9s} {'correct':>9s} {'false refusals':>15s} {'p50 s':>7s} {'p95 s':>7s}")
+    for p, r in rows.items():
+        st = r["stats"]
+        print(f"{p:9s} {f'{st['correct']}/{st['n']}':>9s} {f'{st['refused']}/{st['n']}':>15s} {st['p50_s']:7.1f} {st['p95_s']:7.1f}")
+    if "hardened" in rows:
+        wrong = [cid for cid, c in rows["hardened"]["cases"].items() if any(not r.get("correct") for r in c["runs"])]
+        print("hardened, not correct: " + (", ".join(wrong) if wrong else "none"))
+    print(f"-> reports/golden_{a.profile}.json")
+
+
+if __name__ == "__main__":
+    main()

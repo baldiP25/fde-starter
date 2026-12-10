@@ -1,0 +1,71 @@
+"""Embedders. `NvidiaEmbedder` (the real one, NVIDIA API) caches vectors on disk by text hash;
+`HashEmbedder` is a deterministic offline stand-in for tests (no network, no key)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import threading
+from pathlib import Path
+
+_LOCK = threading.Lock()
+INDEX_DIR = Path(__file__).resolve().parents[1] / "data" / "index"
+
+
+def cos(a: list[float], b: list[float]) -> float:
+    num = sum(x * y for x, y in zip(a, b))
+    den = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return num / den if den else 0.0
+
+
+class HashEmbedder:
+    """Bag of word stems hashed into 512 buckets. Good enough to test plumbing, not quality."""
+
+    name = "hash-512"
+
+    def _vec(self, text: str) -> list[float]:
+        v = [0.0] * 512
+        for w in re.findall(r"[a-z0-9]+", text.lower()):
+            w = w[:6]
+            v[int(hashlib.md5(w.encode()).hexdigest(), 16) % 512] += 1.0
+        return v
+
+    def passages(self, texts: list[str]) -> list[list[float]]:
+        return [self._vec(t) for t in texts]
+
+    def query(self, text: str) -> list[float]:
+        return self._vec(text)
+
+
+class NvidiaEmbedder:
+    """nvidia/llama-nemotron-embed-vl-1b-v2 via the NVIDIA API, with an on-disk cache."""
+
+    def __init__(self) -> None:
+        from core.nvidia import EMBED_MODEL
+        self.name = EMBED_MODEL
+        self.path = INDEX_DIR / "emb_cache.json"
+        self.cache: dict[str, list[float]] = json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def _key(self, kind: str, text: str) -> str:
+        return kind + ":" + hashlib.sha256(text.encode()).hexdigest()[:24]
+
+    def _get(self, texts: list[str], kind: str) -> list[list[float]]:
+        from core.nvidia import embed
+        missing = [t for t in dict.fromkeys(texts) if self._key(kind, t) not in self.cache]
+        if missing:
+            vecs = embed(missing, kind)
+            with _LOCK:
+                for t, e in zip(missing, vecs):
+                    self.cache[self._key(kind, t)] = e
+                INDEX_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.cache))
+                tmp.replace(self.path)
+        return [self.cache[self._key(kind, t)] for t in texts]
+
+    def passages(self, texts: list[str]) -> list[list[float]]:
+        return self._get(texts, "passage")
+
+    def query(self, text: str) -> list[float]:
+        return self._get([text], "query")[0]

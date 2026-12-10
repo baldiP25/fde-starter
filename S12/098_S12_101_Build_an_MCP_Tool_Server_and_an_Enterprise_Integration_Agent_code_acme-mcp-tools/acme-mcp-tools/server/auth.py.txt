@@ -1,0 +1,61 @@
+"""Bearer-token verification for the HTTP transport (the MCP server is an OAuth 2.0 resource server).
+
+Accept only RS256 JWTs from our issuer, for THIS server (audience = the server's own URL),
+not expired, with the claims exp/iss/aud/sub present. The server holds only the PUBLIC key.
+Rejections are logged with the reason only, never the token.
+
+Dev setup: `make keys` writes a key pair to .devkeys/ (gitignored) and `make token USER=…` mints
+tokens (scripts/dev_tokens.py). In production the tokens come from your IdP's authorization
+server via OAuth 2.1 + PKCE with the `resource` parameter (RFC 8707), never from a script.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import jwt
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+
+from server.audit import log_event
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("ACME_MCP_PORT", "8200"))
+RESOURCE = f"http://{HOST}:{PORT}/mcp"  # canonical server URI = the token audience
+ISSUER = os.environ.get("ACME_ISSUER", "http://127.0.0.1:8201")  # dev issuer (scripts/dev_tokens.py)
+PRM_URL = f"http://{HOST}:{PORT}/.well-known/oauth-protected-resource/mcp"
+
+
+def _public_key() -> str:
+    path = os.environ.get("ACME_JWT_PUBLIC_KEY") or str(Path(os.environ.get("ACME_DEV_KEYS", ".devkeys")) / "dev_public.pem")
+    return Path(path).read_text()
+
+
+class DevJWTVerifier(TokenVerifier):
+    """Accept only RS256 tokens from our issuer, for THIS server, not expired."""
+
+    def __init__(self) -> None:
+        self.public_key = _public_key()
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            claims = jwt.decode(
+                token, self.public_key, algorithms=["RS256"], audience=RESOURCE, issuer=ISSUER,
+                options={"require": ["exp", "iss", "aud", "sub"]},
+            )
+        except jwt.PyJWTError as e:
+            log_event({"event": "token_rejected", "reason": type(e).__name__})
+            return None
+        return AccessToken(
+            token=token, client_id=claims.get("client_id", "unknown"), scopes=claims.get("scope", "").split(),
+            expires_at=claims["exp"], resource=RESOURCE, subject=claims["sub"], claims={"iss": claims["iss"]},
+        )
+
+
+def auth_settings() -> AuthSettings:
+    return AuthSettings(
+        issuer_url=ISSUER, resource_server_url=RESOURCE,
+        required_scopes=["incidents:read"],   # the minimal baseline; also published as scopes_supported
+        validate_token_resource=False,         # our verifier checks `aud` itself
+    )

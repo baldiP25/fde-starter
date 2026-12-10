@@ -1,0 +1,9 @@
+id: HR-HB-08
+title: HR Handbook 2026: learning and development
+owner: HR-Ops
+
+## Learning budget
+Each employee has a learning budget of 1,500 euros per year and three paid learning days.
+
+## Certifications
+Exam fees for role-relevant certifications are paid in addition to the learning budget. Book courses through the learning portal.

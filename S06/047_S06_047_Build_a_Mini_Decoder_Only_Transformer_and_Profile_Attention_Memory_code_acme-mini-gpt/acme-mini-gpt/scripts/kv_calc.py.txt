@@ -1,0 +1,54 @@
+"""KV-cache size for real model configs, with concurrent users and FP8 (Video 3, extended in Video 8).
+
+bytes = 2 (K and V) x layers x kv_heads x head_dim x tokens x bytes_per_value x users
+Sliding-window layers keep at most `window` tokens, so their share stops growing.
+
+    python scripts/kv_calc.py --model llama3-8b --tokens 8192
+    python scripts/kv_calc.py --tokens 131072 --users 16 --dtype fp8
+    python scripts/kv_calc.py --model gpt-oss-20b --tokens 131072
+"""
+import argparse
+
+# Values typed in from published sources (re-check on recording day).
+MODELS = {
+    # Grattafiori et al. 2024, Llama 3 herd paper (arXiv:2407.21783), Table 3; Meta llama-models sku_list.py
+    "llama3-8b": dict(layers=32, q_heads=32, kv_heads=8, head_dim=128, window_layers=0, window=0),
+    # Touvron et al. 2023, Llama 2 (arXiv:2307.09288), Table 1: 7B has no GQA; dims as Llama 1 7B
+    "llama2-7b": dict(layers=32, q_heads=32, kv_heads=32, head_dim=128, window_layers=0, window=0),
+    # openai/gpt-oss-20b config.json + model card (arXiv:2508.10925): 24 layers alternate
+    # banded-window (128 tokens) and full attention; 64 query heads, 8 KV heads of dim 64
+    "gpt-oss-20b": dict(layers=24, q_heads=64, kv_heads=8, head_dim=64, window_layers=12, window=128),
+}
+BYTES = {"fp32": 4, "bf16": 2, "fp16": 2, "fp8": 1}
+
+
+def kv_bytes(m, tokens, nbytes, users=1):
+    full = m["layers"] - m["window_layers"]
+    per_tok = 2 * m["kv_heads"] * m["head_dim"] * nbytes
+    return (full * tokens + m["window_layers"] * min(tokens, m["window"])) * per_tok * users
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", choices=MODELS, default="llama3-8b")
+    ap.add_argument("--tokens", type=int, default=8192)
+    ap.add_argument("--users", type=int, default=1)
+    ap.add_argument("--dtype", choices=BYTES, default="bf16")
+    ap.add_argument("--kv-heads", type=int, help="override, e.g. 32 = MHA, 1 = MQA")
+    a = ap.parse_args()
+    m, nb = dict(MODELS[a.model]), BYTES[a.dtype]
+    if a.kv_heads:
+        m["kv_heads"] = a.kv_heads
+    total = kv_bytes(m, a.tokens, nb, a.users)
+    full = m["layers"] - m["window_layers"]
+    per_token = 2 * full * m["kv_heads"] * m["head_dim"] * nb
+    print(f"{a.model}: {m['layers']} layers ({m['window_layers']} windowed), "
+          f"{m['kv_heads']} KV heads x {m['head_dim']}, {a.dtype}")
+    print(f"per token = 2 x {full} x {m['kv_heads']} x {m['head_dim']} x {nb} B = {per_token:,} B = "
+          f"{per_token / 2**10:g} KiB" + (f"  (+ {m['window_layers']} windowed layers capped at {m['window']} tokens)"
+                                         if m["window_layers"] else ""))
+    print(f"{a.tokens:,} tokens x {a.users} user(s) = {total / 2**30:.2f} GiB")
+
+
+if __name__ == "__main__":
+    main()

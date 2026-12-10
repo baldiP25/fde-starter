@@ -1,0 +1,29 @@
+{"id": "t01", "q": "Have we seen the E-4012 card authorization timeout before?", "items": [["pm07-p1"], ["pm04-p1"], ["ir07-t1065"], ["shot-checkout-0714"], ["shot-checkout-0402"]]}
+{"id": "t02", "q": "What caused the July checkout outage in Frankfurt?", "items": [["pm07-p2"], ["ir07-t0760", "ir07-t0785"]]}
+{"id": "t03", "q": "dashboard showing the p95 authorization latency spike for payments-service on 14 July", "items": [["dash-latency-0714"], ["ir07-f0761", "ir07-f0764", "ir07-f0767", "ir07-f0770", "ir07-f0776"]]}
+{"id": "t04", "q": "When in the incident review did Priya show the latency panel?", "items": [["ir07-t0760"], ["ir07-f0761", "ir07-f0764", "ir07-f0767", "ir07-f0770", "ir07-f0776"]]}
+{"id": "t05", "q": "the moment in the checkout screen recording where the payment fails", "items": [["rec-f09", "rec-f10"]]}
+{"id": "t06", "q": "3-D Secure verification step during checkout", "items": [["shot-3ds"], ["rec-f06", "rec-f07", "rec-f08"]]}
+{"id": "t07", "q": "chart of E-4012 errors per minute", "items": [["dash-errors-0714"]]}
+{"id": "t08", "q": "card processor configuration: authorization timeout and number of retries", "items": [["shot-admin-config"], ["pm07-p2"]]}
+{"id": "t09", "q": "SSO sign-in failure, SAML assertion expired", "items": [["shot-sso-0603"], ["ho06-t0000"], ["rb-e2210"], ["dash-sso-0603"]]}
+{"id": "t10", "q": "Why did single sign-on fail on 3 June?", "items": [["ho06-t0022"], ["rb-e2210"]]}
+{"id": "t11", "q": "drop in the SSO sign-in success rate", "items": [["dash-sso-0603"]]}
+{"id": "t12", "q": "card declined by issuer error at checkout", "items": [["shot-declined-0821"]]}
+{"id": "t13", "q": "How many weeks of parental leave in Germany?", "items": [["hr-p14"], ["ah09-t0300"], ["shot-hr-leave"]]}
+{"id": "t14", "q": "Q3 operating margin", "items": [["fin-q3"], ["chart-q3-margin"]]}
+{"id": "t15", "q": "action items from the payments incident review", "items": [["ir07-t0930"], ["ir07-f0940"], ["pm07-p3"]]}
+{"id": "t16", "q": "customer impact of the July payments incident", "items": [["ir07-t0500"], ["ir07-f0510"]]}
+{"id": "t17", "q": "When did the alert fire during the July incident?", "items": [["ir07-t0130"], ["ir07-f0140"]]}
+{"id": "t18", "q": "the earlier E-4012 incident in US East after a bad deploy", "items": [["pm04-p1"], ["ir07-t1065"], ["shot-checkout-0402"], ["dash-latency-0402"]]}
+{"id": "t19", "q": "the customer's error screenshot shared during the incident review", "items": [["ir07-f0812", "ir07-f0818"], ["ir07-t0805"]]}
+{"id": "t20", "q": "successful payment confirmation page", "items": [["shot-success"]]}
+{"id": "t21", "q": "What should I check first when E-4012 appears?", "items": [["rb-e4012"]]}
+{"id": "t22", "q": "API gateway CPU utilisation during the July incident", "items": [["dash-cpu-0714"]]}
+{"id": "t23", "q": "the shopping cart with the card reader at the start of the screen recording", "items": [["rec-f00", "rec-f01", "rec-f02"]]}
+{"id": "t24", "q": "payment details form with the card number field", "items": [["rec-f03", "rec-f04", "rec-f05"]]}
+{"id": "i01", "image": "queries/q-priya-photo.jpg", "q": "[photo of tonight's checkout error]", "items": [["shot-checkout-0714"], ["shot-checkout-0402"], ["rec-f09", "rec-f10", "rec-f11", "rec-f12", "rec-f13", "rec-f14", "rec-f15"], ["ir07-f0812", "ir07-f0818"], ["pm07-p1"], ["ir07-t0805"]]}
+{"id": "i02", "image": "queries/q-priya-screenshot.png", "q": "[clean screenshot of tonight's checkout error]", "items": [["shot-checkout-0714"], ["shot-checkout-0402"], ["rec-f09", "rec-f10", "rec-f11", "rec-f12", "rec-f13", "rec-f14", "rec-f15"], ["ir07-f0812", "ir07-f0818"], ["pm07-p1"], ["ir07-t0805"]]}
+{"id": "i03", "image": "queries/q-priya-banner.png", "q": "[crop of tonight's error banner]", "items": [["shot-checkout-0714"], ["shot-checkout-0402"], ["pm07-p1"]]}
+{"id": "i04", "image": "queries/q-dashboard-photo.jpg", "q": "[photo of tonight's latency dashboard]", "items": [["dash-latency-0714"], ["dash-latency-0402"], ["ir07-f0761", "ir07-f0764", "ir07-f0767", "ir07-f0770", "ir07-f0776"], ["ir07-t0760"]]}
+{"id": "i05", "image": "queries/q-sso-photo.jpg", "q": "[photo of an SSO sign-in error]", "items": [["shot-sso-0603"], ["ho06-t0000"], ["rb-e2210"]]}

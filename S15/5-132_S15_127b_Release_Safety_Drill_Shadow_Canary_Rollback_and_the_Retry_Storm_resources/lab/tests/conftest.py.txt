@@ -1,0 +1,72 @@
+"""Lab tests grade ONE workspace, chosen by LAB_TARGET (default: starter).
+
+    LAB_TARGET=starter          python -m pytest -q     # your work (default)
+    LAB_TARGET=solution         python -m pytest -q     # the reference
+    LAB_TARGET=broken           python -m pytest -q     # retry policy ignores its budget
+    LAB_TARGET=broken-rollback  python -m pytest -q     # rollback turns shadow off but leaves the canary running
+    LAB_TARGET=broken-costs     python -m pytest -q     # the ledger forgets retry attempts
+    LAB_TARGET=/abs/path/to/ws  python -m pytest -q
+
+The `relsafe` package is imported from <workspace>/relsafe/ and nowhere else: the session stops at start-up if
+the import resolves to any other folder (so a starter run can never silently use solution/).
+Everything is offline and SIMULATED: no network, no sleeping, no real provider.
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+LAB = Path(__file__).resolve().parents[1]
+FIX = LAB / "fixtures"
+
+
+def workspace() -> Path:
+    target = os.environ.get("LAB_TARGET", "starter")
+    p = Path(target)
+    return p.resolve() if p.is_absolute() else (LAB / target).resolve()
+
+
+WS = workspace()
+if not (WS / "relsafe" / "__init__.py").is_file():
+    raise pytest.UsageError(f"LAB_TARGET workspace {WS} has no relsafe/ package")
+for m in [m for m in sys.modules if m == "relsafe" or m.startswith("relsafe.")]:
+    del sys.modules[m]
+sys.path.insert(0, str(WS))
+relsafe = importlib.import_module("relsafe")
+if Path(relsafe.__file__).resolve().parent != WS / "relsafe":
+    raise pytest.UsageError(f"relsafe imported from {relsafe.__file__}, expected {WS / 'relsafe'}")
+
+
+def pytest_report_header(config):
+    return f"LAB_TARGET workspace: {WS}"
+
+
+def mod(name: str):
+    return importlib.import_module(f"relsafe.{name}")
+
+
+@pytest.fixture
+def in_lab(monkeypatch):
+    """Run with the lab folder as the working directory (the CLI reads fixtures/ relative to it)."""
+    monkeypatch.chdir(LAB)
+    return LAB
+
+
+_CACHE: dict = {}
+
+
+def drill(retry: str = "budgeted", seed: int | None = None, **kw):
+    """Run (and cache) one drill on the main scenario. Cached per session: the drill is deterministic."""
+    key = (retry, seed, repr(sorted(kw.items())))
+    if key not in _CACHE:
+        sim = mod("sim")
+        sc = sim.load_json(FIX / "scenario.json")
+        tenants = sim.load_json(FIX / "tenants.json")
+        prices = sim.load_json(FIX / "prices.json")
+        _CACHE[key] = sim.Drill(sc, tenants, prices, retry, seed, **kw).run()
+    return _CACHE[key]

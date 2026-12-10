@@ -1,0 +1,18 @@
+from acme_router import Ticket, route
+
+
+def test_payments_code_goes_to_oncall():
+    assert route(Ticket(id="T-1", subject="Card declined", error_code="E-4012")) == "payments-oncall"
+
+
+def test_enterprise_goes_to_priority():
+    assert route(Ticket(id="T-2", subject="SSO broken", tier="enterprise")) == "priority"
+
+
+def test_everything_else_is_general():
+    assert route(Ticket(id="T-3", subject="How do I export?")) == "general"
+
+
+def test_payments_beats_enterprise():
+    t = Ticket(id="T-4", subject="Refund failed", tier="enterprise", error_code="E-4013")
+    assert route(t) == "payments-oncall"

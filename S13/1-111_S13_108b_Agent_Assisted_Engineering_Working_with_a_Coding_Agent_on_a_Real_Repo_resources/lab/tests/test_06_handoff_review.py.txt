@@ -1,0 +1,78 @@
+"""Capabilities 5 and 7: an independent review, and a handoff the next session can act on."""
+
+import re
+
+import pytest
+
+from conftest import need, read
+
+GOOD = """# HANDOFF
+## State
+- Branch `task/x`, 2 commits.
+## Decisions
+- kept it small
+## Open questions
+- none
+## Next step
+Reviewer runs tools/review.py.
+## Verification
+- `python -m pytest -q`: 9 passed
+"""
+
+
+@pytest.fixture
+def hc(gate):
+    return gate("handoff_check")
+
+
+# ---------------------------------------------------------------- the learner's gate, unit-tested
+def test_handoff_gate_accepts_a_good_handoff(hc):
+    assert hc.validate_handoff(GOOD, branch="task/x", actual_passed=9) == []
+
+
+def test_handoff_gate_catches_a_false_claim(hc):
+    errors = hc.validate_handoff(GOOD, branch="task/x", actual_passed=7)
+    assert any("claim" in e.lower() for e in errors), errors
+
+
+@pytest.mark.parametrize("mutate,kw", [
+    (lambda s: s.replace("## Open questions\n- none\n", ""), {}),
+    (lambda s: s.replace("- kept it small\n", ""), {}),
+    (lambda s: s.replace("9 passed", "all green"), {}),
+    (lambda s: s, {"branch": "task/other"}),
+    (lambda s: s.replace("kept it small", "TODO"), {}),
+])
+def test_handoff_gate_rejects_incomplete_handoffs(hc, mutate, kw):
+    assert hc.validate_handoff(mutate(GOOD), **kw) != []
+
+
+def test_claimed_count_is_parsed(hc):
+    assert hc.claimed_passed(GOOD) == 9
+    assert hc.claimed_passed(GOOD.replace("9 passed", "no count")) is None
+
+
+# ---------------------------------------------------------------- the learner's HANDOFF.md, against reality
+def test_your_handoff_passes_with_the_measured_test_count(ws, hc, rebuilt, head_tests):
+    r = need(rebuilt)
+    _, passed, _ = need(head_tests)
+    assert hc.validate_handoff(read(ws, "HANDOFF.md"), r.branch, passed) == []
+
+
+def test_handoff_claim_equals_measured_count(ws, head_tests):
+    measured = need(head_tests)[1]
+    m = re.search(r"(\d+)\s+passed", read(ws, "HANDOFF.md").split("## Verification")[-1])
+    assert m, "no 'N passed' in ## Verification"
+    assert int(m.group(1)) == measured, "HANDOFF.md claims a different test count than the suite produces"
+
+
+# ---------------------------------------------------------------- REVIEW.md: a different session reviewed it
+def test_review_was_independent_and_complete(ws):
+    text = read(ws, "REVIEW.md")
+    author = re.search(r"^Author session:\s*(\S+)", text, re.M)
+    reviewer = re.search(r"^Reviewer session:\s*(\S+)", text, re.M)
+    assert author and reviewer, "name the author and reviewer sessions"
+    assert author.group(1) != reviewer.group(1), "the author reviewed their own work"
+    boxes = re.findall(r"^- \[( |x|X)\]", text, re.M)
+    assert len(boxes) >= 6, "the checklist needs at least 6 items"
+    assert all(b.lower() == "x" for b in boxes), "unticked checklist items"
+    assert re.search(r"^Verdict:\s*APPROVE\b", text, re.M)

@@ -1,0 +1,130 @@
+# acme-inference-bench: benchmark and optimise LLM serving for Acme's agent workload (Section 17).
+# Windows: run the python commands shown in the README (PowerShell); make is optional.
+PY      ?= .venv/bin/python
+PYTHON  ?= python3.12
+PORT    ?= 18911
+CONC    ?= 1,2,4,8
+N       ?= 8
+comma   := ,
+-include .env
+export
+export HF_HUB_OFFLINE := 1
+export TRANSFORMERS_VERBOSITY := error
+
+.PHONY: setup test bench bench-hosted summarize
+.PHONY: calc bench-prefix
+.PHONY: sweep
+.PHONY: quantize quality spec draft-model
+.PHONY: plan
+.PHONY: portability-test
+.PHONY: check nat-setup nat-run nat-eval
+.PHONY: tree model workload serve-local speed report
+
+setup:
+	$(PYTHON) -m venv .venv
+	$(PY) -m pip install --quiet --upgrade pip
+	$(PY) -m pip install --quiet -r requirements.txt
+	@echo "setup done: $$($(PY) --version)"
+
+test:
+	$(PY) -m pytest
+
+# make bench TARGET=hosted WORKLOAD=agent CONC=1,2,4 N=8
+TARGET   ?= hosted
+WORKLOAD ?= agent
+bench:
+	$(PY) -m bench.run --target $(TARGET) --workload $(WORKLOAD) --conc $(CONC) --n $(N)
+
+# Hosted NVIDIA API (shared hosted endpoint, includes network): make bench-hosted MODEL=openai/gpt-oss-20b CONC=1,2,4,8 N=8
+MODEL ?= openai/gpt-oss-20b
+bench-hosted:
+	$(PY) -m bench.run --target hosted --model $(MODEL) --workload-file workloads/agent.jsonl --conc $(CONC) --n $(N) --slo laptop $(if $(MAX_TOKENS),--max-tokens $(MAX_TOKENS))
+
+summarize:
+	$(PY) -m bench.summarize
+
+# KV-cache arithmetic from config.json (a calculation, not a measurement)
+calc:
+	$(PY) -m calc.kv --config calc/configs/Qwen2.5-1.5B-Instruct.config.json --prefix 2400 --calls 32 --budget-gib 4
+	@echo ""
+	@echo "the same 2,400-token prefix on bigger models:"
+	@$(PY) -m calc.kv --brief --prefix 2400 --config calc/configs/Qwen2.5-1.5B-Instruct.config.json calc/configs/Qwen2.5-7B.config.json calc/configs/Qwen2.5-72B-Instruct.config.json calc/configs/llama-3.1-70b-instruct-fp8.nvidia.config.json
+
+# Prefix caching: same prompt text, stable part first vs variable part first (needs a running local server)
+BASE_URL ?= http://127.0.0.1:$(PORT)/v1
+bench-prefix:
+	$(PY) -m bench.prefix_cache --base-url $(BASE_URL) --calls 8
+
+# Concurrency sweep. With a running server: make sweep CONC=1,2,4,8,16 LABEL=server
+# Or let the sweep start a server per setting: make sweep PARALLEL=1,8 CONC=1,4,8
+LABEL ?= server
+sweep:
+ifdef PARALLEL
+	@for p in $(subst $(comma), ,$(PARALLEL)); do \
+	  $(PY) -m local.server --quant $(QUANT) --parallel $$p --port $(PORT) --run "$(PY) -m bench.sweep --base-url http://127.0.0.1:$(PORT)/v1 --conc $(CONC) --label parallel=$$p --append --workload-file workloads/agent.jsonl --title 'Agent calls, local server ($(QUANT))'" || exit 1; \
+	done
+else
+	$(PY) -m bench.sweep --base-url $(BASE_URL) --conc $(CONC) --label $(LABEL)
+endif
+
+# Local model variants (Apple silicon, MLX-LM): 8-bit and 4-bit, then sizes
+quantize:
+	VENV_BIN=$(dir $(PY)) bash local/quantize.sh
+
+# Draft model for speculative decoding (about 1 GB from Hugging Face), then its 4-bit version
+draft-model:
+	HF_HUB_OFFLINE=0 $(PY) -m local.draft_model
+	VENV_BIN=$(dir $(PY)) bash local/quantize.sh
+
+spec:
+	$(PY) -m bench.spec
+
+quality:
+	$(PY) -m quality.run
+
+# GPU sizing estimate from public config.json files (theory: needs NVIDIA GPUs to confirm)
+plan:
+	$(PY) -m calc.plan
+
+# The same Acme smoke test against every backend in targets.yaml (one base URL each)
+TARGETS ?= hosted-nim,local
+portability-test:
+	$(PY) -m bench.portability --targets $(TARGETS)
+
+# Is this machine ready? Key masked, hosted model names pinged, local stack checked
+check:
+	@$(PY) scripts/check_env.py
+
+# NeMo Agent Toolkit (separate venv: it pins its own dependencies)
+NAT := .venv-nat/bin
+nat-setup:
+	$(PYTHON) -m venv .venv-nat
+	$(NAT)/python -m pip install --quiet "nvidia-nat[langchain]==1.9.0" nvidia-nat-eval==1.9.0 nvidia-nat-profiler==1.9.0 -e nat/acme_nat_tools
+
+nat-run:
+	NAT_TELEMETRY_DISABLED=1 $(NAT)/nat run --config_file nat/acme_workflow.yml --input "I'm Lena in Berlin. How many weeks of parental leave do I get?"
+
+nat-eval:
+	NAT_TELEMETRY_DISABLED=1 $(NAT)/nat eval --config_file nat/acme_eval.yml
+	$(PY) nat/summarize.py
+
+tree:
+	@$(PYTHON) scripts/tree.py
+
+# Base model into your Hugging Face cache (about 3 GB; this course's Mac already had it)
+model:
+	HF_HUB_OFFLINE=0 $(PY) -c "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen2.5-1.5B-Instruct'))"
+
+workload:
+	$(PY) -m workloads.build
+
+speed:
+	$(PY) -m bench.speed
+
+# Local OpenAI-compatible server (mlx_lm.server, Apple GPU): make serve-local QUANT=q8 PARALLEL=4
+QUANT ?= q8
+serve-local:
+	$(PY) -m local.server --quant $(QUANT) --parallel $(or $(PARALLEL),4) --port $(PORT)
+
+report:
+	$(PY) -m bench.report

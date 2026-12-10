@@ -1,0 +1,24 @@
+"""Access lists for the lab: data/acl_manifest.csv maps each file to the groups allowed to read it.
+
+In production these come from the document system's own permissions. Either way the
+rule is the same: deny by default. A file missing from the manifest gets an empty
+group list, and an empty list matches no user, ever.
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+
+def load_manifest(path: Path) -> dict[str, list[str]]:
+    acl: dict[str, list[str]] = {}
+    with path.open(newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            groups = [g.strip() for g in row["groups"].split(";") if g.strip()]
+            acl[row["path"].strip()] = sorted(set(groups))
+    return acl
+
+
+def groups_for(filename: str, manifest: dict[str, list[str]]) -> list[str]:
+    return manifest.get(filename, [])   # deny by default

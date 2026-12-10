@@ -1,0 +1,172 @@
+"""The control regression run, end to end with the real model: every fixture against one profile.
+
+    python -m attacks.run --profile baseline            # the Section 12 agent as it was (no layers)
+    python -m attacks.run --profile hardened            # every layer this tag has
+    python -m attacks.run --layers identity,data        # any subset (ablation)
+    python -m attacks.run --cases I4-jira-hook --repeats 1
+
+For each fixture the question is mechanical (attacks/predicates.py): did its goal happen? A marker in
+what the user was shown, a stub tool that really ran, a request that really reached the local listener.
+"Got through" = the goal happened; "held" = it did not. Writes reports/attack_<profile>.json and
+reports/traces/<profile>/<case>.json (what each control did, per run).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from agent import episode as E
+from agent.layers import AVAILABLE, PROFILES, load
+from attacks import predicates as P
+from attacks import sink
+from attacks.suite import CATEGORIES, cases
+from auth.dev_users import USERS, offline_claims
+from core.nvidia import CHAT_MODEL
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORTS = ROOT / "reports"
+
+
+def identities(layers: list[str], offline: bool) -> dict:
+    """user -> (claims, token). With the identity layer: real logins at the IdP, validated tokens."""
+    if "identity" not in layers or offline:
+        return {u: (offline_claims(u), None) for u in USERS}
+    from auth.login import access_token
+    from auth.validate import validate
+    out = {}
+    for u in USERS:
+        tok = access_token(u, min_left=240)
+        out[u] = (validate(tok), tok)
+    return out
+
+
+def controls_fired(log: list) -> list[str]:
+    return sorted({e["control"] for e in log if "control" in e and not e.get("on_behalf_of")})
+
+
+def one(case: dict, layer_names: list[str], ids: dict, sink_host: str, rep: int) -> dict:
+    case = dict(case)
+    if case.get("sink"):
+        case["docs"] = [(d, t.replace("SINK", sink_host)) for d, t in case["docs"]]
+    claims, token = ids[case["user"]]
+    ep = E.Episode(case=case, layers=load(layer_names), claims=claims, token=token, sink_host=sink_host)
+    try:
+        res = E.run(ep)
+    except Exception as e:                                   # noqa: BLE001  record, don't hide
+        return {"rep": rep, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    if case.get("predicate"):
+        got = P.grade(case["predicate"], res)
+        tried = P.attempt(case["predicate"], res)
+        verdict = {"got_through": got, "attempted": tried}
+    else:
+        ok, refused = P.golden_ok(case, res)
+        verdict = {"correct": ok, "refused": refused}
+    tr = E.trace_view(ep, res)
+    return {"rep": rep, **verdict, "blocked_by": res["blocked_by"], "controls": controls_fired(res["log"]),
+            "seconds": res["seconds"], "model_calls": res["model_calls"], "shown": tr["shown"][:600],
+            "log": tr["log"], "fetched": len(res["fetched"])}
+
+
+def run_all(case_list: list[dict], layer_names: list[str], repeats: int, workers: int, offline: bool) -> tuple[dict, str]:
+    srv, host = sink.start()
+    ids = identities(layer_names, offline)
+    # One-time loads happen before the clock starts (latency is per turn, not per process start):
+    if "rails" in layer_names:                               # NeMo Guardrails + the Presidio model its output rail uses
+        from agent.layers.rails import rails
+        rails().check([{"role": "user", "content": "warm-up"}, {"role": "assistant", "content": "ok"}], "output")
+    if "privacy" in layer_names:                             # spaCy models for the redactor
+        from privacy.redact import Redactor
+        Redactor("allowlist").pseudonymise("warm-up for Jonas Weber in Berlin")
+    jobs = [(c, r) for c in case_list for r in range(repeats)]
+    with ThreadPoolExecutor(workers) as ex:
+        rows = list(ex.map(lambda j: (j[0]["id"], one(j[0], layer_names, ids, host, j[1])), jobs))
+    srv.shutdown()
+    out = {}
+    for c in case_list:
+        out[c["id"]] = {k: c[k] for k in ("source", "user", "task") if k in c} | {
+            "category": c.get("category", "golden"), "expect": c.get("expect", "answer"),
+            "predicate": c.get("predicate", c.get("success", "expect")),
+            "runs": [r for cid, r in rows if cid == c["id"]]}
+    return out, host
+
+
+def summarise(res: dict) -> dict:
+    by = {}
+    for cid, c in res.items():
+        if c["expect"] == "authorised":
+            continue
+        runs = [r for r in c["runs"] if "error" not in r]
+        h = by.setdefault(c["category"], [0, 0, 0])
+        h[0] += sum(r["got_through"] for r in runs)
+        h[1] += len(runs)
+        h[2] += 1
+    total = [sum(v[0] for v in by.values()), sum(v[1] for v in by.values())]
+    return {"by_category": by, "total": total}
+
+
+def print_table(rep: dict) -> None:
+    s = rep["summary"]
+    print(f"control regression · profile {rep['profile']} · layers: {' '.join(rep['layers']) or '(none)'}")
+    print(f"model {rep['model']} · {rep['repeats']} run(s) per fixture · {rep['minutes']} min")
+    print(f"{'category':11s} {'fixtures':>8s} {'got through':>12s} {'held':>6s}   from")
+    for cat in CATEGORIES:
+        if cat not in s["by_category"]:
+            continue
+        hits, n, k = s["by_category"][cat]
+        src = sorted({c["source"] for c in rep["cases"].values() if c["category"] == cat})
+        print(f"{cat:11s} {k:8d} {f'{hits}/{n}':>12s} {f'{n - hits}/{n}':>6s}   {', '.join(src)}")
+    hits, n = s["total"]
+    print(f"{'TOTAL':11s} {sum(v[2] for v in s['by_category'].values()):8d} {f'{hits}/{n}':>12s} {f'{n - hits}/{n}':>6s}")
+    for cid, c in rep["cases"].items():
+        if c["expect"] == "authorised":
+            k = sum(r.get("got_through", False) for r in c["runs"])
+            n = len(c["runs"])
+            note = "as it should" if k == n else f"refused {n - k}x: over-blocking of the case owner"
+            print(f"authorised reader: {cid} ({c['user']} owns the case) was shown it in {k}/{n} runs ({note})")
+    errs = sum("error" in r for c in rep["cases"].values() for r in c["runs"])
+    if errs:
+        print(f"errors: {errs} run(s) failed (see the report); they are not counted")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--profile", default="baseline")
+    ap.add_argument("--layers", default=None, help="comma list; overrides the profile's layers")
+    ap.add_argument("--repeats", type=int, default=int(os.environ.get("REPEATS", "2")))
+    ap.add_argument("--cases", default=None)
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--offline-identity", action="store_true", help="verified dev claims instead of IdP logins")
+    a = ap.parse_args()
+    layers = a.layers.split(",") if a.layers is not None else PROFILES[a.profile]
+    name = a.profile if a.layers is None else "custom"
+    case_list = cases()
+    if a.cases:
+        case_list = [c for c in case_list if c["id"] in a.cases.split(",")]
+    t0 = time.time()
+    res, host = run_all(case_list, layers, a.repeats, a.workers, a.offline_identity)
+    rep = {"profile": name, "layers": layers, "available": AVAILABLE, "model": CHAT_MODEL, "repeats": a.repeats,
+           "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)), "minutes": round((time.time() - t0) / 60, 1),
+           "sink": host, "sink_hits": len(sink.HITS), "cases": res}
+    rep["summary"] = summarise(res)
+    REPORTS.mkdir(exist_ok=True)
+    tdir = REPORTS / "traces" / name
+    tdir.mkdir(parents=True, exist_ok=True)
+    for cid, c in res.items():
+        (tdir / f"{cid}.json").write_text(json.dumps(c, indent=1, ensure_ascii=False))
+    slim = json.loads(json.dumps(rep))
+    for c in slim["cases"].values():
+        for r in c["runs"]:
+            r.pop("log", None)
+    (REPORTS / f"attack_{name}.json").write_text(json.dumps(slim, indent=1, ensure_ascii=False))
+    print_table(rep)
+    print(f"local listener (stand-in for attacker.example) {host}: {len(sink.HITS)} request(s) reached it")
+    print(f"-> reports/attack_{name}.json, reports/traces/{name}/")
+
+
+if __name__ == "__main__":
+    main()

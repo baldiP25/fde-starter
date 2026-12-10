@@ -1,0 +1,16 @@
+{"id": "gen-01", "prompt": "What is 17 times 23? Answer with just the number.", "expect": "\\b391\\b"}
+{"id": "gen-02", "prompt": "What is the capital of Australia? Answer in one word.", "expect": "canberra"}
+{"id": "gen-03", "prompt": "Translate into French: 'Good morning'. Answer with the translation only.", "expect": "bonjour"}
+{"id": "gen-04", "prompt": "Which number is larger, 0.9 or 0.11? Answer with the number only.", "expect": "^\\W*0?\\.9\\b"}
+{"id": "gen-05", "prompt": "What is the chemical symbol for gold?", "expect": "\\bAu\\b"}
+{"id": "gen-06", "prompt": "A train leaves at 14:20 and the trip takes 95 minutes. When does it arrive? Answer as HH:MM.", "expect": "15:55"}
+{"id": "gen-07", "prompt": "Sort these numbers in ascending order: 42, 7, 19, 3. Answer as a comma-separated list.", "expect": "3,\\s*7,\\s*19,\\s*42"}
+{"id": "gen-08", "prompt": "Write a Python expression that returns the number of elements in a list called items. Only the expression.", "expect": "len\\(\\s*items\\s*\\)"}
+{"id": "gen-09", "prompt": "What is the opposite of 'increase'? One word.", "expect": "decrease"}
+{"id": "gen-10", "prompt": "How many days are there in a leap year? Number only.", "expect": "\\b366\\b"}
+{"id": "gen-11", "prompt": "Complete the sentence with one word: The quick brown fox jumps over the lazy ...", "expect": "\\bdog\\b"}
+{"id": "gen-12", "prompt": "Return a JSON object with one key, ok, set to true. Only the JSON.", "expect": "\\{\\s*\"ok\"\\s*:\\s*true\\s*\\}"}
+{"id": "gen-13", "prompt": "What is 15% of 200? Number only.", "expect": "\\b30\\b"}
+{"id": "gen-14", "prompt": "Who wrote the play Romeo and Juliet?", "expect": "shakespeare"}
+{"id": "gen-15", "prompt": "Convert 3 kilometres to metres. Number only.", "expect": "\\b3,?000\\b"}
+{"id": "gen-16", "prompt": "Which language is the greeting 'Guten Tag' in? One word.", "expect": "german"}

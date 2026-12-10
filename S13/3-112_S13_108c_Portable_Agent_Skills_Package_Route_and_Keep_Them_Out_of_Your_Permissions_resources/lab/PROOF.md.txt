@@ -1,0 +1,70 @@
+# PROOF — what was actually run (2026-11-02, macOS, Apple Silicon)
+
+Environment: a fresh venv in `$TMPDIR/s13-7c-agent-skills/venv` created with `python3.12 -m venv` and
+`python -m pip install pytest==9.2.0 PyYAML==6.0.3`.
+
+```
+$ python --version
+Python 3.12.14
+$ python -m pip freeze
+iniconfig==2.3.1
+packaging==26.3
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+PyYAML==6.0.3
+```
+
+All commands below were run from `lab/` with `PYTHONDONTWRITEBYTECODE=1`. Outputs are copied, not retyped
+(long FAILED lists shortened with `…` where marked).
+
+```
+$ python tools/make_broken.py
+broken/: defect in skillkit/route.py
+broken-permissions/: defect in skillkit/validate.py
+
+$ LAB_TARGET=starter python -m pytest -q
+… (97 FAILED lines; every failure is a NotImplementedError naming its TODO, e.g.
+   "NotImplementedError: TODO 2: check_name" ×38, "TODO 16: install" ×12, "TODO 12: permission_claims" ×10,
+   "TODO 9: route" ×8, "TODO 13: rule_matches" ×7, "TODO 14: decide" ×6, "TODO 15: parse_version" ×5, …)
+97 failed, 4 passed in 0.43s
+
+$ LAB_TARGET=solution python -m pytest -q
+101 passed in 0.33s
+
+$ LAB_TARGET=broken python -m pytest -q          # router never reports a tie
+FAILED tests/test_02_route.py::test_near_tie_is_ambiguous - AssertionError: a...
+FAILED tests/test_02_route.py::test_v1_misroutes_and_v2_routes_everything - A...
+FAILED tests/test_05_end_to_end.py::test_cli_route_v1_vs_v2 - AssertionError:...
+3 failed, 98 passed in 0.33s
+
+$ LAB_TARGET=broken-permissions python -m pytest -q   # validator skips permission claims
+FAILED tests/test_03_permissions.py::test_validator_rejects_permission_claim
+FAILED tests/test_04_lifecycle.py::test_invalid_skill_is_refused - Failed: DI...
+FAILED tests/test_05_end_to_end.py::test_cli_fails_each_bad_skill_for_the_right_reason[deploy-hotfix-PERMISSION_CLAIM]
+FAILED tests/test_05_end_to_end.py::test_cli_lifecycle_round_trip - Assertion...
+4 failed, 97 passed in 0.30s
+
+$ python -m pytest -q                            # no LAB_TARGET -> starter
+97 failed, 4 passed in 0.39s
+
+$ LAB_TARGET=nope python -m pytest -q            # a wrong target stops the session instead of guessing
+E   pytest.UsageError: LAB_TARGET workspace <lab>/nope has no skillkit/ package
+```
+(The last path is shortened to `<lab>` here; the real message prints the absolute path.)
+
+Counts per file (collected with `LAB_TARGET=solution python -m pytest -q --collect-only`):
+test_01_validate 29 · test_02_route 12 · test_03_permissions 25 · test_04_lifecycle 22 · test_05_end_to_end 13 = **101**.
+
+| Workspace | Expected | Observed |
+|---|---|---|
+| starter | fails meaningfully | 97 failed, 4 passed (the 4 passing tests exercise the given frontmatter loader) |
+| solution | all pass | 101 passed |
+| broken | fails the ambiguity tests | exactly 3 failed: near-tie, v1 ambiguity count, CLI v1 output |
+| broken-permissions | fails the permission-claim tests | exactly 4 failed: validator, install refusal, CLI bad-skill row, CLI lifecycle |
+
+The same four runs were recorded on camera (`casts/07-grade.json`) from a fresh copy of `lab/` in a scratch
+"home" with its own venv built from `requirements.txt`: starter `97 failed, 4 passed in 0.45s`, solution
+`101 passed in 0.34s`, broken `3 failed, 98 passed in 0.35s`, broken-permissions `4 failed, 97 passed in 0.32s`.
+
+Not run: Windows and Linux steps in README (written, not executed); `optional-live/` (pending owner approval).

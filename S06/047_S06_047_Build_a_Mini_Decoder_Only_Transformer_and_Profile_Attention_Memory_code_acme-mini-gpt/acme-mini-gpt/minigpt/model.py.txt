@@ -1,0 +1,191 @@
+"""The mini GPT: a small decoder-only Transformer.
+
+block = RMSNorm -> attention -> residual -> RMSNorm -> SwiGLU MLP -> residual   (pre-norm)
+positions: RoPE inside attention; output head tied to the token embedding.
+causal=True is the GPT; causal=False turns the same blocks into a mini encoder (Video 4).
+moe=True swaps each block's MLP for a mixture of experts (Video 5).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from minigpt.attention import MultiHeadAttention, rope_tables
+
+
+@dataclass
+class GPTConfig:
+    vocab_size: int = 2048
+    block_size: int = 256      # training context, in tokens
+    n_layer: int = 4
+    d_model: int = 256
+    n_head: int = 8            # query heads of 32
+    n_kv_head: int = 2         # 8 = MHA, 2 = GQA, 1 = MQA
+    d_ff: int = 1024
+    causal: bool = True
+    moe: bool = False
+    n_experts: int = 4
+    top_k: int = 2
+    aux_coef: float = 0.01
+    rope_len: int = 2048       # positions with RoPE tables (generation may run past block_size)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-6):
+        super().__init__()
+        self.eps, self.weight = eps, nn.Parameter(torch.ones(d))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+class SwiGLU(nn.Module):
+    """Gated MLP: down(silu(gate(x)) * up(x))."""
+
+    def __init__(self, d_model, d_ff):
+        super().__init__()
+        self.gate = nn.Linear(d_model, d_ff, bias=False)
+        self.up = nn.Linear(d_model, d_ff, bias=False)
+        self.down = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+
+class MoEMLP(nn.Module):
+    """E expert MLPs + a router that sends each token to its top-k experts."""
+
+    def __init__(self, d_model, d_ff, n_experts=4, top_k=2):
+        super().__init__()
+        self.n_experts, self.top_k = n_experts, top_k
+        self.router = nn.Linear(d_model, n_experts, bias=False)
+        self.experts = nn.ModuleList(
+            nn.Sequential(nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model))
+            for _ in range(n_experts))
+
+    def forward(self, x):                                  # x: (tokens, d_model)
+        probs = F.softmax(self.router(x), dim=-1)          # (tokens, E)
+        weight, idx = probs.topk(self.top_k, dim=-1)       # pick k experts per token
+        weight = weight / weight.sum(-1, keepdim=True)     # renormalise over the k
+        out = torch.zeros_like(x)
+        for e, expert in enumerate(self.experts):
+            tok, slot = (idx == e).nonzero(as_tuple=True)  # tokens routed to e
+            if tok.numel():
+                out[tok] += weight[tok, slot, None] * expert(x[tok])
+        # Load-balancing loss (Switch Transformer): E * sum_e f_e * P_e
+        f = F.one_hot(idx, self.n_experts).float().sum(1).mean(0) / self.top_k
+        P = probs.mean(0)
+        aux = self.n_experts * (f * P).sum()               # = 1.0 when balanced
+        return out, aux, idx
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.norm1, self.norm2 = RMSNorm(cfg.d_model), RMSNorm(cfg.d_model)
+        self.attn = MultiHeadAttention(cfg.d_model, cfg.n_head, cfg.n_kv_head, causal=cfg.causal)
+        self.mlp = MoEMLP(cfg.d_model, cfg.d_ff, cfg.n_experts, cfg.top_k) if cfg.moe else SwiGLU(cfg.d_model, cfg.d_ff)
+
+    def forward(self, x, cache=None, rope=None):
+        x = x + self.attn(self.norm1(x), cache, rope)
+        h = self.norm2(x)
+        if isinstance(self.mlp, MoEMLP):
+            B, T, D = h.shape
+            y, aux, idx = self.mlp(h.reshape(B * T, D))
+            return x + y.view(B, T, D), aux, idx
+        return x + self.mlp(h), None, None
+
+
+class MiniGPT(nn.Module):
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
+        self.norm = RMSNorm(cfg.d_model)
+        self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.head.weight = self.tok_emb.weight  # weight tying
+        cos, sin = rope_tables(cfg.d_model // cfg.n_head, cfg.rope_len)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.apply(self._init)
+        self.expert_idx = []  # MoE routing of the last forward pass, per layer
+
+    @staticmethod
+    def _init(m):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, std=0.02)
+        if isinstance(m, nn.Linear) and m.bias is not None:
+            nn.init.zeros_(m.bias)
+
+    def n_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def forward(self, idx, targets=None, caches=None, start=0):
+        B, T = idx.shape
+        rope = (self.rope_cos[start:start + T], self.rope_sin[start:start + T])
+        x = self.tok_emb(idx)
+        aux_total, self.expert_idx = 0.0, []
+        for i, block in enumerate(self.blocks):
+            x, aux, eidx = block(x, None if caches is None else caches[i], rope)
+            if aux is not None:
+                aux_total = aux_total + aux
+                self.expert_idx.append(eidx)
+        logits = self.head(self.norm(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+            if self.cfg.moe:
+                loss = loss + self.cfg.aux_coef * aux_total / self.cfg.n_layer
+        return logits, loss
+
+
+@torch.no_grad()
+def generate(model: MiniGPT, idx, max_new_tokens, temperature=0.8, top_k=40, use_cache=True, generator=None,
+             stop_id=None):
+    """Sample max_new_tokens after idx [1, T]. use_cache=False re-runs the whole sequence every step."""
+    model.eval()
+
+    def pick(logits):
+        logits = logits[:, -1, :]
+        if temperature == 0:
+            return logits.argmax(-1, keepdim=True)
+        logits = logits / temperature
+        if top_k:
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits[logits < v[:, [-1]]] = float("-inf")
+        probs = F.softmax(logits, dim=-1)
+        return torch.multinomial(probs.cpu(), 1, generator=generator).to(idx.device)
+
+    if not use_cache:
+        for _ in range(max_new_tokens):
+            logits, _ = model(idx)                       # the whole sequence, every step
+            nxt = pick(logits)
+            idx = torch.cat([idx, nxt], dim=1)
+            if stop_id is not None and nxt.item() == stop_id:
+                break
+        return idx
+    caches = [{} for _ in model.blocks]
+    logits, _ = model(idx, caches=caches)                # prefill: the prompt in one pass
+    for _ in range(max_new_tokens):
+        nxt = pick(logits)
+        idx = torch.cat([idx, nxt], dim=1)
+        if stop_id is not None and nxt.item() == stop_id:
+            break
+        logits, _ = model(nxt, caches=caches, start=idx.size(1) - 1)  # decode: only the newest token
+    return idx
+
+
+def save(model: MiniGPT, path, **extra) -> None:
+    torch.save({"config": asdict(model.cfg), "model": model.state_dict(), **extra}, path)
+
+
+def load(path, device="cpu") -> tuple[MiniGPT, dict]:
+    ck = torch.load(path, map_location=device, weights_only=True)
+    model = MiniGPT(GPTConfig(**ck["config"])).to(device)
+    model.load_state_dict(ck["model"])
+    return model.eval(), ck

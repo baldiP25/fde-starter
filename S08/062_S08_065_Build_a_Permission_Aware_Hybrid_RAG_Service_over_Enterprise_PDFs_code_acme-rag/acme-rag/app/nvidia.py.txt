@@ -1,0 +1,80 @@
+"""A small client for the NVIDIA API (OpenAI-compatible): embeddings and chat.
+
+Plain httpx, so every request is visible. Retries 429, 5xx and dropped connections.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Literal
+
+import httpx
+
+from app.config import settings
+
+RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+class NvidiaError(RuntimeError):
+    pass
+
+
+def _post(path: str, payload: dict[str, Any], timeout: float = 45.0, attempts: int = 5) -> dict[str, Any]:
+    if not settings.nvidia_api_key:
+        raise NvidiaError("NVIDIA_API_KEY is not set. Copy .env.example to .env and add your key.")
+    headers = {"Authorization": f"Bearer {settings.nvidia_api_key}", "Accept": "application/json"}
+    url = settings.nvidia_base_url.rstrip("/") + path
+    delay = 2.0
+    for attempt in range(1, attempts + 1):
+        try:
+            # A hard cap per attempt: a stalled response is retried instead of waiting forever.
+            r = httpx.post(url, headers=headers, json=payload, timeout=httpx.Timeout(timeout, connect=10.0))
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code not in RETRY_STATUS:
+                raise NvidiaError(f"{path} -> HTTP {r.status_code}: {r.text[:300]}")
+        except (httpx.TransportError, json.JSONDecodeError):
+            if attempt == attempts:
+                raise
+        if attempt == attempts:
+            raise NvidiaError(f"{path} failed after {attempts} attempts (last HTTP {r.status_code})")
+        time.sleep(delay)
+        delay *= 2
+    raise AssertionError("unreachable")
+
+
+def embed(texts: list[str], input_type: Literal["query", "passage"], batch: int = 16) -> list[list[float]]:
+    """Dense embeddings. Queries and passages are embedded differently (asymmetric model)."""
+    out: list[list[float]] = []
+    for i in range(0, len(texts), batch):
+        data = _post("/embeddings", {
+            "model": settings.embed_model,
+            "input": texts[i:i + batch],
+            "input_type": input_type,
+            "encoding_format": "float",
+            "truncate": "END",
+        })
+        out += [d["embedding"] for d in sorted(data["data"], key=lambda d: d["index"])]
+    return out
+
+
+def chat(messages: list[dict[str, str]], model: str | None = None, max_tokens: int = 1200,
+         temperature: float = 0.0) -> str:
+    data = _post("/chat/completions", {
+        "model": model or settings.chat_model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    })
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def chat_json(messages: list[dict[str, str]], model: str | None = None, max_tokens: int = 1500) -> Any:
+    """Chat, then parse the first JSON object in the reply (models sometimes wrap it in prose)."""
+    text = chat(messages, model=model, max_tokens=max_tokens)
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        raise NvidiaError(f"expected JSON, got: {text[:200]}")
+    return json.loads(match.group(0))

@@ -1,0 +1,12 @@
+id: NET-OFFICE-01
+title: Office network and Wi-Fi
+owner: IT-Network
+
+## Networks
+Staff use the ACME-SECURE Wi-Fi with their Acme account. Guests use ACME-GUEST, with a daily code from reception.
+
+## Outages
+If Wi-Fi or wired network is down for a floor or a whole office, report it as P1 to IT-Network; the on-site technician responds within 30 minutes during office hours.
+
+## Internal sites
+If an internal site such as wiki.acme.example does not resolve for one person, flush the DNS cache and reconnect; if it persists, it is a P3 ticket for IT-Network.

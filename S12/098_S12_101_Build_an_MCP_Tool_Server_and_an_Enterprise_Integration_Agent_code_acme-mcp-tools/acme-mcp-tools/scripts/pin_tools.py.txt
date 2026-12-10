@@ -1,0 +1,103 @@
+"""Pin an MCP server's tool definitions by hash; refuse to use it if they change (rug-pull protection).
+
+    python scripts/pin_tools.py pin    [--url URL] [--lock tools.lock.json]   # after a human approved the tools
+    python scripts/pin_tools.py verify [--url URL] [--lock tools.lock.json]   # before every use: exit 1 on any change
+
+The hash covers everything the model reads: name, title, description, inputSchema,
+outputSchema and annotations, as canonical JSON (sorted keys, no whitespace).
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dev_tokens import mint  # noqa: E402
+
+PV = "2026-07-28"
+FIELDS = ("name", "title", "description", "inputSchema", "outputSchema", "annotations")
+
+
+def list_tools(url: str, token: str) -> list[dict]:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": PV,
+        "io.modelcontextprotocol/clientInfo": {"name": "acme-pin", "version": "0.1"},
+        "io.modelcontextprotocol/clientCapabilities": {}}}}
+    r = httpx.post(url, json=body, timeout=10, headers={
+        "Authorization": f"Bearer {token}", "MCP-Protocol-Version": PV, "Mcp-Method": "tools/list",
+        "Accept": "application/json, text/event-stream"})
+    r.raise_for_status()
+    return r.json()["result"]["tools"]
+
+
+def pinned_view(tool: dict) -> dict:
+    return {k: tool[k] for k in FIELDS if k in tool}
+
+
+def digest(tool: dict) -> str:
+    canon = json.dumps(pinned_view(tool), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(canon.encode()).hexdigest()
+
+
+def pin(tools: dict, lock: Path) -> int:
+    lock.write_text(json.dumps({n: {"hash": digest(t), "definition": pinned_view(t)}
+                                for n, t in sorted(tools.items())}, indent=2) + "\n")
+    for n, t in sorted(tools.items()):
+        print(f"pinned  {n:<26} {digest(t)[:19]}")
+    print(f"wrote {lock}")
+    return 0
+
+
+def verify(tools: dict, lock: Path) -> int:
+    pins = json.loads(lock.read_text())
+    bad = 0
+    for n in sorted(set(pins) | set(tools)):
+        if n not in tools:
+            print(f"REMOVED {n}")
+            bad += 1
+            continue
+        if n not in pins:
+            print(f"NEW     {n:<26} not approved")
+            bad += 1
+            continue
+        now = digest(tools[n])
+        if now == pins[n]["hash"]:
+            print(f"ok      {n:<26} {now[:19]}")
+            continue
+        bad += 1
+        old_def, new_def = pins[n]["definition"], pinned_view(tools[n])
+        changed = [k for k in FIELDS if old_def.get(k) != new_def.get(k)]
+        print(f"CHANGED {n:<26} {pins[n]['hash'][:19]} -> {now[:19]}  fields: {', '.join(changed)}")
+        if "description" in changed:
+            for line in difflib.unified_diff([old_def.get("description", "")], [new_def.get("description", "")],
+                                             "pinned", "server now", lineterm="", n=0):
+                print("        " + line)
+        if "inputSchema" in changed:
+            added = set(new_def["inputSchema"].get("properties", {})) - set(old_def["inputSchema"].get("properties", {}))
+            if added:
+                print(f"        new parameters: {', '.join(sorted(added))}")
+    print("verdict:", "REFUSE: re-review and re-approve before use" if bad else "all tools match their pins")
+    return 1 if bad else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["pin", "verify"])
+    ap.add_argument("--url", default="http://127.0.0.1:8200/mcp")
+    ap.add_argument("--lock", default="tools.lock.json")
+    ap.add_argument("--keys", default=None, help="dev key directory (default: $ACME_DEV_KEYS or .devkeys)")
+    a = ap.parse_args()
+    token = mint("pin-check", "incidents:read", aud=a.url, d=Path(a.keys) if a.keys else None)
+    tools = {t["name"]: t for t in list_tools(a.url, token)}
+    return pin(tools, Path(a.lock)) if a.mode == "pin" else verify(tools, Path(a.lock))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

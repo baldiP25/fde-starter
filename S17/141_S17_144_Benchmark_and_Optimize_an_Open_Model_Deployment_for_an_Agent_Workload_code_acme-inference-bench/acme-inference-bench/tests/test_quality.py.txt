@@ -1,0 +1,39 @@
+"""Graders, speculative acceptance replay, divergence check (s17-v4). No model needed."""
+from bench.spec import first_divergence
+from local.models import acceptance
+from quality import graders as G
+
+CASE = {"family": "hr", "facts": [["16 weeks", "sixteen weeks"]], "citations": ["hr#p14"],
+        "context": [{"id": "hr#p14", "text": "Germany: 16 weeks"}, {"id": "hr#p10", "text": "laptops"}]}
+
+
+def test_qa_all_five_pass_and_fail():
+    good = '{"answer": "You get 16 weeks.", "citations": ["hr#p14"]}'
+    g = G.grade_qa(CASE, good)
+    assert G.qa_all_five(g)
+    bad = G.grade_qa(CASE, 'You get 16 weeks [hr#p14].')          # facts right, format broken
+    assert bad["required_facts"] and not bad["json_schema"] and not G.qa_all_five(bad)
+    made_up = G.grade_qa(CASE, '{"answer": "16 weeks", "citations": ["<source id>"]}')
+    assert not made_up["citations_subset"]
+
+
+def test_triage_envelope():
+    item = {"category": "payments", "priority": "P1", "team": "Payments-OnCall", "policy_refs": ["PAY-RB-4012"]}
+    out = '```json\n{"category": "payments", "priority": "P2", "team": "Payments-OnCall", "reply": "Retry once.", "policy_refs": ["PAY-RB-4012"]}\n```'
+    g = G.grade_triage(item, out)
+    assert g["valid"] and g["team"] and g["policy"] and not g["priority"]
+    assert not G.grade_triage(item, "not json")["valid"]
+
+
+def test_acceptance_replay():
+    # k=3: round 1 accepts 2 drafts + 1 target token; round 2 accepts 3 + 1
+    flags = [True, True, False, True, True, True, False]
+    a = acceptance(flags, 3, 100)
+    assert a["proposed"] == 6 and a["accepted"] == 5 and a["rounds"] == 2
+    assert a["tokens_per_target_pass"] == 3.5
+
+
+def test_first_divergence():
+    assert first_divergence([1, 2, 3], [1, 2, 3]) is None
+    assert first_divergence([1, 2, 4], [1, 2, 3]) == 2
+    assert first_divergence([1, 2], [1, 2, 3]) == 2

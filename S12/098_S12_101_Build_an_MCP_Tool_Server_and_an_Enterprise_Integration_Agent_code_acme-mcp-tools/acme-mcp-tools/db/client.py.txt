@@ -1,0 +1,113 @@
+"""Safe read-only database access for the Finance agent (PostgreSQL 16 + psycopg 3).
+
+The agent never sends SQL. It names a query_id and passes values; this module owns the SQL,
+binds every value, maps sort keys through an allow-list, caps rows, and runs as finance_ro with
+app.department set from the VERIFIED caller (row-level security), never from model output.
+The same shape ports to Oracle (python-oracledb, :name binds, call_timeout) and SQL Server
+(pyodbc, ? binds, Encrypt=yes): see db/*_reference.py (reference, not run in this course).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import date, datetime
+from decimal import Decimal
+
+import psycopg
+from psycopg import sql
+
+PG_PORT = os.environ.get("ACME_PG_PORT", "55442")
+DSN_RO = os.environ.get("ACME_FIN_RO_DSN",
+                        f"host=127.0.0.1 port={PG_PORT} dbname=acme_finance user=finance_ro password=dev-only-ro")
+
+MAX_ROWS = 100
+
+# Identifiers never come from the model: model-facing names map to fixed SQL identifiers.
+SORT_COLUMNS = {"amount": "amount_eur", "day": "day", "id": "id"}
+
+QUERIES = {
+    "failed_payments": (
+        "SELECT id, region, amount_eur, error_code FROM v_payments "
+        "WHERE status = 'failed' AND region = %(region)s AND day = %(day)s "
+        "ORDER BY {sort} DESC FETCH FIRST %(limit)s ROWS ONLY"
+    ),
+    "payments_on_day": (
+        "SELECT id, region, amount_eur, status FROM v_payments "
+        "WHERE day = %(day)s ORDER BY {sort} FETCH FIRST %(limit)s ROWS ONLY"
+    ),
+    "revenue_lost": (
+        "SELECT region, count(*) AS failed, sum(amount_eur) AS eur FROM v_payments "
+        "WHERE status = 'failed' AND error_code = %(error_code)s AND day = %(day)s "
+        "GROUP BY region ORDER BY region FETCH FIRST %(limit)s ROWS ONLY"
+    ),
+}
+
+
+class QueryRejected(ValueError):
+    pass
+
+
+def run_readonly(query_id: str, params: dict, *, department: str, sort: str = "id", max_rows: int = MAX_ROWS) -> dict:
+    """Run a named, parameterized query as finance_ro. `department` comes from the verified user."""
+    if query_id not in QUERIES:
+        raise QueryRejected(f"unknown query_id {query_id!r}")
+    if sort not in SORT_COLUMNS:
+        raise QueryRejected(f"sort must be one of {sorted(SORT_COLUMNS)}")
+    query = sql.SQL(QUERIES[query_id]).format(sort=sql.Identifier(SORT_COLUMNS[sort]))
+    bound = {**params, "limit": max_rows + 1}          # one extra row tells us we truncated
+    t0 = time.perf_counter()
+    with psycopg.connect(DSN_RO, connect_timeout=5) as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('app.department', %s, true)", [department])
+            rows = conn.execute(query, bound).fetchall()
+    return {
+        "query_id": query_id,
+        "rows": rows[:max_rows],
+        "row_count": min(len(rows), max_rows),
+        "truncated": len(rows) > max_rows,
+        "ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+# ---------------------------------------------------------------- guarded ad-hoc reads (Video 8)
+SENSITIVE_COLUMNS = {"customer_email", "card_last4", "salary_eur", "employee"}
+
+
+def cell(v):
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, (date, datetime)):
+        return v.isoformat()
+    return v
+
+
+def run_ro(query: str, params: dict | None = None, *, department: str, max_rows: int = 200) -> dict:
+    """Run one SELECT that already passed a2a_finance.sql_guard (or a fixed template) as finance_ro:
+    read-only transaction, 2 s statement timeout, app.department from the VERIFIED user, row cap.
+    Returns {"ok": False, sqlstate, error, message} instead of raising, so the ladder can repair or refuse."""
+    t0 = time.perf_counter()
+    try:
+        with psycopg.connect(DSN_RO, connect_timeout=5) as conn:
+            with conn.transaction():
+                conn.execute("SET LOCAL statement_timeout = '2s'")
+                conn.execute("SELECT set_config('app.department', %s, true)", [department])
+                cur = conn.execute(query, params)
+                cols = [d.name for d in cur.description] if cur.description else []
+                rows = cur.fetchmany(max_rows + 1) if cur.description else []
+    except psycopg.Error as e:
+        return {"ok": False, "sqlstate": e.sqlstate, "error": type(e).__name__, "message": str(e).splitlines()[0][:200],
+                "ms": round((time.perf_counter() - t0) * 1000, 1)}
+    return {"ok": True, "columns": cols, "rows": [[cell(v) for v in r] for r in rows[:max_rows]],
+            "row_count": min(len(rows), max_rows), "truncated": len(rows) > max_rows,
+            "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    qid, *kv = sys.argv[1:]
+    params = dict(a.split("=", 1) for a in kv)
+    dept = params.pop("department", "finance")
+    print(json.dumps(run_readonly(qid, params, department=dept), default=str, indent=1))

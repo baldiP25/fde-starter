@@ -1,0 +1,143 @@
+"""Command line.
+
+    python -m acme_docs.cli list data/                 documents per department
+    python -m acme_docs.cli run [--concurrency 8]      data/inbox -> out/records.jsonl via the NVIDIA API
+    python -m acme_docs.cli run --summariser fake      the same, offline
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+from acme_docs.config import Settings, load_settings
+from acme_docs.errors import ConfigError
+from acme_docs.lifecycle import GracefulShutdown, PidFile, env_file_problem, ignore_sigint
+from acme_docs.loader import count_by_department, iter_files
+from acme_docs.log import TRACE_ID, setup_logging
+from acme_docs.metrics import peak_rss_mb
+from acme_docs.pipeline import Pipeline
+from acme_docs.sinks import JsonlSink, atomic_write_text, read_done
+from acme_docs.sources import LocalFolderSource
+from acme_docs.summarise import FakeSummariser, NvidiaSummariser, Summariser, make_client, make_sync_client
+
+log = logging.getLogger("acme_docs")
+
+
+def cmd_list(root: Path) -> int:
+    if not root.is_dir():
+        print(f"error: {root} is not a directory (run `make corpus` first?)", file=sys.stderr)
+        return 2
+    n, size = count_by_department(iter_files(root))
+    print(f"{'department':<12}{'files':>6}{'size':>12}")
+    for dept, count in n.most_common():
+        print(f"{dept:<12}{count:>6}{size[dept] / 1024:>9.1f} KB")
+    print(f"{'total':<12}{sum(n.values()):>6}{sum(size.values()) / 1024:>9.1f} KB")
+    return 0
+
+
+def build_summariser(s: Settings) -> Summariser:
+    if s.summariser == "fake":
+        return FakeSummariser(latency=s.fake_latency)
+    key = s.require_key().get_secret_value()               # fail fast, before any work
+    client = make_client(key, s.nvidia_base_url, fake_429_rate=s.fake_429_rate)
+    sync = make_sync_client(key, s.nvidia_base_url) if s.blocking != "off" else None
+    return NvidiaSummariser(client, s.chat_model, concurrency=s.concurrency, timeout=s.request_timeout,
+                            max_attempts=s.max_attempts, reasoning_effort=s.reasoning_effort,
+                            blocking=s.blocking, sync_client=sync)
+
+
+async def run_async(s: Settings) -> int:
+    if not s.input_dir.is_dir():
+        raise ConfigError(f"input folder {s.input_dir} does not exist (run `make corpus` first?)")
+    summariser = build_summariser(s)
+    model = s.chat_model if s.summariser == "nvidia" else "fake"
+    log.info("run %s: %s -> %s · %s · concurrency %d · %d CPU processes", TRACE_ID, s.input_dir, s.out_dir,
+             model, s.concurrency, s.cpu_workers)
+    if s.blocking == "on":
+        log.warning("BLOCKING=1: a synchronous API call inside the coroutine (this blocks the event loop)")
+    elif s.blocking == "to_thread":
+        log.info("BLOCKING=to_thread: the synchronous call runs via asyncio.to_thread (the fix)")
+    if s.fake_429_rate:
+        log.warning("FAKE_429_RATE=%s: about %d%% of requests get a SIMULATED local 429", s.fake_429_rate,
+                    round(s.fake_429_rate * 100))
+    records = s.out_dir / "records.jsonl"
+    done = set() if s.fresh else read_done(records)
+    if done:
+        log.info("resuming: %d documents already in %s (FRESH=1 to start over)", len(done), records)
+    t0 = time.perf_counter()
+    pipe: Pipeline | None = None
+
+    def on_signal(name: str) -> None:
+        busy = pipe.in_flight if pipe else 0
+        log.warning("%s received: no new documents; draining %d in flight…", name, busy)
+
+    shutdown = GracefulShutdown(on_signal)
+    shutdown.install()
+    try:
+        with PidFile(s.out_dir / "processor.pid"), \
+             ProcessPoolExecutor(max_workers=s.cpu_workers, initializer=ignore_sigint) as pool, \
+             JsonlSink(records, mode="w" if s.fresh else "a") as sink, \
+             JsonlSink(s.out_dir / "quarantine.jsonl", mode="w") as quarantine:
+            pipe = Pipeline(LocalFolderSource(s.input_dir), summariser, sink, quarantine,
+                            concurrency=s.concurrency, pool=pool, cpu_slots=s.cpu_workers * 2,
+                            stop=shutdown.event, done=done)
+            stats = await pipe.run()
+    finally:
+        shutdown.uninstall()
+        if isinstance(summariser, NvidiaSummariser):
+            await summariser.client.close()
+    wall, peak = time.perf_counter() - t0, peak_rss_mb()
+    summary = {"trace_id": TRACE_ID, "model": model, "concurrency": s.concurrency,
+               "blocking": s.blocking, "fake_429_rate": s.fake_429_rate,
+               "processed": stats.processed, "already_done": stats.already_done, "duplicates": stats.duplicates, "quarantined": stats.quarantined,
+               "retries": summariser.retries, "stopped_by": shutdown.signal_name,
+               "wall_s": round(wall, 2), "peak_rss_mb": round(peak, 1) if peak else None}
+    atomic_write_text(s.out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
+    mem = f" · peak memory {peak:.0f} MB" if peak else ""
+    if shutdown.signal_name:
+        log.warning("%s: flushed %d records to %s; %d queued documents not started (a re-run resumes); exit 0",
+                     shutdown.signal_name, stats.processed, records, stats.not_started)
+    skipped = f" · skipped {stats.already_done} already done" if stats.already_done else ""
+    print(f"processed {stats.processed}{skipped} · duplicates {stats.duplicates} · quarantined {stats.quarantined} · "
+          f"retries {summariser.retries} · "
+          f"wall {wall:.1f} s at concurrency {s.concurrency}{mem}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="acme-docs", description="Acme document processor")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_list = sub.add_parser("list", help="count the documents per department")
+    p_list.add_argument("root", type=Path, nargs="?", default=Path("data/inbox"))
+    p_run = sub.add_parser("run", help="process the inbox into out/records.jsonl")
+    p_run.add_argument("--input", dest="input_dir", type=Path)
+    p_run.add_argument("--out", dest="out_dir", type=Path)
+    p_run.add_argument("--concurrency", type=int, help="documents in flight at once (default 8)")
+    p_run.add_argument("--summariser", choices=["nvidia", "fake"])
+    p_run.add_argument("--fresh", action="store_true", default=None, help="start over (default: resume)")
+    p_run.add_argument("--log-format", choices=["text", "json"])
+    args = ap.parse_args(argv)
+    if args.cmd == "list":
+        return cmd_list(args.root)
+    if problem := env_file_problem():
+        print(problem, file=sys.stderr)
+        return 2
+    try:
+        s = load_settings(input_dir=args.input_dir, out_dir=args.out_dir, concurrency=args.concurrency,
+                          summariser=args.summariser, log_format=args.log_format, fresh=args.fresh)
+        setup_logging(s.log_level, s.log_format)
+        return asyncio.run(run_async(s))
+    except ConfigError as err:
+        print(f"config error: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

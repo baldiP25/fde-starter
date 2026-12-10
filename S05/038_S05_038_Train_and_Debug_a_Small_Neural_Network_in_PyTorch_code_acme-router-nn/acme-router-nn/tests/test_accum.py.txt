@@ -1,0 +1,30 @@
+"""Gradient accumulation: one batch of 64 == four micro-batches of 16 with loss / 4."""
+import torch
+from torch import nn
+
+from acme_router.data import load_split, load_tickets, rows_of
+from acme_router.features import featurize
+from acme_router.model import RouterMLP
+
+
+def grads(model):
+    return torch.cat([p.grad.flatten() for p in model.parameters()])
+
+
+def test_accumulated_gradients_match_the_big_batch():
+    df = load_tickets()
+    tr, _, _ = load_split("group")
+    rows = rows_of(df, tr[:64])
+    x, y = featurize([t for t, _ in rows]), torch.tensor([lab for _, lab in rows])
+    loss_fn = nn.CrossEntropyLoss()
+
+    torch.manual_seed(0)
+    big = RouterMLP()
+    loss_fn(big(x), y).backward()
+
+    torch.manual_seed(0)
+    acc = RouterMLP()
+    for xb, yb in zip(x.chunk(4), y.chunk(4)):   # 4 micro-batches of 16
+        (loss_fn(acc(xb), yb) / 4).backward()    # .grad adds up across calls
+
+    assert torch.allclose(grads(big), grads(acc), atol=1e-6)

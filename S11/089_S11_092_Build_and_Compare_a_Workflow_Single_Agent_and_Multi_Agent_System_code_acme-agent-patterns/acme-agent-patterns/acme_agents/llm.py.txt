@@ -1,0 +1,127 @@
+"""The augmented LLM as one function: augmented_call(messages, tools, schema) -> AssistantTurn.
+
+OpenAI-compatible Chat Completions, pointed at the NVIDIA API (Section 11, Video 1).
+Every later pattern in this repo (chains, routers, agents, supervisors, graphs) is an
+arrangement of this one call. Needs NVIDIA_API_KEY in the environment; the key is never printed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic import BaseModel, ValidationError
+
+BASE_URL = "https://integrate.api.nvidia.com/v1"
+MODEL = os.environ.get("ACME_MODEL", "openai/gpt-oss-20b")
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]          # parsed from the JSON string the model sent
+
+
+@dataclass
+class AssistantTurn:
+    content: str | None
+    tool_calls: list[ToolCall]
+    finish_reason: str
+    usage: dict[str, int]
+    seconds: float
+    parsed: BaseModel | None = None    # set when a schema was given and the reply validated
+    message: dict[str, Any] = field(default_factory=dict)   # append this to the history
+
+
+@dataclass
+class Meter:
+    """Token and call accounting across a run (cost = tokens x your own price table)."""
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    def add(self, usage: dict[str, int]) -> None:
+        self.calls += 1
+        self.prompt_tokens += usage.get("prompt_tokens", 0) or 0
+        self.completion_tokens += usage.get("completion_tokens", 0) or 0
+
+
+class FailClosed(RuntimeError):
+    """The model's output could not be validated: callers must not act on it."""
+
+
+def make_client(timeout: float = 30.0):
+    """OpenAI SDK client for the NVIDIA endpoint, with the SDK's own retries off (we retry ourselves)."""
+    from openai import OpenAI
+    key = os.environ.get("NVIDIA_API_KEY")
+    if not key:
+        raise SystemExit("NVIDIA_API_KEY is not set (copy .env.example to .env, then: set -a; . ./.env; set +a)")
+    return OpenAI(base_url=BASE_URL, api_key=key, timeout=timeout, max_retries=0)
+
+
+def _create(client, retries: int, trace: list | None, **body):
+    """One request, with up to `retries` retries (exponential backoff plus jitter)."""
+    for attempt in range(retries + 1):
+        try:
+            resp = client.chat.completions.create(**body)
+            if not getattr(resp, "choices", None):          # the shared endpoint rarely answers 200 with no choices
+                raise RuntimeError("empty response")
+            return resp
+        except Exception as e:  # timeouts, 429, 5xx, dropped connections
+            if trace is not None:
+                trace.append({"event": "retry", "attempt": attempt + 1, "error": type(e).__name__})
+            if attempt == retries:
+                raise
+            time.sleep(min(8.0, 0.5 * 2 ** attempt) * (0.5 + random.random()))
+
+
+def _args(raw: str | None) -> dict[str, Any]:
+    try:
+        out = json.loads(raw or "{}")
+        return out if isinstance(out, dict) else {"_raw": raw}
+    except json.JSONDecodeError:
+        return {"_raw": raw}                 # the executor reports this back as an invalid-argument error
+
+
+def augmented_call(client, messages: list[dict], tools: list[dict] | None = None,
+                   schema: type[BaseModel] | None = None, *, model: str = MODEL,
+                   tool_choice: str | dict = "auto", retries: int = 2, meter: Meter | None = None,
+                   trace: list | None = None, max_tokens: int = 1024) -> AssistantTurn:
+    """One model call with tools and/or a JSON schema. The model only proposes:
+    tool calls come back as data; the caller decides whether and how to run them."""
+    body: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
+    if tools:
+        body |= {"tools": tools, "tool_choice": tool_choice}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": schema.__name__, "schema": schema.model_json_schema(), "strict": True}}
+    for repair in range(2):                     # validate; on failure retry once with the error
+        t0 = time.time()
+        resp = _create(client, retries, trace, **body)
+        dt = round(time.time() - t0, 2)
+        choice = resp.choices[0]
+        usage = resp.usage.model_dump(include={"prompt_tokens", "completion_tokens", "total_tokens"}) if resp.usage else {}
+        if meter:
+            meter.add(usage)
+        calls = [ToolCall(c.id, c.function.name, _args(c.function.arguments))
+                 for c in (choice.message.tool_calls or [])]
+        turn = AssistantTurn(choice.message.content, calls, choice.finish_reason, usage, dt,
+                             message=choice.message.model_dump(exclude_none=True, include={"role", "content", "tool_calls"}))
+        if trace is not None:
+            trace.append({"event": "call", "finish_reason": turn.finish_reason, "tool_calls": [c.name for c in calls],
+                          "usage": usage, "seconds": dt})
+        if not schema:
+            return turn
+        try:
+            turn.parsed = schema.model_validate_json(turn.content or "")
+            return turn
+        except ValidationError as e:
+            if repair == 1:
+                raise FailClosed(f"{schema.__name__} invalid after one repair: {e.errors()[0]['msg']}") from None
+            body["messages"] = messages + [turn.message, {"role": "user", "content":
+                f"Your reply did not match the schema: {e.errors()[0]['msg']}. Reply with valid JSON only."}]
+    raise AssertionError("unreachable")

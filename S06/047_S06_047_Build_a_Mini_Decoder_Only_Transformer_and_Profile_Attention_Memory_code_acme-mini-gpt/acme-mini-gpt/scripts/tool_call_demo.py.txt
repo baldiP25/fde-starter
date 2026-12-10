@@ -1,0 +1,58 @@
+"""A real tool-call round trip with openai/gpt-oss-20b on the NVIDIA API (OpenAI-compatible).
+
+    python scripts/tool_call_demo.py        # -> docs/tool_call_transcript.json
+
+Needs NVIDIA_API_KEY in the environment or in .env (never printed). The model asks for the tool;
+our code runs it (a stub roster) and sends the result back; the model writes the answer.
+"""
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
+client = OpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=os.environ["NVIDIA_API_KEY"])
+MODEL = "openai/gpt-oss-20b"
+ONCALL = {"payments": "Priya", "vpn": "Marco"}  # stub roster for the demo
+OUT = Path(__file__).resolve().parents[1] / "docs" / "tool_call_transcript.json"
+
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "lookup_oncall",
+        "description": "Return who is on call for an Acme service.",
+        "parameters": {
+            "type": "object",
+            "properties": {"service": {"type": "string", "description": "e.g. payments"}},
+            "required": ["service"],
+        },
+    },
+}]
+
+
+def lookup_oncall(service: str) -> dict:
+    return {"service": service, "oncall": ONCALL.get(service.lower(), "unknown")}
+
+
+messages = [{"role": "user", "content": "Who is on call for payments?"}]
+first = client.chat.completions.create(model=MODEL, messages=messages, tools=tools, temperature=0)
+call = first.choices[0].message.tool_calls[0]
+print("1) finish_reason:", first.choices[0].finish_reason)
+print("   tool_call:", json.dumps({"id": call.id, "name": call.function.name, "arguments": call.function.arguments}))
+
+args = json.loads(call.function.arguments)          # arguments arrive as a JSON string
+result = lookup_oncall(**args)                      # our code runs the tool, not the model
+print("2) tool result:", json.dumps(result))
+
+messages.append(first.choices[0].message.model_dump(exclude_none=True))
+messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
+final = client.chat.completions.create(model=MODEL, messages=messages, tools=tools, temperature=0)
+print("3) answer:", final.choices[0].message.content)
+print("   prompt_tokens:", first.usage.prompt_tokens, "->", final.usage.prompt_tokens)
+
+with open(OUT, "w") as f:
+    json.dump({"model": MODEL, "messages": messages + [final.choices[0].message.model_dump(exclude_none=True)],
+               "usage": [first.usage.model_dump(), final.usage.model_dump()]}, f, indent=2)
+print(f"   wrote {OUT.relative_to(OUT.parents[1])}")

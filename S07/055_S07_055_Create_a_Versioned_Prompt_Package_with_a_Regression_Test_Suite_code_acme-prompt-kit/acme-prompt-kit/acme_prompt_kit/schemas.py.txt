@@ -1,0 +1,48 @@
+"""Output contracts (Section 7 Video 4). Each model exports a strict-mode-compatible JSON Schema:
+`additionalProperties: false` (extra="forbid") and every field required (no defaults).
+Field descriptions end up in the schema, so they are instructions to the model too.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Incident(BaseModel):
+    """An incident record for Acme's ticketing system."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: Literal["payments", "checkout", "auth", "search", "notifications"] = Field(
+        description="The service that owns the error code (see the runbook)."
+    )
+    error_code: str = Field(pattern=r"^E-\d{4}$", description="Error code, e.g. E-4012.")
+    severity: Literal["SEV-1", "SEV-2", "SEV-3"] = Field(
+        description="Severity from the runbook's rules."
+    )
+    customer_impact: bool = Field(description="Are customers affected right now?")
+    next_action: str = Field(max_length=200, description="The runbook's next step.")
+
+
+class CitedAnswer(BaseModel):
+    """An answer grounded in the supplied documents. found=false declines (e.g. Alice's Q3 margin)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str = Field(description="2-3 sentences, from the documents only.")
+    citations: list[str] = Field(description="Source ids of the documents used.")
+    found: bool = Field(description="False if the documents do not contain the answer.")
+
+
+class RouteDecision(BaseModel):
+    """Which Acme team should handle an employee's message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: Literal["hr", "it", "payments-oncall", "finance", "out_of_scope"] = Field(
+        description="The one team that should handle the message."
+    )
+
+
+SCHEMAS = {"Incident": Incident, "CitedAnswer": CitedAnswer, "RouteDecision": RouteDecision}

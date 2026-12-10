@@ -1,0 +1,106 @@
+"""Shared fixtures. pytest finds conftest.py by name; any test in tests/ asks for a fixture by naming it
+as an argument. Default scope is "function": a fresh one for every test, so tests never share state.
+
+    settings  test settings: a SQLite file in tmp_path, no API key, no .env
+    engine    a fresh schema per test, seeded with Section 2's 10 records
+    db        a SQLAlchemy session on that database (for arranging and checking data)
+    fake_llm  FakeLLMClient: canned answer, records every prompt in .calls
+    app       create_app(settings) with dependency_overrides for get_db, get_llm, get_settings
+    client    TestClient(app): real HTTP semantics, no network, no server process
+    as_user   factory: as_user("bob") -> {"X-Acme-User": "bob"}
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Iterator
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+
+from app.catalog import FIXTURE
+from app.config import Settings
+from app.db import Base, make_engine, make_sessionmaker
+from app.deps import get_db, get_llm, get_settings
+from app.llm import FakeLLMClient
+from app.main import create_app
+from app.seed import seed
+
+LENA_QUESTION = "How many weeks of parental leave do I get in Germany?"
+
+
+@pytest.fixture(scope="session")
+def records() -> list[dict]:
+    """Section 2's records, read once for the whole test session."""
+    return [json.loads(line) for line in FIXTURE.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    # _env_file=None: tests never read your real .env, so they never see your key.
+    return Settings(
+        _env_file=None,
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        nvidia_api_key=None,
+        cors_origins=["https://intranet.acme.example"],
+        app_env="test",
+    )
+
+
+@pytest.fixture
+def engine(settings: Settings) -> Iterator[Engine]:
+    eng = make_engine(settings.database_url)
+    Base.metadata.create_all(eng)  # fresh schema for every test (tests/test_migrations.py checks Alembic agrees)
+    seed(eng)
+    yield eng
+    eng.dispose()  # closes the SQLite file: needed on Windows before tmp_path is removed
+
+
+@pytest.fixture
+def db(engine: Engine) -> Iterator[Session]:
+    with Session(engine) as session:
+        yield session
+
+
+@pytest.fixture
+def fake_llm() -> FakeLLMClient:
+    return FakeLLMClient()
+
+
+@pytest.fixture
+def app(settings: Settings, engine: Engine, fake_llm: FakeLLMClient) -> Iterator[FastAPI]:
+    app = create_app(settings)
+    test_sessions = make_sessionmaker(engine)
+
+    def test_db() -> Iterator[Session]:
+        with test_sessions() as session:
+            try:
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = test_db
+    app.dependency_overrides[get_llm] = lambda: fake_llm
+    app.dependency_overrides[get_settings] = lambda: settings
+    yield app
+    app.dependency_overrides.clear()  # never leak an override into the next test
+
+
+@pytest.fixture
+def client(app: FastAPI) -> Iterator[TestClient]:
+    # `with` runs the lifespan. raise_server_exceptions=False: a crash becomes the 500 a client would see.
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+
+
+@pytest.fixture
+def as_user() -> Callable[..., dict[str, str]]:
+    def headers(name: str, **extra: str) -> dict[str, str]:
+        return {"X-Acme-User": name, **extra}
+
+    return headers

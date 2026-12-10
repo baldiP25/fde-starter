@@ -1,0 +1,45 @@
+# Regression report: extract_incident@2.0.0
+
+- model: `openai/gpt-oss-20b` · params: `{'temperature': 1.0, 'max_tokens': 2048}`
+- source: live 2026-10-05 09:57 · 30 cases × 3 runs = 90 replies
+- pass rate 80/90 (88.9%) · anchors 2/3 · p50 6.7 s · p95 12.12 s · tokens/call 652 + 303
+- LLM outputs vary run to run; these are the pass rates of this run.
+
+| grader | pass |
+|---|---|
+| incident_valid | 90/90 |
+| fields_equal | 80/90 |
+| runbook_rules | 83/90 |
+
+| case | anchor | passed | failed checks |
+|---|---|---|---|
+| priya | yes | 2/3 | fields_equal ×1 |
+| inc-01 |  | 3/3 |  |
+| inc-02 |  | 3/3 |  |
+| inc-03 |  | 1/3 | fields_equal ×2, runbook_rules ×2 |
+| inc-04 |  | 0/3 | fields_equal ×3, runbook_rules ×3 |
+| inc-05 |  | 3/3 |  |
+| inc-06 |  | 3/3 |  |
+| inc-07 |  | 3/3 |  |
+| inc-08 |  | 3/3 |  |
+| inc-09 |  | 3/3 |  |
+| inc-10 |  | 3/3 |  |
+| inc-11 |  | 3/3 |  |
+| inc-12 |  | 3/3 |  |
+| inc-13 |  | 3/3 |  |
+| inc-14 |  | 3/3 |  |
+| inc-15 |  | 3/3 |  |
+| inc-16 |  | 3/3 |  |
+| inc-17 |  | 3/3 |  |
+| inc-18 |  | 3/3 |  |
+| inc-19 |  | 3/3 |  |
+| inc-20 |  | 3/3 |  |
+| inc-21 |  | 3/3 |  |
+| inc-22 |  | 1/3 | fields_equal ×2, runbook_rules ×2 |
+| inc-23 |  | 3/3 |  |
+| inc-24 |  | 3/3 |  |
+| inc-25 |  | 1/3 | fields_equal ×2 |
+| inc-26 |  | 3/3 |  |
+| inc-27 |  | 3/3 |  |
+| inc-28 |  | 3/3 |  |
+| inc-29 |  | 3/3 |  |

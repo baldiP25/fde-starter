@@ -1,0 +1,51 @@
+"""make check: the key (masked), a live ping to each hosted model, and the local MLX device."""
+from __future__ import annotations
+
+import platform
+import sys
+import time
+
+from triage import nvidia
+from triage.config import settings
+
+
+def mask(key: str) -> str:
+    """Never print any part of the key beyond its public prefix."""
+    if not key or "your-key" in key:
+        return "(not set)"
+    return ("nvapi-" if key.startswith("nvapi-") else "") + f"****...****  (set, {len(key)} chars)"
+
+
+def main() -> int:
+    s = settings()
+    print(f"NVIDIA_API_KEY : {mask(s.nvidia_api_key)}")
+    print(f"BASE_MODEL     : {s.base_model}")
+    ok = True
+    checks = [
+        (s.teacher_model, lambda: nvidia.chat([{"role": "user", "content": "Reply with the word: ready"}],
+                                              max_tokens=200)[0]),
+        (s.embed_model, lambda: f"{len(nvidia.embed(['ping'], 'query')[0])}-dim vector"),
+    ]
+    for name, fn in checks:
+        t = time.time()
+        try:
+            print(f"  ok   {name:<40} {str(fn())[:24]!r}  {time.time() - t:.1f}s")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"  FAIL {name:<40} {type(e).__name__}: {str(e)[:80]}")
+    try:
+        import mlx.core as mx
+        import mlx_lm
+
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        mem = info.get("memory_size", 0) / 2**30
+        print(f"  ok   mlx {mx.__version__} / mlx-lm {mlx_lm.__version__}  {info.get('device_name', '?')}, "
+              f"{mem:.0f} GB unified memory   Python {platform.python_version()}")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"  FAIL mlx: {type(e).__name__}: {str(e)[:90]}  (MLX needs Apple silicon; see README for Linux/Windows)")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

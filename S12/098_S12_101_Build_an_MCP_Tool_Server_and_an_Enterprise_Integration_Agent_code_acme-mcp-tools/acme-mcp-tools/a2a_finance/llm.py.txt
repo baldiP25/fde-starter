@@ -1,0 +1,61 @@
+"""Minimal client for the NVIDIA API (OpenAI-compatible).
+
+The key comes from NVIDIA_API_KEY in the environment (load capstone-demos/.env with
+`set -a; . ./.env; set +a`) and is never printed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+
+from openai import OpenAI
+
+BASE_URL = "https://integrate.api.nvidia.com/v1"
+MODEL = "openai/gpt-oss-20b"
+TEMPERATURE = 0.2
+
+_client: OpenAI | None = None
+
+
+def client() -> OpenAI:
+    global _client
+    if _client is None:
+        key = os.environ.get("NVIDIA_API_KEY")
+        if not key:
+            raise SystemExit("NVIDIA_API_KEY is not set (load it with: set -a; . ./.env; set +a)")
+        _client = OpenAI(base_url=BASE_URL, api_key=key, timeout=90, max_retries=3)
+    return _client
+
+
+def chat(system: str, user: str, *, max_tokens: int = 1500) -> dict:
+    """One completion. Returns text plus token counts and wall-clock seconds."""
+    t0 = time.perf_counter()
+    r = client().chat.completions.create(
+        model=MODEL, temperature=TEMPERATURE, max_tokens=max_tokens, reasoning_effort="low",
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+    )
+    return {
+        "text": r.choices[0].message.content or "",
+        "prompt_tokens": r.usage.prompt_tokens if r.usage else 0,
+        "completion_tokens": r.usage.completion_tokens if r.usage else 0,
+        "seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def first_json(text: str) -> dict | None:
+    """The first JSON object in the text, or None."""
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+
+
+def extract_sql(text: str) -> str:
+    """SQL from a reply: a ```sql fence if present, else the text itself."""
+    m = re.search(r"```(?:sql)?\s*(.*?)```", text, re.S | re.I)
+    return (m.group(1) if m else text).strip()

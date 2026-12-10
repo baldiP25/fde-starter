@@ -1,0 +1,32 @@
+"""The plain streaming responder used by the realtime session: openai/gpt-oss-20b on the NVIDIA API
+(OpenAI-compatible, shared hosted endpoint; times include the network) with a short fictional fact sheet.
+The hands-on replaces it with the tool-using agent (agent/turn.py)."""
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from acme import config, nvidia
+
+SYSTEM = """You are Acme Corp's voice assistant. Your reply will be spoken aloud.
+Answer in one or two short spoken sentences. No lists, no markdown, no symbols.
+Facts you know (fictional stub data):
+- Error E-4012 is a card authorization timeout on payments-service. Runbook: check the processor latency panel, then recent deploys; roll back if a deploy is within 30 minutes.
+- HR Handbook 2026, page 14: parental leave in Germany is 16 weeks.
+If you do not know, say so in one sentence."""
+
+
+def stream_reply(user_text: str, history: list[dict] = ()) -> Iterator[tuple[str, str]]:
+    """Yields ("reasoning" | "content", text)."""
+    stream = nvidia.openai_client().chat.completions.create(
+        model=config.CHAT_MODEL, stream=True, temperature=0.3, max_tokens=600, reasoning_effort="low",
+        messages=[{"role": "system", "content": SYSTEM}, *history, {"role": "user", "content": user_text}])
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        d = chunk.choices[0].delta
+        extra = d.model_extra or {}
+        r = extra.get("reasoning_content") or extra.get("reasoning")
+        if r:
+            yield "reasoning", r
+        if d.content:
+            yield "content", d.content

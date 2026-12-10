@@ -1,0 +1,29 @@
+# Model card review: gpt-oss-20b for Acme's assistant
+
+Section 6, Video 6. The FDE checklist applied to OpenAI's "gpt-oss-120b & gpt-oss-20b Model Card"
+(OpenAI 2025, arXiv:2508.10925), for the model this program calls on the NVIDIA API
+(`openai/gpt-oss-20b`). Facts below are quoted from the card; the "For Acme" lines are our decisions.
+
+| Checklist item | What the card says | For Acme |
+|---|---|---|
+| Training data | Text-only; trillions of tokens, focused on STEM, coding and general knowledge; CBRN-related content filtered during pre-training | It has never seen Acme's handbook, runbooks or Q3 report: retrieve them (Section 8) |
+| Knowledge cutoff | June 2024 | Anything newer, and anything private, must come from retrieval or tools |
+| Licence | Apache 2.0, plus the gpt-oss usage policy | Licence is permissive; still record the usage policy in the customer's approval |
+| Context length | 131,072 tokens | Advertised, not effective: measure with `scripts/long_context_probe.py` (Video 8) |
+| Languages | MMMLU German, gpt-oss-20b: 71.4 / 77.2 / 78.7 (low / medium / high reasoning) | Test Lena's real German questions on Acme's golden set; don't assume English quality |
+| Safety evals, limitations | SimpleQA: 0.067 accuracy, 0.914 hallucination rate; PersonQA: 0.155 accuracy, 0.532 hallucination rate; both without browsing; browsing reduces hallucination | Never let it answer factual questions from memory: cite retrieved sources or refuse |
+| Contamination statements | Some biology safety evals were built in-house and are uncontaminated; no statement for the general benchmarks | Public benchmark scores are a shortlist, not a decision: evaluate on Acme's golden set (Section 15) |
+
+## Pin what you deploy
+
+- Card: OpenAI 2025, "gpt-oss-120b & gpt-oss-20b Model Card", arXiv:2508.10925; read 2026-10-04.
+- Checkpoint: `openai/gpt-oss-20b` (hosted on the NVIDIA API for this course; a self-hosted deployment
+  pins the Hugging Face repository revision, the commit hash, in its config).
+- Revision: record the exact revision in the deployment config; a model update is a deployment, with
+  the same evaluation gate and rollback as a code change.
+
+## Our own contamination check
+
+`scripts/ngram_overlap.py data/train.txt data/val.txt` measures how much of the mini GPT's validation
+split already appears in its training split (word 8-grams, the method Llama 3 used). Run it before you
+trust a validation loss.

@@ -1,0 +1,245 @@
+"""Acme Finance agent: an A2A server (a2a-sdk 1.2.1, A2A spec 1.0, JSON-RPC binding).
+
+Owned by Bob's finance team. Other teams' agents discover it through its Agent Card
+(/.well-known/agent-card.json) and send it tasks. They never see its data, model or prompts:
+only the card, task states, messages and artifacts.
+
+    python -m a2a_finance.agent          # http://127.0.0.1:8300 (JSON-RPC at /a2a)
+
+Identity: an RS256 bearer JWT with audience http://127.0.0.1:8300/a2a, from the same dev issuer
+as the MCP server (scripts/dev_tokens.py; dev-only). Authorization is decided HERE, by Finance's
+own policy and directory (a2a_finance/directory.py), from the verified subject: never from the
+message text, never by a prompt. Since s12-v8 the data comes from the finance database through
+a2a_finance/sql_tool.py (templates -> guarded text-to-SQL -> clarify -> refuse), as finance_ro
+with row-level security. Numbers come from SQL; the model (optional) only writes a summary.
+All data is fictional.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+
+import jwt
+import uvicorn
+from a2a.helpers import get_message_text, new_data_part, new_task_from_user_message, new_text_message, new_text_part
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentProvider,
+    AgentSkill,
+    HTTPAuthSecurityScheme,
+    SecurityRequirement,
+    SecurityScheme,
+    StringList,
+)
+from starlette.applications import Starlette
+from starlette.authentication import AuthCredentials, AuthenticationBackend, AuthenticationError, SimpleUser
+from starlette.middleware import Middleware
+from starlette.middleware.authentication import AuthenticationMiddleware
+from starlette.responses import JSONResponse
+
+from a2a_finance import sql_tool
+from a2a_finance.directory import groups as groups_of
+
+HOST, PORT = "127.0.0.1", int(os.environ.get("ACME_A2A_PORT", "8300"))
+AUDIENCE = f"http://{HOST}:{PORT}/a2a"
+ISSUER = os.environ.get("ACME_ISSUER", "http://127.0.0.1:8201")
+TODAY, YESTERDAY = "2026-10-04", "2026-10-03"  # the course's demo "today"
+
+# Finance's OWN policy: which groups may use which skill (groups come from directory.py).
+POLICY = {"revenue_impact": {"finance", "managers"}, "operating_margin": {"finance"}}
+
+# ---------------------------------------------------------------- Agent Card
+operating_margin = AgentSkill(
+    id="operating_margin", name="Quarterly operating margin",
+    description="Operating margin for a quarter, with the definition used. Finance group only.",
+    tags=["finance", "margin", "reporting"], examples=["What was our Q3 2026 operating margin?"],
+    input_modes=["text/plain"], output_modes=["application/json", "text/csv", "text/plain"],
+)
+revenue_impact = AgentSkill(
+    id="revenue_impact", name="Incident revenue impact",
+    description="Revenue not collected because of a payments error code on a given day, by region. "
+                "Finance and managers only.",
+    tags=["finance", "incidents"], examples=["Revenue impact of E-4012 on 2026-09-30"],
+    input_modes=["text/plain"], output_modes=["application/json"],
+)
+
+agent_card = AgentCard(
+    name="Acme Finance Agent",
+    description="Answers finance questions from Acme's finance data. Owned by the Finance team.",
+    version="0.4.0",
+    provider=AgentProvider(organization="Acme Corp · Finance", url="https://acme.example"),
+    supported_interfaces=[AgentInterface(protocol_binding="JSONRPC", url=AUDIENCE, protocol_version="1.0")],
+    capabilities=AgentCapabilities(streaming=True, push_notifications=False),
+    security_schemes={"bearer": SecurityScheme(http_auth_security_scheme=HTTPAuthSecurityScheme(scheme="bearer", bearer_format="JWT"))},
+    security_requirements=[SecurityRequirement(schemes={"bearer": StringList()})],
+    default_input_modes=["text/plain"], default_output_modes=["application/json", "text/plain"],
+    skills=[operating_margin, revenue_impact],
+)
+
+
+# ---------------------------------------------------------------- authentication (every request but the card)
+def _public_key() -> str:
+    path = os.environ.get("ACME_JWT_PUBLIC_KEY") or str(Path(os.environ.get("ACME_DEV_KEYS", ".devkeys")) / "dev_public.pem")
+    return Path(path).read_text()
+
+
+class JWTBearer(AuthenticationBackend):
+    def __init__(self) -> None:
+        self.key = _public_key()
+
+    async def authenticate(self, conn):
+        if conn.url.path.startswith("/.well-known/"):
+            return None  # the card is public
+        token = conn.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not token:
+            raise AuthenticationError("missing bearer token")
+        try:
+            claims = jwt.decode(token, self.key, algorithms=["RS256"], audience=AUDIENCE, issuer=ISSUER,
+                                options={"require": ["exp", "iss", "aud", "sub"]})
+        except jwt.PyJWTError as e:
+            print(json.dumps({"event": "token_rejected", "reason": type(e).__name__}), flush=True)
+            raise AuthenticationError(f"invalid token ({type(e).__name__})") from None
+        return AuthCredentials(["authenticated"]), SimpleUser(claims["sub"])
+
+
+def on_auth_error(conn, exc):
+    return JSONResponse({"error": str(exc)}, status_code=401, headers={"WWW-Authenticate": 'Bearer realm="acme-finance"'})
+
+
+# ---------------------------------------------------------------- helpers
+async def summarise(result: dict) -> str | None:
+    """Two plain sentences from gpt-oss-20b (NVIDIA API). The numbers come from code, not the model."""
+    if not os.environ.get("NVIDIA_API_KEY"):
+        return None
+    from openai import AsyncOpenAI
+
+    client = AsyncOpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=os.environ["NVIDIA_API_KEY"], timeout=60)
+    resp = await client.chat.completions.create(
+        model="openai/gpt-oss-20b", temperature=0, max_tokens=2000, reasoning_effort="low",
+        messages=[{"role": "system", "content": "You are Acme's finance analyst. Write two plain sentences for an "
+                                                "executive. Use only the numbers given. No markdown."},
+                  {"role": "user", "content": json.dumps(result)}])
+    return (resp.choices[0].message.content or "").strip() or None
+
+
+def pick_skill(text: str) -> str:
+    return "operating_margin" if "margin" in text.lower() else "revenue_impact"
+
+
+def parse_day(text: str) -> str | None:
+    m = re.search(r"\b(20\d\d-\d\d-\d\d)\b", text)
+    if m:
+        return m.group(1)
+    if "yesterday" in text.lower():
+        return YESTERDAY
+    return None
+
+
+# ---------------------------------------------------------------- the agent
+class FinanceAgentExecutor(AgentExecutor):
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)  # TASK_STATE_SUBMITTED
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        say = lambda s: new_text_message(s, context_id=task.context_id, task_id=task.id)  # noqa: E731
+        user = context.call_context.user.user_name
+        # On a follow-up turn the whole history counts (e.g. the first message + "EUR, please").
+        text = " ".join(get_message_text(m) for m in (task.history or [])) + " " + get_message_text(context.message)
+        skill = pick_skill(text)
+
+        # Authorization lives here, at the agent that owns the data, not in a prompt.
+        groups = groups_of(user)
+        if not groups & POLICY[skill]:
+            print(json.dumps({"event": "rejected", "who": user, "skill": skill}), flush=True)
+            await updater.reject(say(f"Request refused: '{user}' may not use {skill}. "
+                                     f"Allowed groups: {', '.join(sorted(POLICY[skill]))}."))
+            return
+        print(json.dumps({"event": "accepted", "who": user, "skill": skill}), flush=True)
+        await updater.start_work(say(f"Access OK for {user} ({', '.join(sorted(groups))}). Skill: {skill}."))
+
+        if skill == "revenue_impact":
+            await self.revenue_impact(text, user, updater, say)
+        else:
+            await self.operating_margin(text, user, updater, say)
+
+    async def revenue_impact(self, text, user, updater, say):
+        code = (re.search(r"\bE-\d{4}\b", text) or [None])[0]
+        day = parse_day(text)
+        if code and day:  # structured parameters found by code: a template, no model call
+            await updater.start_work(say(f"Template error_cost_by_region(error_code={code}, day={day}) as finance_ro"))
+            res = await asyncio.to_thread(sql_tool.run_template, "error_cost_by_region", {"error_code": code, "day": day}, user)
+            if res.get("rows") is not None:
+                res["total_failed_eur"] = round(sum(r[2] for r in res["rows"]), 2)
+                res["total_failed_count"] = sum(r[1] for r in res["rows"])
+        elif os.environ.get("NVIDIA_API_KEY"):
+            await updater.start_work(say("No template parameters found: asking the ladder (router, then text-to-SQL)"))
+            res = await asyncio.to_thread(sql_tool.answer, text, user)
+        else:
+            await updater.requires_input(say("Which error code and which day (YYYY-MM-DD)?"))
+            return
+        await self.deliver(res, "revenue_impact", updater, say)
+
+    async def operating_margin(self, text, user, updater, say):
+        m = re.search(r"\b(Q[1-4])\s*(20\d\d)\b", text, re.I)
+        if not m:
+            await updater.requires_input(say("Which quarter, for example Q3 2026?"))
+            return
+        await updater.start_work(say(f"Template operating_margin({m.group(1).upper()} {m.group(2)}) as finance_ro"))
+        res = await asyncio.to_thread(sql_tool.run_template, "operating_margin", {"fiscal_year": m.group(2), "quarter": m.group(1).upper()}, user)
+        await self.deliver(res, "operating_margin", updater, say)
+
+    async def deliver(self, res, name, updater, say):
+        """Map the ladder's rung onto the A2A task: rows -> artifact; clarify -> input-required; else refuse."""
+        rung = res.get("rung")
+        if rung == "forbidden":
+            await updater.reject(say(res["answer"]))
+            return
+        if rung == "clarify":
+            await updater.requires_input(say(res["answer"]))
+            return
+        if rung not in ("template", "sql"):
+            await updater.complete(say(res.get("answer", "Not answerable from the finance views.")))
+            return
+        keep = ("rung", "template", "params", "sql", "views", "columns", "rows", "row_count", "truncated", "definitions",
+                "total_failed_count", "total_failed_eur")
+        result = {k: res[k] for k in keep if k in res} | {"source": "acme_finance (PostgreSQL, fictional seed data)"}
+        await updater.add_artifact(name=name, parts=[new_data_part(json.loads(json.dumps(result, default=str)),
+                                                                   media_type="application/json")])
+        await self.finish(result, updater, say)
+
+    async def finish(self, result, updater, say):
+        try:
+            summary = await summarise(result)
+        except Exception as exc:  # the numbers are already delivered; say what failed
+            await updater.failed(say(f"Summary step failed: {type(exc).__name__}"))
+            return
+        if summary:
+            await updater.add_artifact(name="summary", parts=[new_text_part(summary, media_type="text/plain")])
+        await updater.complete()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        raise NotImplementedError("cancel is not supported")
+
+
+def build_app() -> Starlette:
+    handler = DefaultRequestHandler(agent_executor=FinanceAgentExecutor(), task_store=InMemoryTaskStore(), agent_card=agent_card)
+    routes = create_agent_card_routes(agent_card) + create_jsonrpc_routes(handler, "/a2a")
+    return Starlette(routes=routes, middleware=[Middleware(AuthenticationMiddleware, backend=JWTBearer(), on_error=on_auth_error)])
+
+
+if __name__ == "__main__":
+    print(f"Acme Finance Agent (A2A) on http://{HOST}:{PORT}  card: /.well-known/agent-card.json", flush=True)
+    uvicorn.run(build_app(), host=HOST, port=PORT, log_level="warning")

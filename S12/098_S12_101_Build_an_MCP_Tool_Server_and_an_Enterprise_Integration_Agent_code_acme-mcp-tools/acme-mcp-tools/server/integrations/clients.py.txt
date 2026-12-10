@@ -1,0 +1,84 @@
+"""Clients the bot uses: Slack chat.postMessage with 429 back-off, Jira create-or-update with a
+dedupe label, Teams (Bot Connector style) card post. All point at LOCAL MOCKS in this course."""
+import base64
+import json
+import threading
+import time
+
+from server.integrations.httpkit import request
+from server.integrations.messages import IncidentUpdate, to_adaptive_card, to_adf, to_block_kit
+
+
+class Slack:
+    def __init__(self, base, token, log):
+        self.base, self.token, self.log = base, token, log
+
+    def post(self, channel: str, update: IncidentUpdate, thread_ts: str | None = None, max_tries=4) -> dict:
+        args = {"channel": channel, **to_block_kit(update)}
+        if thread_ts:
+            args["thread_ts"] = thread_ts            # reply in the incident thread
+        body = json.dumps(args).encode()
+        for attempt in range(1, max_tries + 1):
+            status, headers, resp = request("POST", f"{self.base}/api/chat.postMessage", body, {
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json; charset=utf-8"})
+            if status == 429:
+                wait = float(headers.get("Retry-After", "1"))
+                self.log(f"slack  429 ratelimited  Retry-After: {headers.get('Retry-After')}  -> sleep {wait:g}s (try {attempt})")
+                time.sleep(wait)
+                continue
+            data = json.loads(resp)
+            self.log(f"slack  {status} ok={data['ok']}" + (f" ts={data['ts']}" if data["ok"] else f" error={data['error']}"))
+            return data
+        raise RuntimeError("slack: still rate limited")
+
+
+class Jira:
+    def __init__(self, base, email, token, log):
+        self.base, self.log = base, log
+        self.auth = "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _call(self, method, path, obj=None):
+        body = json.dumps(obj).encode() if obj is not None else None
+        status, _, resp = request(method, self.base + path, body, {
+            "Authorization": self.auth, "Content-Type": "application/json", "Accept": "application/json"})
+        return status, json.loads(resp or b"{}")
+
+    def create_or_update_ticket(self, u: IncidentUpdate, day: str) -> dict:
+        """Idempotent: one open ticket per dedupe label. Search first; create only if none.
+        Search-then-create isn't atomic, so serialise per label inside this process."""
+        label = u.dedupe_label(day)
+        with self._guard:
+            lock = self._locks.setdefault(label, threading.Lock())
+        with lock:
+            jql = f'project = OPS AND labels = "{label}" AND statusCategory != Done'
+            status, found = self._call("POST", "/rest/api/3/search/jql", {"jql": jql, "fields": ["summary"], "maxResults": 1})
+            self.log(f"jira   POST /rest/api/3/search/jql  {status}  hits={len(found.get('issues', []))}")
+            if found.get("issues"):
+                key = found["issues"][0]["key"]
+                status, c = self._call("POST", f"/rest/api/3/issue/{key}/comment", {"body": to_adf(u)})
+                self.log(f"jira   POST /rest/api/3/issue/{key}/comment  {status}  -> comment {c.get('id')}")
+                return {"action": "commented", "key": key}
+            status, created = self._call("POST", "/rest/api/3/issue", {"fields": {
+                "project": {"key": "OPS"}, "issuetype": {"name": "Incident"},
+                "summary": f"{u.code} on {u.service}", "labels": [label], "description": to_adf(u)}})
+            self.log(f"jira   POST /rest/api/3/issue  {status}  -> {created.get('key') or created}")
+            return {"action": "created", "key": created.get("key"), "response": created, "status": status}
+
+
+class Teams:
+    """Bot -> Teams is a POST of an Activity to the Bot Connector serviceUrl with a bearer token
+    from Microsoft Entra ID. Here the serviceUrl is a local mock and the token is a dev string."""
+
+    def __init__(self, service_url, bearer, log):
+        self.base, self.bearer, self.log = service_url, bearer, log
+
+    def send_card(self, conversation_id: str, u: IncidentUpdate) -> dict:
+        activity = {"type": "message", "attachments": [to_adaptive_card(u)]}
+        status, _, resp = request("POST", f"{self.base}/v3/conversations/{conversation_id}/activities",
+                                  json.dumps(activity).encode(),
+                                  {"Authorization": f"Bearer {self.bearer}", "Content-Type": "application/json"})
+        data = json.loads(resp or b"{}")
+        self.log(f"teams  POST /v3/conversations/{conversation_id}/activities  {status}  -> {data}")
+        return {"status": status, **data}

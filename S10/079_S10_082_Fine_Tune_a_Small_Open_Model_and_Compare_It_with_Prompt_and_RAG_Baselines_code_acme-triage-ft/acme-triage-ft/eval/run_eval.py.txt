@@ -1,0 +1,194 @@
+"""Evaluate one or more configurations on the same three sets, and save eval/results/<config>.json.
+
+Sets
+  tickets   data/generated/test.jsonl: held-out September tickets (seen types) + 8 held-out templates (new types)
+  policy    eval/policy_qa.jsonl: questions whose answer is a fact in a policy (where RAG should help)
+  general   eval/general.jsonl: plain questions, no triage prompt (catches regressions in general ability)
+
+Configurations
+  prompt-0shot   base model, long prompt
+  prompt-4shot   base model, long prompt + 4 examples
+  rag-4shot      base model, long prompt + 4 examples + top-3 policy excerpts
+  ft             base model + LoRA adapter, one-sentence prompt
+  ft-rag         base model + LoRA adapter, one-sentence prompt + top-3 policy excerpts
+  hosted         openai/gpt-oss-20b on the NVIDIA API, long prompt + 4 examples + policy excerpts (reference)
+
+Accuracy runs use batched generation; latency is measured separately, one ticket at a time,
+on the first LATENCY_N tickets (that is what a user waiting on one ticket sees).
+
+    python -m eval.run_eval prompt-0shot prompt-4shot rag-4shot hosted
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import statistics
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+from triage import nvidia, rag
+from triage.config import ADAPTERS, EVAL, GEN, RESULTS, settings
+from triage.prompts import messages
+from triage.schema import parse_json, validate
+
+LATENCY_N = 10
+MAX_TOKENS = 220
+
+
+@dataclass(frozen=True)
+class Config:
+    name: str
+    model: str            # base | adapter | hosted
+    style: str            # long | short
+    shots: int
+    rag: bool
+    label: str
+
+
+CONFIGS = {c.name: c for c in [
+    Config("prompt-0shot", "base", "long", 0, False, "Prompt, zero-shot"),
+    Config("prompt-4shot", "base", "long", 4, False, "Prompt, 4-shot"),
+    Config("rag-4shot", "base", "long", 4, True, "4-shot + RAG"),
+    Config("ft", "adapter", "short", 0, False, "LoRA fine-tuned"),
+    Config("ft-rag", "adapter", "short", 0, True, "Fine-tuned + RAG"),
+    Config("hosted", "hosted", "long", 4, True, "gpt-oss-20b hosted + RAG"),
+]}
+
+
+def load_jsonl(path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+# ---------------------------------------------------------------------------- runners
+class Hosted:
+    name = "openai/gpt-oss-20b (NVIDIA API)"
+
+    def _one(self, msgs: list[dict[str, Any]]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            text, usage = nvidia.chat(msgs, max_tokens=1024, temperature=0.0)
+        except nvidia.NvidiaError as e:
+            text, usage = f"ERROR {e}", {}
+        return {"text": text, "prompt_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0), "seconds": time.perf_counter() - t0}
+
+    def batch(self, convs: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        with ThreadPoolExecutor(6) as pool:
+            return list(pool.map(self._one, convs))
+
+    def one(self, msgs: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._one(msgs)
+
+
+class Local:
+    def __init__(self, adapter: bool) -> None:
+        from triage.local_model import LocalModel
+
+        if adapter and not (ADAPTERS / "adapters.safetensors").exists():
+            sys.exit(f"no adapter at {ADAPTERS} - run `make train` first")
+        self.m = LocalModel(settings().base_model, adapter=str(ADAPTERS) if adapter else None)
+        self.name = self.m.name
+
+    def batch(self, convs: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        return [g.__dict__ for g in self.m.batch(convs, max_tokens=MAX_TOKENS)]
+
+    def one(self, msgs: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.m.generate(msgs, max_tokens=MAX_TOKENS).__dict__
+
+
+# ---------------------------------------------------------------------------- scoring
+def score_ticket(item: dict[str, Any], text: str) -> dict[str, Any]:
+    obj = parse_json(text)
+    errs = validate(obj)
+    o = obj or {}
+    refs = o.get("policy_refs") if isinstance(o.get("policy_refs"), list) else []
+    return {"valid": not errs, "errors": errs[:2],
+            "category": o.get("category") == item["category"], "priority": o.get("priority") == item["priority"],
+            "team": o.get("team") == item["team"],
+            "policy": item["policy_refs"][0] in refs and not any("unknown policy" in e for e in errs)}
+
+
+def reply_text(text: str) -> str:
+    obj = parse_json(text)
+    return str(obj.get("reply", "")) if obj else text
+
+
+def pct(xs: list[bool]) -> float:
+    return round(100 * sum(xs) / len(xs), 1) if xs else 0.0
+
+
+def run(cfg: Config, runner: Any) -> dict[str, Any]:
+    tickets = load_jsonl(GEN / "test.jsonl")
+    qa = load_jsonl(EVAL / "policy_qa.jsonl")
+    gen = load_jsonl(EVAL / "general.jsonl")
+    t_texts = [r["ticket"] for r in tickets] + [q["ticket"] for q in qa]
+    ctx = rag.retrieve(t_texts) if cfg.rag else [None] * len(t_texts)
+    convs = [messages(t, style=cfg.style, shots=cfg.shots, context=c) for t, c in zip(t_texts, ctx)]
+    t0 = time.time()
+    outs = runner.batch(convs)
+    g_outs = runner.batch([[{"role": "user", "content": g["prompt"]}] for g in gen])
+    # latency: one ticket at a time, including retrieval when the configuration uses it
+    lat = []
+    runner.one(messages("warm-up", style=cfg.style, shots=cfg.shots))   # first call compiles kernels; not timed
+    for r in tickets[:LATENCY_N]:
+        s0 = time.perf_counter()
+        c = rag.retrieve([r["ticket"]])[0] if cfg.rag else None
+        runner.one(messages(r["ticket"], style=cfg.style, shots=cfg.shots, context=c))
+        lat.append(time.perf_counter() - s0)
+
+    items = []
+    for r, o in zip(tickets, outs[:len(tickets)]):
+        items.append({"set": "tickets", "id": r["id"], "slice": r["slice"], "output": o["text"],
+                      **score_ticket(r, o["text"]), "prompt_tokens": o["prompt_tokens"]})
+    for q, o in zip(qa, outs[len(tickets):]):
+        items.append({"set": "policy", "id": q["id"], "output": o["text"],
+                      "fact": bool(re.search(q["expect"], reply_text(o["text"]), re.I))})
+    for g, o in zip(gen, g_outs):
+        items.append({"set": "general", "id": g["id"], "output": o["text"],
+                      "ok": bool(re.search(g["expect"], o["text"], re.I))})
+    T = [i for i in items if i["set"] == "tickets"]
+    new = [i for i in T if i["slice"] == "new type"]
+    m = {
+        "valid_json": pct([i["valid"] for i in T]),
+        "category": pct([i["category"] for i in T]),
+        "priority": pct([i["priority"] for i in T]),
+        "team": pct([i["team"] for i in T]),
+        "policy_ref": pct([i["policy"] for i in T]),
+        "category_new_types": pct([i["category"] for i in new]),
+        "policy_ref_new_types": pct([i["policy"] for i in new]),
+        "policy_qa": pct([i["fact"] for i in items if i["set"] == "policy"]),
+        "general": pct([i["ok"] for i in items if i["set"] == "general"]),
+        "latency_p50_s": round(statistics.median(lat), 2),
+        "prompt_tokens": round(statistics.mean(o["prompt_tokens"] for o in outs[:len(tickets)])),
+        "output_tokens": round(statistics.mean(o["output_tokens"] for o in outs[:len(tickets)])),
+    }
+    return {"config": cfg.name, "label": cfg.label, "model": runner.name, "n": {"tickets": len(T), "new_types": len(new),
+            "policy": len(qa), "general": len(gen), "latency": len(lat)}, "metrics": m,
+            "seconds": round(time.time() - t0, 1), "when": time.strftime("%Y-%m-%d %H:%M"), "items": items}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("configs", nargs="+", choices=list(CONFIGS))
+    args = ap.parse_args()
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    runners: dict[str, Any] = {}
+    for name in args.configs:
+        cfg = CONFIGS[name]
+        if cfg.model not in runners:
+            runners = {cfg.model: Hosted() if cfg.model == "hosted" else Local(adapter=cfg.model == "adapter")}
+        res = run(cfg, runners[cfg.model])
+        (RESULTS / f"{name}.json").write_text(json.dumps(res, indent=1, ensure_ascii=False))
+        m = res["metrics"]
+        print(f"{name:<13} json {m['valid_json']:5.1f}%  cat {m['category']:5.1f}%  pri {m['priority']:5.1f}%  "
+              f"team {m['team']:5.1f}%  policy-ref {m['policy_ref']:5.1f}%  facts {m['policy_qa']:5.1f}%  "
+              f"general {m['general']:5.1f}%  p50 {m['latency_p50_s']:.2f}s  ({res['seconds']:.0f} s)", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,252 @@
+"""Write tools and the ticket store (Section 11, Video 6): create_ticket and add_ticket_comment, idempotent.
+
+The "Jira" is a local SQLite stub (tickets.db), not a real Jira: either in-process (LocalJira) or
+behind the FastAPI mock (acme_agents/mock_jira.py, HttpJira).
+
+Idempotency:
+  * an idempotency key per logical action, chosen by the EXECUTOR (never the model) and reused on
+    transport retries; (key, request_hash, response) are stored in the same transaction as the ticket;
+    a replay returns the stored response; the same key with different arguments -> idempotency_conflict
+  * a natural dedupe key service | error_code (or title) | date -> create-or-get (created: false + the id)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from datetime import date
+from typing import Literal, Optional
+
+import httpx
+from pydantic import Field
+
+from acme_agents import data
+from acme_agents.tools.incident import Service
+from acme_agents.tools.registry import Session, Strict, ToolError, ok, tool
+
+Severity = Literal["P1", "P2", "P3"]
+
+
+class CreateTicketArgs(Strict):
+    service: Service
+    severity: Severity = Field(description="P1 = customer-facing outage or data loss; P2 = degraded, a workaround exists; P3 = minor or internal only")
+    title: str = Field(min_length=5, max_length=120)
+    error_code: Optional[str] = Field(default=None, pattern=r"^E-\d{4}$")
+
+
+class CommentArgs(Strict):
+    ticket_id: str = Field(pattern=r"^INC-\d+$", description="Ticket id, e.g. INC-331")
+    text: str = Field(min_length=5, max_length=600, description="The comment: current status, runbook step, next update")
+
+
+def _hash(body: dict) -> str:
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+class TicketStore:
+    """SQLite stub of a ticket tracker, with idempotency keys and a natural dedupe key."""
+
+    def __init__(self, path: str = ":memory:", world: str = "calm", dedupe: bool = True):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.RLock()
+        self.dedupe = dedupe
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS tickets (
+              id TEXT PRIMARY KEY, service TEXT, severity TEXT, title TEXT, error_code TEXT,
+              status TEXT DEFAULT 'open', created_by TEXT, dedupe_key TEXT);
+            CREATE TABLE IF NOT EXISTS comments (
+              n INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT, text TEXT, author TEXT);
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+              key TEXT PRIMARY KEY, request_hash TEXT, response TEXT);
+        """)
+        if not self.db.execute("SELECT count(*) FROM tickets").fetchone()[0]:
+            self.reset(world)
+
+    def reset(self, world: str = "calm") -> None:
+        """Back to the seed: the open tickets, plus INC-331 for E-4012 in the 'existing' world."""
+        seed = data.tickets_seed()
+        rows = seed["open"] + ([seed["existing_e4012"]] if world == "existing" else [])
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM tickets")
+            self.db.execute("DELETE FROM comments")
+            self.db.execute("DELETE FROM idempotency_keys")
+            for t in rows:
+                self.db.execute("INSERT INTO tickets VALUES (?,?,?,?,?,'open',?,?)",
+                                (t["id"], t["service"], t["severity"], t["title"], t["error_code"], t["opened_by"],
+                                 self._dedupe_key(t["service"], t["error_code"], t["title"])))
+
+    @staticmethod
+    def _dedupe_key(service: str, error_code: str | None, title: str) -> str:
+        return f"{service}|{error_code or title.lower()}|{date.today().isoformat()}"
+
+    def _next_id(self) -> str:
+        nums = [int(r[0][4:]) for r in self.db.execute("SELECT id FROM tickets")]
+        return f"INC-{max(nums + [data.tickets_seed()['next_id'] - 1]) + 1}"
+
+    def count(self, service: str | None = None) -> int:
+        with self.lock:
+            q, p = ("SELECT count(*) FROM tickets WHERE service=?", (service,)) if service else ("SELECT count(*) FROM tickets", ())
+            return self.db.execute(q, p).fetchone()[0]
+
+    def find(self, service: str, error_code: str | None = None) -> list[dict]:
+        q = "SELECT id, severity, title, error_code, created_by FROM tickets WHERE service=? AND status='open'"
+        p: list = [service]
+        if error_code:
+            q, p = q + " AND error_code=?", p + [error_code]
+        with self.lock:
+            rows = self.db.execute(q, p).fetchall()
+        return [dict(zip(["id", "severity", "title", "error_code", "opened_by"], r)) for r in rows]
+
+    def state(self) -> dict:
+        """Everything in the store (for scoring a run): tickets and comments."""
+        with self.lock:
+            t = self.db.execute("SELECT id, service, severity, title, error_code, created_by FROM tickets ORDER BY id").fetchall()
+            c = self.db.execute("SELECT ticket_id, text, author FROM comments ORDER BY n").fetchall()
+        return {"tickets": [dict(zip(["id", "service", "severity", "title", "error_code", "created_by"], r)) for r in t],
+                "comments": [dict(zip(["ticket_id", "text", "author"], r)) for r in c]}
+
+    def comments(self, ticket_id: str | None = None) -> list[tuple[str, str]]:
+        with self.lock:
+            rows = self.db.execute("SELECT ticket_id, text FROM comments" + (" WHERE ticket_id=?" if ticket_id else ""),
+                                   (ticket_id,) if ticket_id else ()).fetchall()
+        return [tuple(r) for r in rows]
+
+    def _replay(self, key: str | None, req_hash: str) -> dict | None:
+        if not key:
+            return None
+        row = self.db.execute("SELECT request_hash, response FROM idempotency_keys WHERE key=?", (key,)).fetchone()
+        if not row:
+            return None
+        if row[0] != req_hash:
+            raise ToolError("idempotency_conflict", "this key was used with different arguments",
+                            hint="use a new key for a different ticket", retryable=False)
+        return {**json.loads(row[1]), "replayed": True}
+
+    def create(self, body: dict, key: str | None, user: str) -> dict:
+        req_hash = _hash(body)
+        with self.lock, self.db:          # one transaction: the key and the ticket commit together
+            hit = self._replay(key, req_hash)
+            if hit:
+                return hit
+            dk = self._dedupe_key(body["service"], body.get("error_code"), body["title"])
+            row = self.db.execute("SELECT id FROM tickets WHERE dedupe_key=? AND status='open'", (dk,)).fetchone() if self.dedupe else None
+            if row:                       # natural key: one open ticket per service + error + day (create-or-get)
+                resp = ok(ticket_id=row[0], created=False, note="an open ticket for this incident already exists")
+            else:
+                tid = self._next_id()
+                self.db.execute("INSERT INTO tickets VALUES (?,?,?,?,?,'open',?,?)",
+                                (tid, body["service"], body["severity"], body["title"], body.get("error_code"), user, dk))
+                resp = ok(ticket_id=tid, created=True)
+            if key:
+                self.db.execute("INSERT INTO idempotency_keys VALUES (?,?,?)", (key, req_hash, json.dumps(resp)))
+            return resp
+
+    def comment(self, ticket_id: str, text: str, key: str | None, user: str) -> dict:
+        body = {"ticket_id": ticket_id, "text": text}
+        with self.lock, self.db:
+            hit = self._replay(key, _hash(body))
+            if hit:
+                return hit
+            if not self.db.execute("SELECT 1 FROM tickets WHERE id=?", (ticket_id,)).fetchone():
+                raise ToolError("not_found", f"ticket {ticket_id} not found",
+                                hint="use find_open_tickets to get the id", retryable=False)
+            self.db.execute("INSERT INTO comments (ticket_id, text, author) VALUES (?,?,?)", (ticket_id, text, user))
+            n = self.db.execute("SELECT count(*) FROM comments WHERE ticket_id=?", (ticket_id,)).fetchone()[0]
+            resp = ok(ticket_id=ticket_id, comments=n)
+            if key:
+                self.db.execute("INSERT INTO idempotency_keys VALUES (?,?,?)", (key, _hash(body), json.dumps(resp)))
+            return resp
+
+
+class LocalJira:
+    """The store in-process (tests, and runs without the mock server)."""
+
+    def __init__(self, store: TicketStore | None = None):
+        self.store = store or TicketStore()
+
+    def create(self, body, key, user):
+        return self.store.create(body, key, user)
+
+    def comment(self, ticket_id, text, key, user):
+        return self.store.comment(ticket_id, text, key, user)
+
+    def find(self, service, error_code=None):
+        return self.store.find(service, error_code)
+
+    def reset(self, world="calm"):
+        self.store.reset(world)
+
+    def state(self):
+        return self.store.state()
+
+
+class HttpJira:
+    """The FastAPI mock over HTTP. A timed-out write is retried ONCE by the executor with the SAME key."""
+
+    def __init__(self, url: str = "http://127.0.0.1:8100", timeout: float = 2.0, retries: int = 1):
+        self.url, self.timeout, self.retries = url.rstrip("/"), timeout, retries
+        self.transport_log: list[dict] = []
+
+    def _post(self, path: str, body: dict, key: str | None, user: str) -> dict:
+        headers = {"X-Acme-User": user, **({"Idempotency-Key": key} if key else {})}
+        for attempt in range(self.retries + 1):
+            t0 = time.perf_counter()
+            try:
+                r = httpx.post(self.url + path, json=body, headers=headers, timeout=self.timeout)
+                self.transport_log.append({"path": path, "attempt": attempt + 1, "status": r.status_code,
+                                           "seconds": round(time.perf_counter() - t0, 2)})
+                return r.json()
+            except httpx.TimeoutException:
+                self.transport_log.append({"path": path, "attempt": attempt + 1, "error": "timeout",
+                                           "seconds": round(time.perf_counter() - t0, 2)})
+        raise ToolError("timeout", f"ticket service did not answer within {self.timeout:g} s",
+                        hint="check find_open_tickets before trying again", retryable=True)
+
+    def create(self, body, key, user):
+        res = self._post("/tickets", body, key, user)
+        if not res.get("ok", True) and "error" in res:
+            raise ToolError(**{k: res["error"].get(k) for k in ("code", "message", "hint", "retryable")})
+        return res
+
+    def comment(self, ticket_id, text, key, user):
+        res = self._post(f"/tickets/{ticket_id}/comments", {"text": text}, key, user)
+        if not res.get("ok", True) and "error" in res:
+            raise ToolError(**{k: res["error"].get(k) for k in ("code", "message", "hint", "retryable")})
+        return res
+
+    def find(self, service, error_code=None):
+        r = httpx.get(self.url + "/tickets", params={"service": service, **({"error_code": error_code} if error_code else {})},
+                      timeout=self.timeout * 2)
+        return r.json()["tickets"]
+
+    def reset(self, world="calm"):
+        httpx.post(self.url + "/dev/reset", json={"world": world}, timeout=5).raise_for_status()
+
+    def state(self):
+        return httpx.get(self.url + "/dev/state", timeout=5).json()
+
+    def chaos(self):
+        return httpx.post(self.url + "/dev/chaos", json={"drop_next_create": True}, timeout=5).json()
+
+    @staticmethod
+    def reachable(url: str) -> bool:
+        try:
+            return httpx.get(url.rstrip("/") + "/healthz", timeout=1).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+
+@tool(safety="write", idempotent=True)
+def create_ticket(args: CreateTicketArgs, ctx: Session, idempotency_key: str | None = None) -> dict:
+    """Open a new incident ticket. Check find_open_tickets first. Safe to retry: a retry of the same incident returns the existing ticket instead of creating a second one."""
+    return ctx.jira.create(args.model_dump(), idempotency_key, ctx.user)
+
+
+@tool(safety="write", idempotent=True)
+def add_ticket_comment(args: CommentArgs, ctx: Session, idempotency_key: str | None = None) -> dict:
+    """Add a comment to an EXISTING ticket (status, runbook step, next update). Use this instead of opening a duplicate ticket."""
+    if "engineering" not in data.groups(ctx.user):
+        raise ToolError("forbidden", "only engineering can update incident tickets", hint="don't retry", retryable=False)
+    return ctx.jira.comment(args.ticket_id, args.text, idempotency_key, ctx.user)

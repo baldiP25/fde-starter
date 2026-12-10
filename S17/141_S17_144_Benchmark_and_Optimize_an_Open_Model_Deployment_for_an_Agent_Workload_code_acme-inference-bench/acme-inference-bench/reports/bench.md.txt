@@ -1,0 +1,75 @@
+# Acme inference benchmark: agent workload
+
+Generated 2026-10-06 12:08 from `results/` by `make report`. Local: Apple M5 laptop (Metal), shared with other jobs: medians and ranges. Hosted: shared hosted endpoint · includes network · not a hardware benchmark. Laptop SLO (illustrative, `slo.yaml`): TTFT <= 1.5 s, ITL <= 100 ms.
+
+## Chosen configuration
+
+**Qwen2.5-1.5B-Instruct 8-bit on `mlx_lm.server`, parallel 8, prefix caching on, stable prefix first.**
+
+- 8-bit weights: the fastest variant that passes the quality gate (63 tok/s decode at batch 1); rejected: 4-bit (FAIL: qa_all5, priority)
+- parallel 8: highest goodput in the sweep, 2.65 req/s at C=4 (90 tok/s, TTFT p50 0.45 s, ITL p50 23 ms)
+- stable text first in every prompt, so the server's prefix cache hits (see the prefix-cache table)
+- speculative decoding NOT adopted yet: x2.51 on grounded answers at batch 1, but 4/4 open-ended outputs changed and the server runs batched; re-run the quality eval with the draft before adopting it
+
+## Hosted NVIDIA API endpoints (agent workload)
+
+_shared hosted endpoint · includes network · not a hardware benchmark._
+
+| model | max tokens | C | ok/n | answered | 429 | TTFT p50 | TTFT p95 | first answer p50 | ITL p50 | E2E p50 | tok/s | good |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| nvidia/nemotron-3-super-120b-a12b | 200 | 1 | 4/4 | 0/4 | 0 | 0.43 s | 0.96 s | - | 14 ms | 3.60 s | 62 | 0/4 |
+| nvidia/nemotron-3-super-120b-a12b | 200 | 4 | 4/4 | 1/4 | 0 | 0.53 s | 0.72 s | 4.28 s | 12 ms | 2.93 s | 163 | 1/4 |
+| nvidia/nemotron-3-super-120b-a12b | 1024 | 1 | 4/4 | 4/4 | 0 | 0.49 s | 0.54 s | 2.62 s | 8 ms | 3.68 s | 91 | 4/4 |
+| nvidia/nemotron-3-super-120b-a12b | 1024 | 4 | 4/4 | 4/4 | 0 | 0.40 s | 0.43 s | 2.33 s | 7 ms | 2.78 s | 269 | 4/4 |
+| openai/gpt-oss-20b | 200 | 1 | 8/8 | 7/8 | 0 | 0.40 s | 0.56 s | 0.91 s | 11 ms | 1.50 s | 47 | 7/8 |
+| openai/gpt-oss-20b | 200 | 2 | 8/8 | 8/8 | 0 | 0.39 s | 0.57 s | 0.59 s | 14 ms | 0.93 s | 78 | 8/8 |
+| openai/gpt-oss-20b | 200 | 4 | 8/8 | 8/8 | 0 | 0.41 s | 0.50 s | 0.75 s | 17 ms | 1.49 s | 115 | 8/8 |
+| openai/gpt-oss-20b | 200 | 8 | 8/8 | 8/8 | 0 | 0.46 s | 0.49 s | 1.78 s | 26 ms | 2.21 s | 162 | 8/8 |
+
+## Local variants: speed, memory, quality
+
+_Apple M5 laptop (Metal), shared with other jobs: medians and ranges; batch 1, greedy._
+
+| variant | weights | decode tok/s (range) | agent TTFT (range) | QA all-5 | triage JSON | priority | team | gate |
+|---|---|---|---|---|---|---|---|---|
+| bf16 | 3.09 GB | 33 (29-36) | 712 ms (668-716) | 23/40 | 76/94 | 52/94 | 85/94 | pass |
+| 8-bit | 1.64 GB | 63 (55-65) | 732 ms (732-870) | 22/40 | 76/94 | 53/94 | 84/94 | pass |
+| 4-bit | 0.87 GB | 104 (84-116) | 657 ms (643-729) | 5/40 | 81/94 | 38/94 | 81/94 | FAIL: qa_all5, priority |
+
+## Prefix caching (agent prompt, 2.4k-token shared prefix)
+
+| layout | calls | median TTFT | cached of prompt | hits |
+|---|---|---|---|---|
+| stable_first | 8 | 105 ms | 2431 of 2462 | 7/8 |
+| variable_first | 8 | 764 ms | 25 of 2462 | 0/8 |
+
+## Batching sweep (agent workload, local server)
+
+| server | C | out tok/s | TTFT p50 | TTFT p95 | ITL p50 | goodput |
+|---|---|---|---|---|---|---|
+| parallel=1 | 1 | 40 | 0.12 s | 0.69 s | 20 ms | 0.83 req/s |
+| parallel=1 | 4 | 43 | 1.85 s | 2.69 s | 20 ms | 0.33 req/s |
+| parallel=1 | 8 | 48 | 6.32 s | 8.93 s | 19 ms | 0.06 req/s |
+| parallel=8 | 1 | 42 | 0.12 s | 0.61 s | 17 ms | 1.11 req/s |
+| parallel=8 | 4 | 90 | 0.45 s | 0.73 s | 23 ms | 2.65 req/s |
+| parallel=8 | 8 | 124 | 0.56 s | 0.93 s | 36 ms | 2.40 req/s |
+
+## Speculative decoding (target bf16, draft draft-q4, batch 1)
+
+| config | prompts | tok/s | speed-up | acceptance | tokens/pass | same as target alone |
+|---|---|---|---|---|---|---|
+| target alone | grounded | 36 | x1.00 | - | - | 6/6 |
+| target alone | open | 38 | x1.00 | - | - | 4/4 |
+| k=2 | grounded | 74 | x2.05 | 70% | 2.34 | 5/6 |
+| k=2 | open | 62 | x1.63 | 54% | 2.07 | 0/4 |
+| k=3 | grounded | 91 | x2.51 | 66% | 2.90 | 5/6 |
+| k=3 | open | 63 | x1.66 | 47% | 2.38 | 0/4 |
+| k=4 | grounded | 97 | x2.68 | 58% | 3.22 | 5/6 |
+| k=4 | open | 65 | x1.72 | 41% | 2.60 | 0/4 |
+
+## What changes on an NVIDIA GPU (plan, not run here)
+
+- Serve the same workload with `vllm serve` (`deploy/vllm.sh`: prefix caching, tool-call parser) or a NIM container (`deploy/nim-compose.yaml`), then re-run exactly these commands against its base URL: `make bench-hosted`-style sweeps, `bench/sweep.py`, `make quality`, `make portability-test`.
+- Quantization becomes FP8 (Hopper) or NVFP4 (Blackwell) weights and an FP8 KV cache; speculative decoding (EAGLE, draft models) is measured under batching, where its gain shrinks as the batch grows.
+- Size GPUs with `python -m calc.plan` and confirm by benchmark; scale out with Dynamo (KV-aware routing, then disaggregation only if the triggers in `docs/serving-architecture.md` fire).
+

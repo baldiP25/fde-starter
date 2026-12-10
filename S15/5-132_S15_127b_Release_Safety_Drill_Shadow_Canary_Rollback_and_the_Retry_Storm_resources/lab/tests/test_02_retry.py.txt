@@ -1,0 +1,106 @@
+"""Part 2 - bounded retries: retryable kinds, max attempts, jitter, Retry-After, deadline, budget (TODO 5-6)."""
+
+import random
+
+import pytest
+from conftest import mod
+
+retry = mod("retry")
+
+
+def pol(**kw):
+    kw.setdefault("rng", random.Random(1))
+    return retry.BudgetedRetry(**kw)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "overloaded", "server_error"])
+def test_retryable_kinds_are_retried(kind):
+    d = pol().on_failure(1, kind, now=0.0, deadline=12.0)
+    assert d.retry and d.reason == "retry"
+
+
+@pytest.mark.parametrize("kind", ["rejected", "budget_denied", "bad_request"])
+def test_permanent_failures_are_not_retried(kind):
+    d = pol().on_failure(1, kind, now=0.0, deadline=12.0)
+    assert not d.retry and d.reason == "not retryable"
+
+
+def test_max_attempts_boundary():
+    p = pol(max_attempts=3)
+    assert p.on_failure(2, "timeout", 0.0, 12.0).retry
+    d = p.on_failure(3, "timeout", 0.0, 12.0)
+    assert not d.retry and d.reason == "max attempts"
+
+
+def test_full_jitter_stays_inside_the_exponential_cap():
+    p = pol(base_s=0.25, cap_s=4.0, max_tokens=1e9)
+    for attempt in (1, 2):
+        delays = [p.on_failure(attempt, "server_error", 0.0, 1e9).delay_s for _ in range(300)]
+        top = min(4.0, 0.25 * 2 ** (attempt - 1))
+        assert all(0.0 <= x <= top for x in delays)
+        assert max(delays) > 0.8 * top and min(delays) < 0.2 * top    # spread out: that is the point of jitter
+
+
+def test_jitter_is_reproducible_with_a_seeded_rng():
+    a = [pol(rng=random.Random(5)).on_failure(1, "timeout", 0.0, 12.0).delay_s for _ in range(3)]
+    b = [pol(rng=random.Random(5)).on_failure(1, "timeout", 0.0, 12.0).delay_s for _ in range(3)]
+    assert a == b
+
+
+def test_retry_after_is_a_minimum_wait():
+    d = pol().on_failure(1, "overloaded", 0.0, 12.0, retry_after_s=1.0)
+    assert d.retry and d.delay_s >= 1.0
+
+
+def test_no_retry_that_cannot_finish_before_the_deadline():
+    d = pol().on_failure(1, "overloaded", now=11.5, deadline=12.0, retry_after_s=1.0)
+    assert not d.retry and d.reason == "deadline"
+
+
+def test_budget_runs_out_and_is_counted():
+    p = pol(max_tokens=2, ratio=0.0)
+    assert p.on_failure(1, "timeout", 0.0, 12.0).retry
+    assert p.on_failure(1, "timeout", 0.0, 12.0).retry
+    d = p.on_failure(1, "timeout", 0.0, 12.0)
+    assert not d.retry and d.reason == "retry budget" and p.denied_by_budget == 1
+
+
+def test_deposits_are_capped():
+    p = pol(max_tokens=3, ratio=0.5)
+    for _ in range(100):
+        p.on_request()
+    assert p.tokens == 3
+
+
+def test_new_requests_refill_the_budget():
+    p = pol(max_tokens=1, ratio=0.5)
+    assert p.on_failure(1, "timeout", 0.0, 12.0).retry
+    assert not p.on_failure(1, "timeout", 0.0, 12.0).retry
+    p.on_request()
+    p.on_request()
+    assert p.on_failure(1, "timeout", 0.0, 12.0).retry
+
+
+def run_total_outage(policy, n=1000):
+    """Every attempt fails. Returns attempts / requests (the amplification)."""
+    attempts = 0
+    for _ in range(n):
+        policy.on_request()
+        k = 1
+        attempts += 1
+        while policy.on_failure(k, "server_error", 0.0, 1e9).retry:
+            k += 1
+            attempts += 1
+    return attempts / n
+
+
+def test_amplification_is_bounded_by_the_budget_in_a_total_outage():
+    p = pol(max_tokens=10, ratio=0.1)
+    amp = run_total_outage(p, 1000)
+    assert amp <= 1 + (10 + 0.1 * 1000) / 1000 + 1e-9      # <= 1.11x
+    assert p.tokens >= 0
+
+
+def test_naive_retries_amplify_four_times_in_a_total_outage():
+    # GIVEN behaviour, kept as the counter-example: this is the retry storm.
+    assert run_total_outage(retry.NaiveRetry(), 1000) == 4.0

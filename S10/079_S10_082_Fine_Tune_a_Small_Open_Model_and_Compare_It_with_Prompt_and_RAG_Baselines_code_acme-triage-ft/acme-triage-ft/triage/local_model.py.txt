@@ -1,0 +1,63 @@
+"""The small open model, run locally with MLX-LM (Apple silicon). Greedy decoding everywhere.
+
+    m = LocalModel("Qwen/Qwen2.5-1.5B-Instruct")                       # the base model
+    m = LocalModel("Qwen/Qwen2.5-1.5B-Instruct", adapter="adapters/...")  # base + LoRA adapter
+    m = LocalModel("models/acme-triage-fused")                        # adapter merged into the weights
+
+On Linux/Windows with an NVIDIA GPU, train/train_hf.py trains the same adapter with TRL + PEFT;
+serve it with vLLM or transformers instead of this class.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from triage import config  # noqa: F401  (sets HF_HOME before mlx_lm imports huggingface_hub)
+
+
+@dataclass
+class Generation:
+    text: str
+    prompt_tokens: int
+    output_tokens: int
+    seconds: float
+
+
+class LocalModel:
+    def __init__(self, model: str, adapter: str | None = None) -> None:
+        from mlx_lm import load
+
+        self.name = model + (f" + {adapter}" if adapter else "")
+        self.model, self.tok = load(model, adapter_path=adapter)
+
+    def ids(self, messages: list[dict[str, Any]]) -> list[int]:
+        out = self.tok.apply_chat_template(messages, add_generation_prompt=True)
+        return list(out["input_ids"] if isinstance(out, dict) else out)
+
+    def generate(self, messages: list[dict[str, Any]], max_tokens: int = 256) -> Generation:
+        """One request at a time, the way a server answers a single ticket (used for latency)."""
+        from mlx_lm import stream_generate
+
+        ids = self.ids(messages)
+        t0 = time.perf_counter()
+        text, n = "", 0
+        for r in stream_generate(self.model, self.tok, ids, max_tokens=max_tokens):
+            text += r.text
+            n = r.generation_tokens
+        return Generation(text.strip(), len(ids), n, time.perf_counter() - t0)
+
+    def batch(self, conversations: list[list[dict[str, Any]]], max_tokens: int = 256,
+              batch_size: int = 16) -> list[Generation]:
+        """Many requests with continuous batching (fast; used for accuracy, not for latency)."""
+        from mlx_lm import batch_generate
+
+        out: list[Generation] = []
+        for i in range(0, len(conversations), batch_size):
+            prompts = [self.ids(m) for m in conversations[i:i + batch_size]]
+            t0 = time.perf_counter()
+            res = batch_generate(self.model, self.tok, prompts, max_tokens=max_tokens, return_token_ids=True)
+            dt = (time.perf_counter() - t0) / len(prompts)
+            for p, text, toks in zip(prompts, res.texts, res.token_ids or [[]] * len(prompts)):
+                out.append(Generation(text.strip(), len(p), len(toks), dt))
+        return out

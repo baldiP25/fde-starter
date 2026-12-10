@@ -1,0 +1,38 @@
+# Transfer challenge (about 45 minutes)
+
+Same ideas, changed inputs. Copying the lab's fixtures or descriptions will not work; each part needs a
+short written explanation in `TRANSFER-NOTES.md` in your workspace.
+
+## 1. A different team's skills (routing)
+Acme Finance (Bob's team) wants four skills: `expense-policy` (answer questions about the travel and
+expense policy), `vendor-onboarding` (collect and check a new supplier's details), `invoice-reconciliation`
+(reuse yours) and `month-end-close` (the close checklist). Expenses and month-end close overlap on words like
+"report", "approve", "receipts" and "period".
+
+- Write the four `SKILL.md` files (synthetic content only) and `requests-finance.jsonl` with 12 requests:
+  at least 3 that should route to `none` (for example Lena's parental-leave question, a room booking,
+  "summarise Q3 operating margin"), and at least 2 that a careless description would send to the wrong skill.
+- Get `python -m skillkit overlap` to 0 pairs and `route` to 12/12 **without changing `route.py`**.
+- Explain which words you removed or added and why, and one request a real model might still mis-route.
+
+## 2. A stricter host (permissions)
+Model an organisation-managed layer (in the spirit of Claude Code's managed settings, but as your own mock):
+a `[managed]` table in the policy file whose `deny` rules nothing can override, plus
+`honor_skill_allowed_tools = false` that project policy cannot switch back on.
+
+- Extend `HostPolicy.load` and `decide` (keep the old behaviour when `[managed]` is absent).
+- Add at least four tests: managed deny beats project allow; managed off-switch beats a user-approved skill;
+  project deny still works; skill text still ignored.
+- Explain why "the skill was approved by the user" and "the action is allowed" are different questions.
+
+## 3. A third scope (lifecycle)
+Add a `plugin` scope at `<host>/plugins/<plugin>/skills/<name>/` whose skills are namespaced
+`<plugin>:<name>`, so they never clash with project or user skills (Claude Code documents a namespaced plugin
+scope; your design and paths are your own mock).
+
+- `install --scope plugin --plugin acme-finance`, `verify` and `uninstall` must work; `resolve` must report
+  `acme-finance:invoice-reconciliation` separately from a project `invoice-reconciliation`.
+- Add tests, including an unsafe plugin name (`../x`) being refused.
+
+Done when: all original 101 tests still pass, your new tests pass, and `TRANSFER-NOTES.md` answers the three
+"explain" bullets in your own words.

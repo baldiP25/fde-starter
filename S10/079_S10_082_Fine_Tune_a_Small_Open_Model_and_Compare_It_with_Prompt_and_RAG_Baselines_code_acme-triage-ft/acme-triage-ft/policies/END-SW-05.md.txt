@@ -1,0 +1,9 @@
+id: END-SW-05
+title: Software requests and licences
+owner: IT-Endpoint
+
+## Approved catalogue
+Software in the Self-Service catalogue installs without a ticket. Anything else needs a software request with your manager's approval and a security review.
+
+## Licences
+Paid licences are requested in the access portal and assigned within 2 business days of approval. Personal or free-trial licences must not be used for Acme work.

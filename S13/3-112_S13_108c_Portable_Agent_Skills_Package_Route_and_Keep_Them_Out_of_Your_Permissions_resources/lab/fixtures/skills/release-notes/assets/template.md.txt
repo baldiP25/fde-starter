@@ -1,0 +1,13 @@
+# {service} {version} ({date})
+
+## Added
+- 
+
+## Changed
+- 
+
+## Fixed
+- 
+
+## Security
+- 

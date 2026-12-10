@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Maintainer tool: generate the four deliberately broken workspaces from solution/ (one defect each).
+
+    python tools/make_broken.py
+
+broken/            stable.py     the max shift is gone (naive softmax / logsumexp): overflow -> inf/NaN
+broken-gradcheck/  gradcheck.py  the "old" checker: one-sided difference, ABSOLUTE error, h = tol = 1e-4
+broken-leak/       leakage.py    the scaler is fitted on ALL rows before the split
+broken-variance/   variance.py   the bootstrap draws rows WITHOUT replacement (every resample = the test set)
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parents[1]
+SRC = LAB / "solution" / "numdbg"
+
+DEFECTS = {
+    "broken": ("stable.py", [
+        ("    m = np.where(np.isfinite(m), m, 0).astype(x.dtype)\n    with np.errstate",
+         "    m = np.zeros_like(m)                      # DEFECT: no max shift\n    with np.errstate"),
+        ("    m = np.where(np.isfinite(m), m, 0).astype(x.dtype)\n    e = np.exp(x - m)",
+         "    m = np.zeros_like(m)                      # DEFECT: no max shift\n    e = np.exp(x - m)"),
+    ]),
+    "broken-gradcheck": ("gradcheck.py", [
+        ('def grad_check(f, x, analytic_grad, eps: float = 1e-6, tol: float = 1e-6, method: str = "central")',
+         'def grad_check(f, x, analytic_grad, eps: float = 1e-4, tol: float = 1e-4, method: str = "forward")'),
+        ('    if method not in ("central", "forward"):\n        raise ValueError(f"unknown method {method!r}")\n',
+         '    method = "forward"                         # DEFECT: always one-sided\n'),
+        ("    err = rel_error(np.asarray(analytic_grad).ravel(), num.ravel())",
+         "    err = np.abs(np.asarray(analytic_grad).ravel() - num.ravel())   # DEFECT: absolute error"),
+    ]),
+    "broken-leak": ("leakage.py", [
+        ("    sc = Standardizer().fit(X[tr])",
+         "    sc = Standardizer().fit(X)                 # DEFECT: fitted on all rows, test rows included"),
+    ]),
+    "broken-variance": ("variance.py", [
+        ("        idx = rng.integers(0, n, size=n)\n        stats[i] = metric(y_true[idx], y_pred[idx])",
+         "        idx = rng.permutation(n)               # DEFECT: without replacement\n        stats[i] = metric(y_true[idx], y_pred[idx])"),
+        ("        idx = rng.integers(0, n, size=n)\n        stats[i] = metric(y_true[idx], pred_b[idx])",
+         "        idx = rng.permutation(n)               # DEFECT: without replacement\n        stats[i] = metric(y_true[idx], pred_b[idx])"),
+    ]),
+}
+
+
+def main() -> None:
+    for name, (fname, edits) in DEFECTS.items():
+        dst = LAB / name / "numdbg"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(SRC, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        p = dst / fname
+        s = p.read_text()
+        for old, new in edits:
+            assert s.count(old) == 1, (name, old[:60])
+            s = s.replace(old, new)
+        p.write_text(s)
+        print(f"{name}/: defect in numdbg/{fname}")
+
+
+if __name__ == "__main__":
+    main()

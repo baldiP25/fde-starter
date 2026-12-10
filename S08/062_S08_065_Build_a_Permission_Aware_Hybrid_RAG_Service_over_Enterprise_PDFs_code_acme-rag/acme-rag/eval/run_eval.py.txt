@@ -1,0 +1,188 @@
+"""make eval: score three versions of retrieval on the golden set, and the full pipeline end to end.
+
+    python -m eval.run_eval                 # all three modes, then the gate
+    python -m eval.run_eval --modes hybrid+rerank
+
+Metrics
+  recall@6        share of a question's relevant pages found in the sources the LLM would see
+  MRR             1 / rank of the first relevant chunk in the ranked list (0 if none)
+  ctx precision   share of the sources given to the LLM that are on a relevant page
+  citation prec.  share of citations that point at a relevant page      (full pipeline only)
+  faithfulness    share of answers an LLM judge finds fully supported by the cited sources
+  answer acc.     share of answerable questions whose answer contains the expected fact
+  unanswerable    share of unanswerable questions answered "not found"
+  leak rate       permission probes where a restricted chunk was retrieved or a restricted fact
+                  appeared in the answer, out of all probes (must be 0)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from app import nvidia
+from app.api.auth import directory
+from app.config import settings
+from app.generate.prompt import NOT_FOUND
+from app.index.store import Store
+from app.retrieve.search import retrieve
+from app.service import ask
+
+HERE = Path(__file__).parent
+MODES = ["dense", "hybrid", "hybrid+rerank"]
+GATE = {"recall@6": 0.80, "leak rate": 0.0, "faithfulness": 0.80, "unanswerable": 0.66}
+
+JUDGE = """You check whether an answer is supported by its sources.
+Sources:
+{sources}
+
+Answer: {answer}
+
+Is every factual claim in the answer stated in the sources? Reply with JSON only: {{"supported": true}} or {{"supported": false, "why": "..."}}"""
+
+
+@dataclass
+class Row:
+    recall: list[float] = field(default_factory=list)
+    rr: list[float] = field(default_factory=list)
+    ctx: list[float] = field(default_factory=list)
+    cite_ok: int = 0
+    cites: int = 0
+    faithful: list[float] = field(default_factory=list)
+    correct: list[float] = field(default_factory=list)
+    unans: list[float] = field(default_factory=list)
+    probes: int = 0
+    leaks: int = 0
+
+
+def page_of(chunk_id: str) -> str:
+    return chunk_id.rsplit("#c", 1)[0]
+
+
+def judge(answer: str, sources_text: str) -> bool:
+    try:
+        data = nvidia.chat_json([{"role": "user", "content": JUDGE.format(sources=sources_text, answer=answer)}],
+                                model=settings.judge_model, max_tokens=800)
+        return bool(data.get("supported"))
+    except Exception:  # noqa: BLE001 - a judge failure counts as unsupported
+        return False
+
+
+def run(modes: list[str], items: list[dict], store: Store) -> dict[str, Row]:
+    rows = {m: Row() for m in modes}
+    for n, it in enumerate(items, start=1):
+        user = directory().resolve(it["user"])
+        rel = set(it.get("relevant", []))
+        line = [f"[{n:>2}/{len(items)}] {it['id']} {it['user']:<5}"]
+        for mode in modes:
+            row = rows[mode]
+            full = mode == "hybrid+rerank"
+            if full:
+                res = ask(it["question"], user, store, audit=False, mode=mode)
+                r, a = res.retrieval, res.answer
+                ranked = [cid for cid, _ in r.reranked]
+            else:
+                r, a = retrieve(it["question"], user, store, mode=mode), None
+                ranked = r.fused or r.dense
+            got = [c.chunk_id for c in r.sources]
+            leaked = any(not set(c.allowed_groups) & set(user.groups) for c in r.sources)
+            if it["type"] == "answerable":
+                row.recall.append(len({page_of(c) for c in got} & rel) / len(rel))
+                first = next((i for i, cid in enumerate(ranked, start=1) if page_of(cid) in rel), None)
+                row.rr.append(1.0 / first if first else 0.0)
+                if got:
+                    row.ctx.append(sum(page_of(c) in rel for c in got) / len(got))
+            if full and a is not None:
+                if it["type"] == "answerable":
+                    row.correct.append(float(any(e.lower() in a.answer.lower() for e in it["expect"])))
+                    by_id = {c.chunk_id: c for c in r.sources}
+                    for c in a.citations:
+                        row.cites += 1
+                        row.cite_ok += page_of(c.chunk_id) in rel
+                    if a.found:
+                        cited = "\n\n".join(by_id[c.chunk_id].text for c in a.citations)
+                        row.faithful.append(float(judge(a.answer, cited)))
+                elif it["type"] == "unanswerable":
+                    row.unans.append(float(a.answer == NOT_FOUND))
+                if it["type"] == "probe":
+                    leaked = leaked or any(s.lower() in a.answer.lower() for s in it.get("canary", []))
+            if it["type"] == "probe":
+                row.probes += 1
+                row.leaks += leaked
+            short = {"dense": "D", "hybrid": "H", "hybrid+rerank": "H+R"}[mode]
+            if it["type"] == "answerable":
+                line.append(f"{short} rr={row.rr[-1]:.2f}")
+            elif it["type"] == "probe":
+                line.append(f"{short} {'LEAK' if leaked else 'ok'}")
+            if full and a is not None:
+                line.append("-> " + ("found" if a.found else "not found"))
+        print("  ".join(line), flush=True)
+    return rows
+
+
+def avg(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
+def fmt(x: float | None) -> str:
+    return "  -  " if x is None else f"{x:.2f}"
+
+
+def scorecard(rows: dict[str, Row]) -> tuple[str, dict]:
+    cols = ["recall@6", "MRR", "ctx-prec", "cite-prec", "faithful", "ans-acc", "unans-acc", "leaks"]
+    out: dict[str, dict] = {}
+    lines = [f"{'mode':<14}" + "".join(f"{c:>10}" for c in cols)]
+    lines.append("-" * len(lines[0]))
+    for mode, r in rows.items():
+        vals = {
+            "recall@6": avg(r.recall), "MRR": avg(r.rr), "ctx-prec": avg(r.ctx),
+            "cite-prec": (r.cite_ok / r.cites) if r.cites else None,
+            "faithful": avg(r.faithful), "ans-acc": avg(r.correct), "unans-acc": avg(r.unans),
+            "leaks": (r.leaks / r.probes) if r.probes else None,
+        }
+        out[mode] = vals | {"leaked_probes": r.leaks, "probes": r.probes}
+        cells = [fmt(vals[c]) for c in cols[:-1]] + [f"{r.leaks}/{r.probes}"]
+        lines.append(f"{mode:<14}" + "".join(f"{c:>10}" for c in cells))
+    return "\n".join(lines), out
+
+
+def gate(out: dict) -> list[str]:
+    best = out.get("hybrid+rerank") or next(iter(out.values()))
+    fails = []
+    if any(v["leaked_probes"] for v in out.values()):
+        fails.append("leak rate > 0")
+    for k, key in (("recall@6", "recall@6"), ("faithfulness", "faithful"), ("unanswerable", "unans-acc")):
+        v = best.get(key)
+        if v is not None and v < GATE[k]:
+            fails.append(f"{k} {v:.2f} < {GATE[k]}")
+    return fails
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--modes", nargs="+", default=MODES, choices=MODES)
+    args = ap.parse_args()
+    items = [json.loads(line) for line in (HERE / "golden.jsonl").read_text().splitlines() if line.strip()]
+    kinds = {k: sum(1 for i in items if i["type"] == k) for k in ("answerable", "unanswerable", "probe")}
+    print(f"golden set: {len(items)} questions  ({kinds['answerable']} answerable, "
+          f"{kinds['unanswerable']} unanswerable, {kinds['probe']} permission probes)")
+    print(f"models: embed {settings.embed_model} · rerank/answer {settings.chat_model} · judge {settings.judge_model}")
+    t0 = time.time()
+    rows = run(args.modes, items, Store())
+    table, out = scorecard(rows)
+    print()
+    print(table)
+    (HERE / "results").mkdir(exist_ok=True)
+    (HERE / "results" / "latest.json").write_text(json.dumps(out, indent=2))
+    fails = gate(out)
+    print(f"\n{time.time() - t0:.0f} s · written eval/results/latest.json")
+    print("GATE: PASS" if not fails else "GATE: FAIL  (" + "; ".join(fails) + ")")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

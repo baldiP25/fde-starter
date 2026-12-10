@@ -1,0 +1,76 @@
+"""Fail per item, not per run; write atomically; keep secrets out of logs."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from acme_docs.config import load_settings
+from acme_docs.errors import ConfigError, DocumentDecodeError, EmptyDocumentError, UnreadableDocumentError
+from acme_docs.models import Document
+from acme_docs.sinks import JsonlSink, atomic_write_text
+from acme_docs.sources import LocalFolderSource
+
+
+def make_inbox(root: Path) -> None:
+    (root / "hr").mkdir(parents=True)
+    (root / "misc").mkdir()
+    (root / "hr" / "ok.md").write_text("# fine", encoding="utf-8")
+    (root / "misc" / "empty.txt").write_bytes(b"")
+    (root / "misc" / "latin1.txt").write_bytes("Herr Müller".encode("latin-1"))
+    (root / "misc" / "bom.txt").write_bytes("﻿mit BOM".encode("utf-8"))
+
+
+def test_bad_files_become_values_not_crashes(tmp_path: Path) -> None:
+    make_inbox(tmp_path)
+    items = {(i.id if isinstance(i, Document) else i.doc_id): i for i in LocalFolderSource(tmp_path)}
+    assert isinstance(items["hr/ok.md"], Document)
+    assert isinstance(items["misc/bom.txt"], Document) and items["misc/bom.txt"].text == "mit BOM"
+    assert isinstance(items["misc/empty.txt"], EmptyDocumentError)
+    err = items["misc/latin1.txt"]
+    assert isinstance(err, DocumentDecodeError) and "0xfc" in err.detail and "Latin-1" in err.detail
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="chmod 000 doesn't stop Windows or root")
+def test_unreadable_file_is_quarantined(tmp_path: Path) -> None:
+    p = tmp_path / "hr" / "locked.md"
+    p.parent.mkdir()
+    p.write_text("secret", encoding="utf-8")
+    p.chmod(0o000)
+    try:
+        [item] = list(LocalFolderSource(tmp_path))
+        assert isinstance(item, UnreadableDocumentError) and item.detail == "mode 000"
+    finally:
+        p.chmod(0o644)
+
+
+def test_atomic_write_replaces_whole_file(tmp_path: Path) -> None:
+    p = tmp_path / "summary.json"
+    atomic_write_text(p, "old")
+    atomic_write_text(p, "new")
+    assert p.read_text() == "new"
+    assert [q.name for q in tmp_path.iterdir()] == ["summary.json"]      # no temp files left
+
+
+def test_torn_last_line_is_trimmed_on_open(tmp_path: Path) -> None:
+    p = tmp_path / "records.jsonl"
+    p.write_text('{"id": "a"}\n{"id": "b", "summ', encoding="utf-8")      # the process died mid-line
+    with JsonlSink(p) as sink:
+        sink.write({"id": "c"})
+    assert [json.loads(ln)["id"] for ln in p.read_text().splitlines()] == ["a", "c"]
+
+
+def test_secret_is_masked_and_missing_key_is_a_clear_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)                                              # no .env, no acme.toml here
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-not-a-real-key")
+    s = load_settings()
+    assert "nvapi" not in repr(s) and "**********" in repr(s)
+    monkeypatch.delenv("NVIDIA_API_KEY")
+    with pytest.raises(ConfigError, match="cp .env.example .env"):
+        load_settings().require_key()
+    monkeypatch.setenv("CONCURRENCY", "0")
+    with pytest.raises(ConfigError, match="CONCURRENCY"):
+        load_settings()

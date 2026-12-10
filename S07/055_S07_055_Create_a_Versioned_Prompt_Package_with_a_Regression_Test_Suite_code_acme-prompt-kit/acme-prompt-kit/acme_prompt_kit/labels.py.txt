@@ -1,0 +1,16 @@
+"""Parse a router reply into one of the labels (Section 7 Video 2)."""
+from __future__ import annotations
+
+import re
+
+LABELS = ["hr", "it", "payments-oncall", "finance", "out_of_scope"]
+
+
+def parse_label(content: str | None, labels: list[str] = LABELS) -> str:
+    """Exact label after stripping quotes/backticks/punctuation; else exactly one label found as a
+    whole word; else INVALID (counted as wrong)."""
+    s = (content or "").strip().strip("`*\"'. ").lower()
+    if s in labels:
+        return s
+    found = {lab for lab in labels if re.search(r"(?<![\w-])" + re.escape(lab) + r"(?![\w-])", s)}
+    return found.pop() if len(found) == 1 else "INVALID"

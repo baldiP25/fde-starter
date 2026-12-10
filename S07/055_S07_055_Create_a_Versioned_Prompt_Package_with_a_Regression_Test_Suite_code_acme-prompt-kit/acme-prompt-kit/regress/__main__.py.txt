@@ -1,0 +1,159 @@
+"""The regression suite for acme-prompt-kit (Section 7 Video 8).
+
+    python -m regress offline [TASK@VERSION ...]   replay cassettes (default: every release that has them); no network
+    python -m regress live TASK@VERSION [-n 3] [--model M]   real calls, N runs per golden case -> runs/, report
+    python -m regress compare TASK@A TASK@B [-n 3]  per-grader and per-case diff + the release gate
+    python -m regress record TASK@VERSION          keep the last live run as the version's cassettes
+    python -m regress release TASK@VERSION         gate vs the latest release -> cassettes, report, RELEASES.json
+    python -m regress new-version TASK FROM TO --note "..."   copy a version folder as a new draft
+
+Exit status 1 when a replay misses, the gate fails or a release is refused (CI-friendly).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import shutil
+
+from acme_prompt_kit import registry
+from acme_prompt_kit.render import PROMPTS
+
+from . import report, runner
+
+
+def summary_for(ref: str, n: int, model: str | None = None) -> dict:
+    """Newest live run if there is one; else the cassettes; else run it live now."""
+    s = runner.load_run(ref, model)
+    if s is not None:
+        return s
+    if not model and (runner.CASSETTES / f"{ref}.jsonl").exists():
+        return runner.offline(ref)
+    return runner.live(ref, n=n, model=model)
+
+
+def cmd_offline(a) -> int:
+    refs = a.refs or [r for r in sorted(registry.releases()) if (runner.CASSETTES / f"{r}.jsonl").exists()]
+    bad = 0
+    for ref in refs:
+        s = runner.offline(ref)
+        report.show_run(s)
+        misses = sum(1 for r in s["rows"] if r.get("error", "").startswith("cassette miss"))
+        if misses:  # the recorded replies no longer match today's prompt or cases
+            report.console.print(f"[red]{misses} cassette misses[/]: re-record {ref}")
+            bad += 1
+        report.console.print()
+    report.console.print(f"offline replay: {len(refs)} versions, {'all OK' if not bad else f'{bad} with problems'}")
+    return 1 if bad else 0
+
+
+def cmd_live(a) -> int:
+    s = runner.live(a.ref, n=a.n, model=a.model, workers=a.workers)
+    report.show_run(s)
+    if not a.model:
+        report.console.print(f"wrote {report.write_markdown(s)}")
+    return 0
+
+
+def cmd_compare(a) -> int:
+    sa = summary_for(a.a, a.n, a.model_a)
+    sb = summary_for(a.b, a.n, a.model_b)
+    return 0 if report.show_compare(sa, sb, a.max_drop) else 1
+
+
+def cmd_record(a) -> int:
+    src = runner.RUNS / f"{a.ref}.jsonl"
+    if not src.exists():
+        runner.die(f"no live run for {a.ref}: run `python -m regress live {a.ref}` first")
+    runner.CASSETTES.mkdir(exist_ok=True)
+    dst = runner.CASSETTES / f"{a.ref}.jsonl"
+    shutil.copyfile(src, dst)
+    s = runner.offline(a.ref)
+    meta, rows = runner.read_jsonl(dst)   # pin the expected result: CI checks the replay still gives it
+    meta.update(passed=s["passed"], runs=s["runs"], recorded=dt.date.today().isoformat())
+    dst.write_text(json.dumps({"_meta": meta}) + "\n" + "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    report.console.print(f"cassettes/{a.ref}.jsonl: {s['runs']} recorded replies; offline replay {s['passed']}/{s['runs']} passed")
+    return 0
+
+
+def cmd_release(a) -> int:
+    task, version = a.ref.split("@")
+    b = runner.load_run(a.ref)
+    if b is None:
+        runner.die(f"no live run for {a.ref}: run `make regress-live` first")
+    if b["meta"]["digest"] != registry.load(a.ref, allow_draft=True).digest:
+        runner.die(f"{a.ref} changed after its live run: run it again")
+    base = registry.latest_release(task, before=version)
+    if base:
+        ref_a = f"{task}@{base}"
+        sa = summary_for(ref_a, b["meta"]["n"])
+        if not report.show_compare(sa, b, a.max_drop):
+            report.console.print(f"[red]release refused[/]: {a.ref} stays a draft")
+            return 1
+    else:
+        sa = None
+    d = registry.release(a.ref)
+    cmd_record(a)
+    md = report.write_markdown(b, sa)
+    log = PROMPTS / task / version / "CHANGELOG.md"
+    note = (f"- Released {dt.date.today().isoformat()} ({d}): " + (f"gate PASS vs {sa['ref']}, " if sa else "")
+            + f"pass rate {b['passed']}/{b['runs']} ({report.pct(b['pass_rate'])}), anchors {report.frac(b['anchors'])}, "
+            f"{b['meta']['model']}, {b['meta']['n']} runs per case. Report: {md}\n")
+    text = log.read_text()
+    head, sep, rest = text.partition(f"## {version}")
+    body_end = rest.find("\n## ")
+    rest = rest.rstrip("\n") + "\n" + note if body_end == -1 else rest[:body_end].rstrip("\n") + "\n" + note + rest[body_end:]
+    log.write_text(head + sep + rest.replace("(draft, ", "(released, ", 1))
+    report.console.print(f"[green]released {a.ref}[/] {d} -> prompts/RELEASES.json · {md} · CHANGELOG.md")
+    return 0
+
+
+def cmd_new_version(a) -> int:
+    src, dst = PROMPTS / a.task / a.src, PROMPTS / a.task / a.dst
+    if dst.exists():
+        runner.die(f"{a.task}@{a.dst} exists; versions are never overwritten")
+    shutil.copytree(src, dst)
+    y = dst / "prompt.yaml"
+    y.write_text(y.read_text().replace(f"version: {a.src}", f"version: {a.dst}", 1))
+    log = dst / "CHANGELOG.md"
+    title, _, rest = log.read_text().partition("\n")
+    log.write_text(f"{title}\n\n## {a.dst} (draft, {dt.date.today().isoformat()}, from {a.src})\n- {a.note}\n{rest}")
+    print(f"created prompts/{a.task}/{a.dst}/ from {a.src} (draft: not loadable in production until released)")
+    return 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="python -m regress", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("offline")
+    p.add_argument("refs", nargs="*")
+    p = sub.add_parser("live")
+    p.add_argument("ref")
+    p.add_argument("-n", type=int, default=3)
+    p.add_argument("--model")
+    p.add_argument("--workers", type=int, default=4)
+    p = sub.add_parser("compare")
+    p.add_argument("a")
+    p.add_argument("b")
+    p.add_argument("-n", type=int, default=3)
+    p.add_argument("--model-a")
+    p.add_argument("--model-b")
+    p.add_argument("--max-drop", type=float, default=5.0)
+    p = sub.add_parser("record")
+    p.add_argument("ref")
+    p = sub.add_parser("release")
+    p.add_argument("ref")
+    p.add_argument("--max-drop", type=float, default=5.0)
+    p = sub.add_parser("new-version")
+    p.add_argument("task")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.add_argument("--note", required=True)
+    a = ap.parse_args()
+    fn = {"offline": cmd_offline, "live": cmd_live, "compare": cmd_compare, "record": cmd_record,
+          "release": cmd_release, "new-version": cmd_new_version}[a.cmd]
+    raise SystemExit(fn(a))
+
+
+if __name__ == "__main__":
+    main()

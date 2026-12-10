@@ -1,0 +1,86 @@
+"""Printing (GIVEN - complete). Every time printed here is SIMULATED clock time (mm:ss since the drill began)."""
+
+from __future__ import annotations
+
+import textwrap
+
+from .ledger import SHADOW_ACCOUNT
+from .sim import DrillResult, fmt_t
+
+W = 100
+LABELS = {"shadow on": "SHADOW on", "shadow report": "SHADOW report", "shadow gate": "SHADOW gate",
+          "canary": "CANARY", "ramp": "RAMP", "PROMOTED": "PROMOTED", "HALT": "HALT", "ROLLBACK": "ROLLBACK",
+          "RECOVERED": "RECOVERED", "not recovered": "not yet", "canary skipped": "SKIPPED", "note": "NOTE"}
+
+
+def line(t: float, label: str, text: str) -> str:
+    head = f"[sim {fmt_t(t)}] {label:<14}"
+    return textwrap.fill(text, W, initial_indent=head, subsequent_indent=" " * (len(head)))
+
+
+def events(res: DrillResult, verbose: bool = False) -> list[str]:
+    out = [f"SIMULATED release drill · seed {res.seed} · retry={res.retry} · {res.requests:,} synthetic requests",
+           "all times are simulated clock (mm:ss since start), not wall-clock"]
+    for e in res.events:
+        what, d, t = e["what"], e["detail"], e["t"]
+        if what == "note" and d.startswith("FAULT"):
+            out.append(line(t, "FAULT", d.replace("FAULT injected on ", "")))
+        elif what == "shadow report" and res.shadow:
+            s = res.shadow
+            out.append(line(t, "SHADOW report", f"{s['pairs']:,} pairs · user impact {s['user_impact']}"))
+            out.append(" " * 26 + f"correct {s['control_correct_rate']:.1%} (control) vs {s['shadow_correct_rate']:.1%}"
+                       f" (candidate) · p95 {s['control_p95_s']:.1f} s vs {s['shadow_p95_s']:.1f} s")
+            out.append(" " * 26 + f"candidate ok {s['shadow_ok_rate']:.1%} · shadow cost EUR {s['shadow_cost_eur']:.2f}"
+                       f" -> {SHADOW_ACCOUNT}")
+        elif what == "RECOVERED":
+            chk = res.recovery_checks[-1]["checks"]
+            out.append(line(t, "RECOVERED", f"{len(chk)}/{len(chk)} checks pass, "
+                                             f"{fmt_t(t - res.rollback_at)} after rollback"))
+            for name, ok, detail in chk:
+                out.append(" " * 26 + f"{'ok  ' if ok else 'FAIL'} {name:<18} {detail}")
+        elif what == "not recovered":
+            out.append(line(t, "not yet", d))
+        else:
+            out.append(line(t, LABELS.get(what, what), d))
+    ex = res.exposure
+    if ex and ex.get("arms"):
+        out.append(f"exposure {fmt_t(ex['from'])}-{fmt_t(ex['to'])} (fault start -> rollback), per version:")
+        for v, (n, bad, att) in sorted(ex["arms"].items()):
+            out.append(f"  {v}: {n:>4} requests  {att:>4} attempts ({att / n if n else 0:.2f}x)  {bad:>3} bad")
+    out.append(verdict(res))
+    return out
+
+
+def verdict(res: DrillResult) -> str:
+    if res.halted_at is None:
+        if res.final_percent >= 100:
+            return "RESULT: candidate promoted to 100%"
+        return f"RESULT: no halt; candidate at {res.final_percent:g}% when the drill ended"
+    if res.recovered_at is None:
+        return "RESULT: candidate halted and rolled back · service NOT verified as recovered"
+    return (f"RESULT: candidate halted ({res.halt_rule}), rolled back · service recovered "
+            f"{fmt_t(res.recovered_at - res.rollback_at)} after rollback (simulated)")
+
+
+def costs(res: DrillResult, caps: dict[str, float]) -> list[str]:
+    hdr = (f"{'account':<16}{'requests':>9}{'attempts':>9}{'att/req':>8}{'retries':>8}{'EUR':>8}"
+           f"{'retry EUR':>10}{'EUR/1k good':>12}{'cap EUR':>8}{'throttled':>10}")
+    out = [f"COST by account · ILLUSTRATIVE prices · retry={res.retry} · simulated {fmt_t(res.buckets[-1]['t'] + 30)}"
+           if res.buckets else "COST by account", hdr]
+    for name, a in res.ledger.items():
+        if name == SHADOW_ACCOUNT:
+            continue
+        cps = a["cost_per_success_eur"]
+        out.append(f"{name:<16}{a['requests']:>9,}{a['attempts']:>9,}{a['attempts_per_request'] or 0:>8.3f}"
+                   f"{a['retries']:>8,}{a['cost_eur']:>8.2f}{a['retry_cost_eur']:>10.3f}"
+                   f"{(cps or 0) * 1000:>12.2f}{caps.get(name, 0):>8.2f}{res.throttled.get(name, 0):>10,}")
+    sh = res.ledger.get(SHADOW_ACCOUNT)
+    if sh:
+        out.append(f"{SHADOW_ACCOUNT:<16}{'-':>9}{sh['attempts']:>9,}{'-':>8}{'-':>8}{sh['cost_eur']:>8.2f}"
+                   f"{'-':>10}{'-':>12}{'-':>8}{'-':>10}")
+    total = sum(a["cost_eur"] for a in res.ledger.values())
+    out.append(f"ledger EUR {total:.4f} vs provider invoice EUR {res.invoice_eur:.4f} -> "
+               f"{'reconciled' if res.ledger_reconciled else 'MISMATCH'} · over cap: {', '.join(res.over_cap) or 'none'}")
+    if res.denied:
+        out.append("denied: " + ", ".join(f"{k} {v}" for k, v in sorted(res.denied.items())))
+    return out

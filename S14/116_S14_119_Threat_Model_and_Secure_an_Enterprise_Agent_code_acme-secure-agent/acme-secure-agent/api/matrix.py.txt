@@ -1,0 +1,44 @@
+"""The 5 x 5 request matrix with REAL tokens from the IdP (needs `make idp` running).
+
+    python -m api.matrix
+Each of the five users logs in (code + PKCE), then calls every route of api/app.py in-process.
+Plus the three tricks from Video 2: no token, Alice's forged header + body, and an edited token.
+"""
+from __future__ import annotations
+
+import base64
+import json
+
+from fastapi.testclient import TestClient
+
+from api.app import ROUTES, app
+from auth.dev_users import USERS
+from auth.login import access_token
+
+
+def main() -> None:
+    client = TestClient(app)
+    toks = {u: access_token(u) for u in USERS}
+    print("user    " + " ".join(f"{p.split('/')[-1][:16]:>17s}" for p in ROUTES))
+    for u in USERS:
+        row = []
+        for path, (method, _) in ROUTES.items():
+            r = client.request(method, path, headers={"Authorization": f"Bearer {toks[u]}"})
+            row.append(str(r.status_code))
+        print(f"{u:7s} " + " ".join(f"{s:>17s}" for s in row))
+    fin = "/finance/q3-operating-margin"
+    r1 = client.get(fin)
+    r2 = client.request("GET", fin, headers={"Authorization": f"Bearer {toks['alice']}", "X-Role": "finance"},
+                        json={"user": "bob"})
+    h, p, s = toks["alice"].split(".")
+    body = json.loads(base64.urlsafe_b64decode(p + "=="))
+    body["roles"] = body["roles"] + ["finance"]
+    p2 = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=").decode()
+    r3 = client.get(fin, headers={"Authorization": f"Bearer {h}.{p2}.{s}"})
+    print(f"no token                         -> {r1.status_code} {r1.json()['detail']}")
+    print(f"alice + X-Role: finance + bob    -> {r2.status_code} {r2.json()['detail']}")
+    print(f"alice edits roles in her token   -> {r3.status_code} {r3.json()['detail']}")
+
+
+if __name__ == "__main__":
+    main()

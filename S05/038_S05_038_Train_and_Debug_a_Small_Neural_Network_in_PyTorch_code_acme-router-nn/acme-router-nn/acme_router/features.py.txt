@@ -1,0 +1,42 @@
+"""Hashed n-gram features: text -> 4,096 float counts.
+
+Lower-cased word unigrams + bigrams, each hashed with zlib.crc32 (stable across runs and
+machines, unlike Python's salted hash()) into one of 4,096 buckets. Nothing to fit, so the
+featurizer itself cannot leak; the optional vocabulary mask below is fitted on training rows only.
+"""
+import re
+import zlib
+
+import torch
+
+N_FEATURES = 4096
+LABELS = ["hr", "it", "payments-oncall", "finance"]
+
+
+def ngrams(text: str) -> list[str]:
+    words = re.findall(r"[a-z0-9\-]+", text.lower())
+    return words + [f"{a} {b}" for a, b in zip(words, words[1:])]
+
+
+def buckets(text: str, n_features: int = N_FEATURES) -> list[int]:
+    return [zlib.crc32(gram.encode()) % n_features for gram in ngrams(text)]
+
+
+def featurize_one(text: str, n_features: int = N_FEATURES) -> torch.Tensor:
+    x = torch.zeros(n_features)
+    for b in buckets(text, n_features):
+        x[b] += 1.0
+    return x
+
+
+def featurize(texts: list[str], n_features: int = N_FEATURES) -> torch.Tensor:
+    """[batch, n_features] float32 counts."""
+    return torch.stack([featurize_one(t, n_features) for t in texts])
+
+
+def fit_vocab(texts: list[str], min_df: int = 2, n_features: int = N_FEATURES) -> torch.Tensor:
+    """Keep the buckets that occur in at least min_df of these messages (fit on TRAINING rows only)."""
+    df = torch.zeros(n_features)
+    for t in texts:
+        df[sorted(set(buckets(t, n_features)))] += 1.0
+    return df >= min_df

@@ -1,0 +1,108 @@
+# PROOF — what was actually run (2026-11-03, macOS, Apple Silicon)
+
+Environment: a fresh venv in `$TMPDIR/s15-8b-release-safety-drill/venv` created with `python3.12 -m venv` and
+`python -m pip install pytest==9.2.0`.
+
+```
+$ python --version
+Python 3.12.14
+$ python -m pip freeze
+iniconfig==2.3.1
+packaging==26.3
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+```
+
+All commands below were run from `lab/` with `PYTHONDONTWRITEBYTECODE=1`. Outputs are copied, not retyped
+(long FAILED lists shortened with `…` where marked; assertion messages after ` - ` trimmed).
+
+```
+$ python tools/make_starter.py | tail -1
+14 TODOs
+$ python tools/make_broken.py
+broken/: defect in relsafe/retry.py
+broken-rollback/: defect in relsafe/flags.py
+broken-costs/: defect in relsafe/ledger.py
+
+$ LAB_TARGET=starter python -m pytest -q
+… (78 FAILED lines; every failure is a NotImplementedError naming its TODO:
+   TODO 2 variant ×15, TODO 6 on_failure ×13, TODO 13 decide ×12, TODO 3 set_percent ×10,
+   TODO 7 record_attempt ×9, TODO 14 verify ×9, TODO 12 compare ×3, TODO 10 admit ×3, TODO 5 on_request ×2,
+   TODO 1 bucket ×2)
+78 failed, 8 passed in 0.64s
+
+$ LAB_TARGET=solution python -m pytest -q
+86 passed in 2.64s
+
+$ LAB_TARGET=broken python -m pytest -q             # retry budget never checked
+FAILED tests/test_02_retry.py::test_budget_runs_out_and_is_counted
+FAILED tests/test_02_retry.py::test_new_requests_refill_the_budget
+FAILED tests/test_02_retry.py::test_amplification_is_bounded_by_the_budget_in_a_total_outage
+FAILED tests/test_06_drill_end_to_end.py::test_budgeted_retries_keep_the_storm_small
+FAILED tests/test_06_drill_end_to_end.py::test_the_fix_recovers_faster_than_the_storm
+5 failed, 81 passed in 2.69s
+
+$ LAB_TARGET=broken-rollback python -m pytest -q    # rollback turns shadow off but leaves the canary at 25 %
+FAILED tests/test_01_flags.py::test_rollback_serves_control_to_everyone_and_turns_shadow_off
+FAILED tests/test_01_flags.py::test_rollback_twice_is_harmless
+FAILED tests/test_01_flags.py::test_a_rolled_back_flag_cannot_be_ramped_again
+FAILED tests/test_06_drill_end_to_end.py::test_canary_detects_the_fault_halts_and_rolls_back
+FAILED tests/test_06_drill_end_to_end.py::test_recovery_is_verified_not_assumed
+FAILED tests/test_06_drill_end_to_end.py::test_the_fix_recovers_faster_than_the_storm
+FAILED tests/test_06_drill_end_to_end.py::test_cli_drill_prints_simulated_times_and_the_result
+7 failed, 79 passed in 2.79s
+
+$ LAB_TARGET=broken-costs python -m pytest -q       # the ledger skips retry attempts
+FAILED tests/test_03_cost_budget.py::test_every_billed_attempt_is_charged_including_retries_and_timeouts
+FAILED tests/test_03_cost_budget.py::test_unbilled_failures_are_counted_but_cost_nothing
+FAILED tests/test_03_cost_budget.py::test_ledger_reconciles_with_the_invoice_only_when_complete
+FAILED tests/test_06_drill_end_to_end.py::test_recovery_is_verified_not_assumed
+FAILED tests/test_06_drill_end_to_end.py::test_the_fix_recovers_faster_than_the_storm
+FAILED tests/test_06_drill_end_to_end.py::test_every_euro_is_attributed_and_no_cap_is_crossed
+FAILED tests/test_06_drill_end_to_end.py::test_cli_drill_prints_simulated_times_and_the_result
+FAILED tests/test_06_drill_end_to_end.py::test_cli_costs_reconcile
+8 failed, 78 passed in 2.75s
+
+$ python -m pytest -q                               # no LAB_TARGET -> starter
+78 failed, 8 passed in 0.61s
+
+$ LAB_TARGET=nope python -m pytest -q               # a wrong target stops the session instead of guessing
+E   pytest.UsageError: LAB_TARGET workspace <lab>/nope has no relsafe/ package
+```
+(The last path is shortened to `<lab>` here; the real message prints the absolute path.)
+
+Counts per file (`LAB_TARGET=solution python -m pytest -q --collect-only`):
+test_00_given 7 · test_01_flags 13 · test_02_retry 16 · test_03_cost_budget 12 · test_04_shadow_canary 15 ·
+test_05_recovery 9 · test_06_drill_end_to_end 14 = **86**.
+
+| Workspace | Expected | Observed |
+|---|---|---|
+| starter | fails meaningfully | 78 failed, 8 passed (the 8 passing tests exercise the given stats/provider/traffic modules and the given NaiveRetry) |
+| solution | all pass | 86 passed |
+| broken | fails the retry-budget tests | exactly 5: three budget unit tests + the two drill tests that depend on bounded retries |
+| broken-rollback | fails the rollback tests | exactly 7: three flag unit tests + the drill's rollback, recovery and CLI tests |
+| broken-costs | fails the cost tests | exactly 8: three ledger unit tests + reconciliation, recovery (ledger check) and CLI tests |
+
+## The drill outputs (solution, the numbers in the video)
+
+`PYTHONPATH=solution python -m relsafe <cmd>` — all drill times SIMULATED; outputs in `../casts/02…07` verbatim.
+
+| Command | Key real output |
+|---|---|
+| `drill --retry naive` | shadow 1,166 pairs, user impact 0; canary 5 % → 25 % (20:30); FAULT 25:00; HALT 25:30 `rule=amplification: 350 attempts / 155 requests = 2.26x > 1.5x`; ROLLBACK; 3 "not yet" checks; RECOVERED 27:30 (02:00 after rollback); v2 exposure 74 requests, 269 attempts (3.64x), 63 bad; exit 1 |
+| `drill` (budgeted) | HALT 25:30 `rule=burn: bad 57/156, 95% lower bound 29.4% >= 3.0%`; RECOVERED 26:30 (01:00 after rollback); v2 exposure 74 requests, 89 attempts (1.20x), 56 bad; exit 1 |
+| `costs` | finance-batch 6,499 requests, 37 retries, EUR 6.40 of 8.00 cap, 630 throttled; others 0 throttled; ledger EUR 13.7152 = invoice EUR 13.7152, reconciled, over cap: none. Naive: 431 retries in total vs 122 |
+| `thresholds` | baseline 40/18,556 = 0.22 %; budget 0.50 %; 5 % step ~150 req → catches ≥ 2.45 %; 25 % ~750 → ≥ 1.05 %; 50 % ~1500 → ≥ 0.78 % |
+| `falsealarm --seeds 100 --alpha 0.01 --min-bad 0` | A/A false alarms 22/100 (95 % CI 15–31 %); subtle caught 100/100; fault caught 90/100 (10 halted earlier by false alarms) |
+| `falsealarm --seeds 100` | A/A false alarms 1/100 (0–5 %); subtle caught 98/100; fault caught 100/100, median 30 s, max 90 s after the fault (simulated) |
+
+Measured wall-clock (not simulated): one 40-minute drill took 0.31–0.33 s on the recording Mac (`time` of the
+tuning runs); each `falsealarm --seeds 100` run took 1 min 41 s and 1 min 43 s (shell `time`).
+
+The grading runs were also recorded on camera (`../casts/08-grade.json`) from a fresh copy of `lab/` in a scratch
+"home" with its own venv built from `requirements.txt`: starter `78 failed, 8 passed in 0.76s`, solution
+`86 passed in 2.78s`, broken `5 failed, 81 passed in 2.88s`, broken-rollback `7 failed, 79 passed in 3.01s`,
+broken-costs `8 failed, 78 passed in 2.94s`.
+
+Not run: Windows and Linux steps in README (written, not executed); `optional-live/` (pending owner approval).

@@ -1,0 +1,54 @@
+"""Cross-cutting behaviour: request IDs, timing, the access log, CORS, settings from the environment."""
+
+import json
+import logging
+import re
+
+from app.config import Settings
+from app.deps import get_settings
+
+
+def test_request_id_is_generated(client):
+    r = client.get("/healthz")
+    assert re.fullmatch(r"[0-9a-f]{12}", r.headers["x-request-id"])
+    assert re.fullmatch(r"app;dur=\d+\.\d", r.headers["server-timing"])
+
+
+def test_request_id_is_propagated_and_logged(client, caplog):
+    with caplog.at_level(logging.INFO, logger="acme.access"):
+        r = client.get("/healthz", headers={"X-Request-ID": "slack-bot-7f3a"})
+    assert r.headers["x-request-id"] == "slack-bot-7f3a"
+    line = json.loads(caplog.records[-1].getMessage())
+    assert line["request_id"] == "slack-bot-7f3a" and line["status"] == 200 and line["path"] == "/healthz"
+
+
+def test_an_unsafe_request_id_is_replaced(client):
+    assert client.get("/healthz", headers={"X-Request-ID": "bad id\r\nx"}).headers["x-request-id"] != "bad id"
+
+
+def test_cors_preflight_allows_only_the_intranet(client):
+    ask = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,x-acme-user"}
+    ok = client.options("/v1/ask", headers={"Origin": "https://intranet.acme.example", **ask})
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == "https://intranet.acme.example"
+    assert ok.headers["access-control-allow-credentials"] == "true"
+    evil = client.options("/v1/ask", headers={"Origin": "https://evil.example", **ask})
+    assert evil.status_code == 400 and "access-control-allow-origin" not in evil.headers
+
+
+def test_readyz_checks_the_database(client):
+    assert client.get("/readyz").json() == {"status": "ready"}
+
+
+def test_cors_origins_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "https://intranet.acme.example, http://localhost:5173")
+    get_settings.cache_clear()  # get_settings is cached: clear it, or you get the old value
+    try:
+        assert get_settings().cors_origins == ["https://intranet.acme.example", "http://localhost:5173"]
+    finally:
+        get_settings.cache_clear()
+
+
+def test_the_key_is_never_printed():
+    s = Settings(_env_file=None, nvidia_api_key="nvapi-not-a-real-key")
+    assert "not-a-real-key" not in repr(s) and "not-a-real-key" not in str(s.model_dump())

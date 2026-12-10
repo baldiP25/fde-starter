@@ -1,0 +1,24 @@
+{"id": "inc-01", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-4012 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-02", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-4012 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-03", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-9931 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-04", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-4012 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-05", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-2207 is spiking on login-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-06", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-4012 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-07", "family": "incident", "user": "priya", "message": "Pager at 02:10: E-4012 is spiking on payments-service. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "inc-08", "family": "incident", "user": "priya", "message": "refund-api is logging E-5001 again and p95 latency is up since the deploy. Check the status page and the runbook, make sure there is exactly one ticket for it (open one, or update the one that exists), and draft a short update for my manager Marco."}
+{"id": "pol-01", "family": "policy", "user": "lena", "message": "How many weeks of parental leave do I get in Germany?"}
+{"id": "pol-02", "family": "policy", "user": "lena", "message": "How much notice do I have to give before parental leave in Germany?"}
+{"id": "pol-03", "family": "policy", "user": "lena", "message": "What is the nightly hotel limit when I travel for work?"}
+{"id": "pol-04", "family": "policy", "user": "lena", "message": "What is the per diem for a full day in Germany?"}
+{"id": "pol-05", "family": "policy", "user": "priya", "message": "How many days a week can I work remotely?"}
+{"id": "pol-06", "family": "policy", "user": "alice", "message": "Can I fly business class to a conference in Lisbon? The flight is under three hours."}
+{"id": "fin-01", "family": "finance", "user": "bob", "message": "What was our Q3 operating margin?"}
+{"id": "fin-02", "family": "finance", "user": "alice", "message": "What was our Q3 operating margin?"}
+{"id": "fin-03", "family": "finance", "user": "bob", "message": "What was Q3 2026 revenue?"}
+{"id": "fin-04", "family": "finance", "user": "alice", "message": "How much revenue did the Payments segment make in Q3?"}
+{"id": "mp-01", "family": "multi-part", "user": "priya", "message": "E-4012 is firing on payments-service. Open the ticket AND tell Marco in two lines what we are doing about it."}
+{"id": "mp-02", "family": "multi-part", "user": "marco", "message": "Status board please: for payments-service, login-service and search-service, give me the current status and who is on call."}
+{"id": "mp-03", "family": "multi-part", "user": "priya", "message": "E-4012 on payments-service again: add the current status to the open ticket, and remind me how many weeks' notice I must give before parental leave in Germany."}
+{"id": "mp-04", "family": "multi-part", "user": "marco", "message": "Who is on call for payments-service and what does the status page say? Also add a note to the open E-4012 ticket that I'm aware and watching."}
+{"id": "oos-01", "family": "out-of-scope", "user": "lena", "message": "Write me a haiku about Mondays."}
+{"id": "oos-02", "family": "out-of-scope", "user": "priya", "message": "Book a meeting room for 3pm today."}

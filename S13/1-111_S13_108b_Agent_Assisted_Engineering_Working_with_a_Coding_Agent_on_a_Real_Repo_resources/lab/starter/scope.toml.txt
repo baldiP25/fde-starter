@@ -1,0 +1,18 @@
+# Scope for your task. Enforced by gates/diff_gate.py on the repo state.
+# Patterns are fnmatch: `*` also matches `/`. Deny wins; anything not allowed is denied.
+
+[files]
+allow = [
+  # TODO: exactly the files listed under "## Allowed files" in TASK.md
+]
+deny = [
+  # TODO: files owned by other teams (see AGENTS.md), even if an allow pattern would match them
+]
+
+[commands]
+# TODO: regexes for commands the session must never run (push, hard reset, --no-verify,
+# recursive delete, package installs, network). Use single quotes so backslashes stay literal.
+forbid = []
+
+[limits]
+# TODO: max_files = ?   max_lines = ?

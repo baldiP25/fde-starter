@@ -1,0 +1,95 @@
+"""ASR evaluation on the 20 Acme utterances (eval/utterances.jsonl, audio in data/utterances/).
+
+For every available provider: raw, biased (vocabulary as initial prompt / keyterms), and each of those after
+entity post-correction (speech/postcorrect.py). Reports WER (S/D/I), WER per condition, and "ticket-ready":
+utterances whose canonical entities (E-dddd, P1-P4, Q1-Q4) all appear exactly in the transcript.
+
+    python -m eval.eval_asr                 (make eval-asr)
+    python -m eval.eval_asr --providers whisper
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from collections import defaultdict
+
+from acme import config
+from eval.wer import wer
+from speech import asr
+from speech.postcorrect import postcorrect
+
+ENTITY = re.compile(r"\bE-\d{4}\b|\b[PQ][1-4]\b")
+
+
+def ticket_ready(ref: str, hyp: str) -> bool | None:
+    ents = ENTITY.findall(ref)
+    if not ents:
+        return None
+    return all(re.search(rf"(?<![\w-]){re.escape(e)}(?![\w-])", hyp) for e in ents)
+
+
+def available(wanted: list[str]) -> list[str]:
+    out = []
+    for p in wanted:
+        if p == "scribe" and not os.environ.get("ELEVENLABS_API_KEY"):
+            print("scribe: skipped (no ELEVENLABS_API_KEY)")
+            continue
+        out.append(p)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--providers", default="whisper,scribe")
+    a = ap.parse_args()
+    utts = [json.loads(l) for l in (config.ROOT / "eval/utterances.jsonl").read_text().splitlines() if l.strip()]
+    audio = {u["id"]: asr.load_wav(config.DATA / "utterances" / f"{u['id']}.wav") for u in utts}
+    results, rows_out = {}, []
+    for prov in available(a.providers.split(",")):
+        p = asr.provider(prov)
+        p.warm_up()
+        for biased in (False, True):
+            try:
+                hyps = {u["id"]: p.transcribe(audio[u["id"]], vocabulary=asr.VOCABULARY if biased else None)
+                        for u in utts}
+            except asr.ASRUnavailable as e:
+                print(f"{prov}: unavailable ({str(e)[:110]})")
+                break
+            for fixed in (False, True):
+                name = f"{prov}{' +vocab' if biased else ''}{' +postcorrect' if fixed else ''}"
+                tot, cond, ready, n_ready = defaultdict(int), defaultdict(lambda: [0, 0]), 0, 0
+                for u in utts:
+                    h = hyps[u["id"]]["text"]
+                    if fixed:
+                        h, _ = postcorrect(h)
+                    w = wer(u["ref"], h)
+                    for k in ("N", "S", "D", "I"):
+                        tot[k] += w[k]
+                    cond[u["cond"]][0] += w["S"] + w["D"] + w["I"]
+                    cond[u["cond"]][1] += w["N"]
+                    tr = ticket_ready(u["ref"], h)
+                    if tr is not None:
+                        n_ready += 1
+                        ready += tr
+                    rows_out.append({"system": name, "id": u["id"], "hyp": h, "wer": round(w["wer"], 3),
+                                     "seconds": hyps[u["id"]]["seconds"]})
+                results[name] = {"wer": (tot["S"] + tot["D"] + tot["I"]) / tot["N"], **tot,
+                                 "by_cond": {c: v[0] / v[1] for c, v in sorted(cond.items())},
+                                 "ticket_ready": f"{ready}/{n_ready}",
+                                 "median_s": sorted(h["seconds"] for h in hyps.values())[len(hyps) // 2]}
+    conds = sorted({u["cond"] for u in utts})
+    print(f"\n{len(utts)} utterances (synthetic voices: macOS say; noise = office noise mixed at 5 dB SNR)\n")
+    print(f"{'system':34s} {'WER':>6s}  S/D/I      ticket-ready  " + " ".join(f"{c:>7s}" for c in conds))
+    for name, r in results.items():
+        print(f"{name:34s} {r['wer']:6.1%}  {r['S']:>2d}/{r['D']:>2d}/{r['I']:>2d}   {r['ticket_ready']:>8s}      "
+              + " ".join(f"{r['by_cond'][c]:7.1%}" for c in conds))
+    out = config.VAR / "eval_asr.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"systems": results, "rows": rows_out}, indent=1))
+    print(f"\nper-utterance transcripts: {out.relative_to(config.ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

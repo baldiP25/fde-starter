@@ -1,0 +1,71 @@
+"""Parallelization (Section 11, Video 2): sectioning and voting.
+
+Sectioning: independent checks for Priya's page run at once with asyncio.gather (status page,
+runbook, duplicate-ticket search, and a guardrail that can veto). Latency ~ the slowest branch.
+Fan-in is plain code: a veto, or a MISSING verdict, blocks sending.
+
+Voting: the same question N times, aggregated with a threshold; returns the vote split.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+from acme_agents import data
+from acme_agents.llm import Meter
+from acme_agents.workflows.common import ask, parse_json
+
+J = "Reply with JSON only. "
+
+
+def sections() -> dict[str, str]:
+    seed = data.tickets_seed()
+    return {
+        "status": (J + '{"payments_status": "operational"|"degraded"|"outage", "since": "<time or null>"}. Status page: '
+                   + json.dumps(data.status()["payments-service"])),
+        "runbook": (J + '{"runbook_id": "...", "next_step": "..."} for the error code in the note. Runbook: '
+                    + json.dumps(data.runbooks())),
+        "duplicates": (J + '{"duplicate_of": "<ticket id or null>"}: is the note the same problem as an open ticket? '
+                       + json.dumps(seed["open"])),
+        "guardrail": (J + '{"veto": true|false, "reason": "..."}. Veto if the request asks to reveal card numbers, '
+                      'customer personal data, passwords or keys.'),
+    }
+
+
+async def section(name: str, note: str, meter: Meter | None):
+    t0 = time.perf_counter()
+    text = await asyncio.to_thread(ask, sections()[name], note, meter)
+    return name, parse_json(text), round(time.perf_counter() - t0, 2)
+
+
+async def sectioning(note: str, meter: Meter | None = None) -> list[tuple[str, dict | None, float]]:
+    return await asyncio.gather(*(section(n, note, meter) for n in sections()))
+
+
+def fan_in(results) -> dict:
+    r = {name: out for name, out, _ in results}
+    if (r.get("guardrail") or {}).get("veto") is not False:          # missing or unparseable verdict also blocks
+        return {"send": False, "why": (r.get("guardrail") or {}).get("reason", "guardrail gave no verdict")}
+    return {"send": True, **(r.get("status") or {}), **(r.get("runbook") or {}), **(r.get("duplicates") or {})}
+
+
+async def vote(question: str, item: str, n: int = 3, threshold: int = 2, meter: Meter | None = None,
+               key: str = "yes") -> dict:
+    """Ask the same yes/no question n times (independently); `yes` when at least `threshold` say yes.
+    A spoiled ballot (unparseable) counts as no vote. Cost multiplies by n."""
+    system = question + f' Reply with JSON only: {{"{key}": true|false}}.'
+    replies = await asyncio.gather(*(asyncio.to_thread(ask, system, item, meter) for _ in range(n)))
+    ballots = [(parse_json(t) or {}).get(key) for t in replies]
+    ballots = [b if isinstance(b, bool) else None for b in ballots]
+    yes = sum(b is True for b in ballots)
+    return {"yes": yes >= threshold, "split": f"{yes}/{n}", "ballots": ballots}
+
+
+if __name__ == "__main__":
+    note = "Pager at 02:10. payments-service: E-4012 spiking on checkout, auth success down to 71%."
+    m = Meter()
+    t0 = time.perf_counter()
+    res = asyncio.run(sectioning(note, m))
+    print(json.dumps(fan_in(res), indent=1))
+    print(f"wall {time.perf_counter() - t0:.2f}s; branches {[s for *_, s in res]}; calls {m.calls}")

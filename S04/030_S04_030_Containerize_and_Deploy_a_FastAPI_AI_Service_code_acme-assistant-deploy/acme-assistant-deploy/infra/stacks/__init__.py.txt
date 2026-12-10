@@ -1,0 +1,1 @@
+"""AWS CDK v2 stacks for the assistant. Reference, not run in this course."""

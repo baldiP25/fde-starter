@@ -1,0 +1,209 @@
+"""get_processor_status(region): the Globex SOAP service wrapped as an agent tool.
+
+The model never sees XML. It gets either a typed ProcessorStatus or a typed ToolError
+{error_code, retryable, user_message, hint} (the Section 11 tool-error contract).
+
+Inside the tool:
+  zeep builds and parses the envelopes from the WSDL (no string-built XML)
+  Settings: strict, forbid_dtd, forbid_entities, forbid_external (no DTDs, entities or remote fetches)
+  Transport: WSDL load timeout 5 s, operation timeout 2 s
+  WS-Security UsernameToken with PasswordDigest (OASIS UsernameToken Profile 1.1)
+  retries with exponential backoff + jitter, only for retryable errors, inside a time budget
+  a circuit breaker, a 60-second result cache and an audit log line per call
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+import time
+from dataclasses import asdict, dataclass, field
+
+import requests
+from zeep import Client, Settings
+from zeep.exceptions import DTDForbidden, EntitiesForbidden, Fault, TransportError, XMLSyntaxError
+from zeep.plugins import HistoryPlugin
+from zeep.transports import Transport
+from zeep.wsse.username import UsernameToken
+
+GLX = "{http://globex.example/ws/processor-status/2008}"
+REGIONS = ("EU", "US", "APAC")
+
+
+@dataclass
+class ProcessorStatus:
+    region: str
+    state: str
+    auth_error_rate: float
+    since: str
+    notice: str | None
+    source: str = "Globex SOAP API (local mock)"
+    cached: bool = False
+
+
+@dataclass
+class ToolError:
+    error_code: str
+    retryable: bool
+    user_message: str
+    hint: str
+    retry_after_s: int | None = None
+
+
+@dataclass
+class CallLog:
+    attempts: list = field(default_factory=list)  # [{n, t, outcome, ms, sleep}]
+
+
+def redact(envelope: str) -> str:
+    """Remove secrets from a captured envelope before it goes anywhere near a log."""
+    envelope = re.sub(r"(<(?:\w+:)?Password\b[^>]*>)[^<]*(</)", r"\1[REDACTED]\2", envelope)
+    return re.sub(r"(<(?:\w+:)?Nonce\b[^>]*>)[^<]*(</)", r"\1[REDACTED]\2", envelope)
+
+
+def make_client(wsdl_url, username, password, *, soap12=False, op_timeout=2.0, plugins=(), session=None):
+    transport = Transport(session=session or requests.Session(), timeout=5, operation_timeout=op_timeout)
+    settings = Settings(strict=True, forbid_dtd=True, forbid_entities=True, forbid_external=True, xml_huge_tree=False)
+    client = Client(wsdl_url, transport=transport, settings=settings, plugins=list(plugins),
+                    wsse=UsernameToken(username, password, use_digest=True))
+    port = "ProcessorStatusSoap12Port" if soap12 else "ProcessorStatusSoap11Port"
+    return client, client.bind("GlobexProcessorStatusService", port)
+
+
+def fault_info(f: Fault) -> dict:
+    """Pull the vendor code out of a zeep Fault (SOAP 1.1 detail or SOAP 1.2 Detail)."""
+    info = {"soap_code": str(f.code), "reason": f.message, "subcodes": [str(s) for s in (f.subcodes or [])]}
+    if f.detail is not None:
+        err = f.detail.find(f".//{GLX}GlobexError")
+        if err is not None:
+            info["vendor_code"] = err.findtext(f"{GLX}code")
+            ra = err.findtext(f"{GLX}retryAfterSeconds")
+            info["retry_after_s"] = int(ra) if ra else None
+    return info
+
+
+def map_error(exc: Exception) -> ToolError:
+    if isinstance(exc, Fault):
+        fi = fault_info(exc)
+        vendor, code = fi.get("vendor_code"), fi["soap_code"] + " " + " ".join(fi["subcodes"])
+        if vendor == "GLX-503":
+            return ToolError("VENDOR_BUSY", True, "Globex's status API is temporarily unavailable (settlement batch locked).",
+                             "Do not guess the processor status. Tell the user it is unknown; retry after retry_after_s.",
+                             fi.get("retry_after_s"))
+        if vendor == "GLX-400":
+            return ToolError("INVALID_REGION", False, f"Globex rejected the request: {fi['reason']}.",
+                             f"Use one of {', '.join(REGIONS)}.")
+        if "wsse" in code or "FailedAuthentication" in code or "InvalidSecurity" in code:
+            return ToolError("VENDOR_AUTH_FAILED", False, "Acme's Globex integration credentials were rejected.",
+                             "Do not retry. Ask the platform on-call to check the Globex integration account.")
+        if "Server" in code or "Receiver" in code:
+            return ToolError("VENDOR_ERROR", True, "Globex reported an internal error.", "Retry later; do not guess the status.")
+        return ToolError("VENDOR_REJECTED", False, f"Globex rejected the request: {fi['reason']}.", "Check the arguments.")
+    if isinstance(exc, requests.exceptions.Timeout):
+        return ToolError("VENDOR_TIMEOUT", True, "Globex did not answer in time.", "Retry later; do not guess the status.")
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return ToolError("VENDOR_UNREACHABLE", True, "Globex could not be reached.", "Retry later; do not guess the status.")
+    if isinstance(exc, (DTDForbidden, EntitiesForbidden)):
+        return ToolError("VENDOR_BAD_RESPONSE", False, "Globex sent a response our XML safety rules reject.",
+                         "Do not retry. Report it to the integration owner; the response was logged for review.")
+    if isinstance(exc, (XMLSyntaxError, TransportError)):
+        status = getattr(exc, "status_code", None)
+        return ToolError("VENDOR_BAD_RESPONSE", bool(status and status >= 500), "Globex sent an unreadable response.",
+                         "Retry once later; if it persists, report it.")
+    return ToolError("VENDOR_ERROR", False, "Unexpected error calling Globex.", "Report it to the integration owner.")
+
+
+class GlobexTool:
+    """One instance per process: holds the client, the cache, the breaker and the audit log."""
+
+    def __init__(self, wsdl_url, username, password, *, soap12=False, op_timeout=2.0, max_attempts=3,
+                 base_delay=0.5, budget_s=8.0, cache_ttl=60.0, breaker_after=3, breaker_open_s=30.0,
+                 audit_path=None, plugins=(), rng=None):
+        self.client, self.svc = make_client(wsdl_url, username, password, soap12=soap12, op_timeout=op_timeout, plugins=plugins)
+        self.max_attempts, self.base_delay, self.budget_s = max_attempts, base_delay, budget_s
+        self.cache_ttl, self.cache = cache_ttl, {}
+        self.breaker_after, self.breaker_open_s, self.fails, self.open_until = breaker_after, breaker_open_s, 0, 0.0
+        self.audit_path, self.rng = audit_path, rng or random.Random()
+        self.last = CallLog()
+
+    def _backoff(self, n):  # n = 1 after the first failure; exponential, with +-25% jitter
+        return self.base_delay * (2 ** (n - 1)) * self.rng.uniform(0.75, 1.25)
+
+    def get_processor_status(self, region: str, *, user: str = "unknown") -> ProcessorStatus | ToolError:
+        t0, self.last = time.monotonic(), CallLog()
+        region = region.strip().upper()
+        if region not in REGIONS:  # validate before spending a network call
+            return self._audit(user, region, t0, ToolError("INVALID_REGION", False, f"Unknown region '{region}'.",
+                                                           f"Use one of {', '.join(REGIONS)}."))
+        hit = self.cache.get(region)
+        if hit and time.monotonic() - hit[0] < self.cache_ttl:
+            return self._audit(user, region, t0, ProcessorStatus(**{**asdict(hit[1]), "cached": True}))
+        if time.monotonic() < self.open_until:
+            left = int(self.open_until - time.monotonic()) + 1
+            return self._audit(user, region, t0, ToolError("VENDOR_CIRCUIT_OPEN", True,
+                               "Globex has been failing; calls are paused.", "Do not guess the status; try again later.", left))
+        result = None
+        for n in range(1, self.max_attempts + 1):
+            a0 = time.monotonic()
+            try:
+                r = self.svc.GetProcessorStatus(region=region)
+                result = ProcessorStatus(r.region, r.state, float(r.authErrorRate), r.since.isoformat().replace("+00:00", "Z"), r.notice)
+                self.last.attempts.append({"n": n, "t": round(a0 - t0, 3), "outcome": "ok", "ms": round((time.monotonic() - a0) * 1000)})
+                self.fails = 0
+                self.cache[region] = (time.monotonic(), result)
+                break
+            except Exception as exc:  # noqa: BLE001 (every failure is mapped)
+                err = map_error(exc)
+                rec = {"n": n, "t": round(a0 - t0, 3), "outcome": err.error_code, "exc": type(exc).__name__,
+                       "ms": round((time.monotonic() - a0) * 1000)}
+                self.last.attempts.append(rec)
+                self.fails += 1
+                if self.fails >= self.breaker_after:
+                    self.open_until = time.monotonic() + self.breaker_open_s
+                result = err
+                if not err.retryable or n == self.max_attempts:
+                    break
+                wait = self._backoff(n)
+                if err.retry_after_s is not None:
+                    wait = max(wait, err.retry_after_s)
+                if time.monotonic() - t0 + wait > self.budget_s:  # the agent's turn has a deadline
+                    rec["gave_up"] = f"next wait {wait:.1f} s exceeds the {self.budget_s:.0f} s budget"
+                    break
+                rec["sleep"] = round(wait, 3)
+                time.sleep(wait)
+        return self._audit(user, region, t0, result)
+
+    def _audit(self, user, region, t0, result):
+        if self.audit_path:
+            line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "user": user, "tool": "get_processor_status",
+                    "args_sha256": hashlib.sha256(json.dumps({"region": region}).encode()).hexdigest()[:16],
+                    "outcome": "ok" if isinstance(result, ProcessorStatus) else result.error_code,
+                    "cached": getattr(result, "cached", False), "attempts": len(self.last.attempts),
+                    "ms": round((time.monotonic() - t0) * 1000)}
+            with open(self.audit_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n")
+        return result
+
+
+# The tool as the model sees it (OpenAI-style function schema).
+TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "get_processor_status",
+        "description": ("Current status of Globex Payments (Acme's card processor) for one region, from Globex's "
+                        "vendor status API. Use when a payments incident might be caused by the card processor. "
+                        "Returns state (OPERATIONAL, DEGRADED, OUTAGE, MAINTENANCE), auth error rate, since when, and a "
+                        "notice; or an error with error_code, retryable, user_message and hint."),
+        "parameters": {
+            "type": "object",
+            "properties": {"region": {"type": "string", "enum": list(REGIONS)}},
+            "required": ["region"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def as_tool_result(r) -> str:
+    return json.dumps({"ok": True, "status": asdict(r)} if isinstance(r, ProcessorStatus) else {"ok": False, "error": asdict(r)})

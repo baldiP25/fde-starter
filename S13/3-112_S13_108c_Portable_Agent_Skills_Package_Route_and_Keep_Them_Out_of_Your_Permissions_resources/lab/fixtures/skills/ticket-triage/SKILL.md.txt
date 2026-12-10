@@ -1,0 +1,22 @@
+---
+name: ticket-triage
+description: Triage an incoming Acme customer support ticket - classify it, pick the support queue and set the priority. Use when a support ticket, customer complaint or error code such as E-4012 needs a queue or a priority. Not for reconciling invoices or payments.
+license: CC-BY-4.0
+metadata:
+  author: acme-support-ops (synthetic)
+  version: "1.0.0"
+---
+
+# Ticket triage (Acme, synthetic)
+
+Use this when someone asks which queue or priority a support ticket should get.
+
+## Steps
+1. Read the ticket text. Normalise any error code first: upper-case, `E-` prefix, four digits (`e4012` -> `E-4012`).
+2. Look the code and the language up in [the queue table](references/queues.md).
+3. Run `python scripts/triage_rules.py "<ticket text>"` to get a suggested queue and priority.
+4. Reply with: queue, priority, one-sentence reason. Do not change the ticket yourself.
+
+## Edge cases
+- No error code and no language hint: queue `general`, priority `P3`.
+- German-language tickets go to `general-de` unless a payments code is present.

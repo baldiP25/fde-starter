@@ -1,0 +1,38 @@
+# Transfer challenge (about 45 minutes)
+
+Same ideas, changed inputs. Copying the lab's numbers will not work: each part needs your own runs and a short
+explanation in `TRANSFER-NOTES.md` in your workspace. Make each change in a COPY of the fixture
+(`fixtures/scenario-transfer.json`, `fixtures/tenants-transfer.json`) and run with `--scenario`.
+
+## 1. A different failure mode: fast errors instead of hangs
+Change the fault to `"error_rate": 0.4, "timeout_rate": 0` (the v2 endpoint fails fast with 5xx).
+
+- Run `drill --retry naive` and `drill` on it. Which halt rule fires in each case, and when (simulated)?
+- With naive retries, what share of v2 requests still look "good" during the fault, and why is that dangerous
+  for an SLI-only canary? Relate it to the attempts-per-request you see.
+- Re-run `falsealarm` with the new fault. Does your rule still catch it in every seed? If not, change ONE
+  threshold, re-measure the A/A false-alarm rate, and argue the trade-off.
+
+## 2. A noisy tenant
+Add a burst to `finance-batch` in your tenants copy: `"burst": {"start_s": 1200, "end_s": 1800, "multiplier": 4}`
+(Bob's month-end batch), point your scenario copy at it with `"tenants"`, and remove the injected fault
+(`"faults": []`) so that v2 is healthy.
+
+- Show with `costs` who gets throttled and who does not. Did any interactive tenant lose answers? Did any tenant
+  cross its cap?
+- The burst lands on v1 and v2. Does the canary halt when nothing is wrong with v2? Explain why comparing
+  against the control (same window) matters here, and what an absolute "error rate > X" rule would have done.
+- Propose a cap for finance-batch that keeps its month-end job alive without hurting Lena's HR assistant, and
+  justify it from the numbers.
+
+## 3. Shadow traffic has a budget too
+Give the platform's shadow account its own cap: shadow copies must stop (not fail users) when
+`platform:shadow` reaches EUR 0.50 in the window.
+
+- Implement it with the smallest change you can defend (where does the check belong: the flag, the router,
+  the budget guard?). Add at least three tests: shadow stops at the cap; users are unaffected; the shadow report
+  says how many copies were skipped.
+- Explain why a shadow phase that silently samples fewer requests can change your shadow gate's verdict.
+
+Done when: all original 86 tests still pass, your new tests pass, and `TRANSFER-NOTES.md` answers every
+"explain"/"why" bullet with numbers from your own runs (labelled simulated).

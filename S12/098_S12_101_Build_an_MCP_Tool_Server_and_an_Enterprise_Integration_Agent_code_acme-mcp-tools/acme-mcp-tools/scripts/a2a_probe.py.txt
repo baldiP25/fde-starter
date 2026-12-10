@@ -1,0 +1,69 @@
+"""Discover the Finance agent and delegate one question (a2a-sdk client).
+
+    python scripts/a2a_probe.py [--user bob] ["question"]
+
+Fetches the public Agent Card (A2ACardResolver), then streams one message as USER (a dev
+JWT with audience = the Finance agent), printing every task state, message and artifact.
+If the agent asks for input (currency), the probe answers "EUR, please." once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import httpx
+from a2a.client import A2ACardResolver, ClientConfig, create_client
+from a2a.helpers import new_text_message
+from a2a.types import Role, SendMessageRequest
+from google.protobuf.json_format import MessageToDict
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dev_tokens import mint  # noqa: E402
+
+BASE = "http://127.0.0.1:8300"
+
+
+async def send(client, message) -> tuple[str | None, str | None, str | None]:
+    task_id = context_id = state = None
+    async for event in client.send_message(SendMessageRequest(message=message)):
+        kind, body = next(iter(MessageToDict(event).items()))
+        if kind == "task":
+            task_id, context_id, state = body["id"], body["contextId"], body["status"]["state"]
+            print(f"  task      {state}")
+        elif kind == "statusUpdate":
+            state = body["status"]["state"]
+            text = body["status"].get("message", {}).get("parts", [{}])[0].get("text", "")
+            print(f"  status    {state:28} {text}")
+        elif kind == "artifactUpdate":
+            a = body["artifact"]
+            print(f"  artifact  {a['name']:28} parts: {[p.get('mediaType') for p in a['parts']]}")
+            for p in a["parts"]:
+                if "data" in p:
+                    print("            " + json.dumps(p["data"])[:150])
+                elif p.get("mediaType") == "text/plain":
+                    print("            " + p["text"][:150])
+    return task_id, context_id, state
+
+
+async def main(user: str, question: str) -> None:
+    headers = {"Authorization": f"Bearer {mint(user, '', aud=BASE + '/a2a')}", "A2A-Version": "1.0"}
+    async with httpx.AsyncClient(headers=headers, timeout=120) as http:
+        card = await A2ACardResolver(http, BASE).get_agent_card()
+        print("card:", card.name, "| skills:", [s.id for s in card.skills], "| streaming:", card.capabilities.streaming)
+        client = await create_client(card, ClientConfig(streaming=True, httpx_client=http))
+        task_id, context_id, state = await send(client, new_text_message(question, role=Role.ROLE_USER))
+        if state == "TASK_STATE_INPUT_REQUIRED" and "margin" in question.lower():
+            await send(client, new_text_message("EUR, please.", role=Role.ROLE_USER, task_id=task_id, context_id=context_id))
+        await client.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", default="bob")
+    ap.add_argument("question", nargs="?", default="What was Acme's operating margin for Q3 2026?")
+    a = ap.parse_args()
+    asyncio.run(main(a.user, a.question))

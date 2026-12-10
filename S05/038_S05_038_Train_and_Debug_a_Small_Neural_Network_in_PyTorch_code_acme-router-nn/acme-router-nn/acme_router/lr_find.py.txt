@@ -1,0 +1,95 @@
+"""LR range test (Smith 2017): raise the LR exponentially, watch the loss, stop when it blows up.
+
+    python -m acme_router.lr_find          # make lr-find: writes reports/lr_find.png
+
+1e-6 -> 10 over 200 steps, loss smoothed with an exponential moving average; stops when the
+smoothed loss exceeds 4x its minimum. A good LR sits on the steep part of the curve,
+well left of the minimum.
+"""
+import argparse
+import math
+import sys
+from pathlib import Path
+
+import torch
+
+from acme_router.optim import build_optimizer
+from acme_router.train import batch_loss, build_parser, make_loaders, make_loss, make_model, pick_device, \
+    prepare, seed_everything
+
+
+def lr_range_test(args, loader, device, lr_min=1e-6, lr_max=10.0, steps=200, beta=0.98):
+    """Returns (lrs, smoothed losses). Uses its own plain loop (zero_grad, backward, clip, step)."""
+    seed_everything(args.seed)
+    model = make_model(args).to(device)
+    opt = build_optimizer(model, args.optimizer, lr_min, args.weight_decay)
+    loss_fn = make_loss(args)
+    gamma = (lr_max / lr_min) ** (1 / (steps - 1))
+    lrs, smooth, avg, best = [], [], 0.0, math.inf
+    it = iter(loader)
+    model.train()
+    for s in range(steps):
+        lr = lr_min * gamma ** s
+        for grp in opt.param_groups:
+            grp["lr"] = lr
+        try:
+            x, y = next(it)
+        except StopIteration:
+            it = iter(loader)
+            x, y = next(it)
+        loss = batch_loss(model, x.to(device), y.to(device), loss_fn)
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.clip)
+        opt.step()
+        avg = beta * avg + (1 - beta) * loss.item()
+        sm = avg / (1 - beta ** (s + 1))                  # bias-corrected moving average
+        lrs.append(lr)
+        smooth.append(sm)
+        best = min(best, sm)
+        if not math.isfinite(sm) or sm > 4 * best:
+            break
+    return lrs, smooth
+
+
+def summarize(lrs, smooth, skip=10, w=5):
+    """(index of the lowest smoothed loss, index of the steepest drop before it)."""
+    k_min = min(range(len(smooth)), key=smooth.__getitem__)
+    slope = {i: (smooth[i + w] - smooth[i - w]) / math.log10(lrs[i + w] / lrs[i - w])
+             for i in range(max(skip, w), k_min - w)}
+    k_steep = min(slope, key=slope.get) if slope else k_min
+    return k_min, k_steep
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m acme_router.lr_find")
+    ap.add_argument("--device", default="auto")
+    opts = ap.parse_args(argv)
+    args = build_parser().parse_args(["--device", opts.device, "--no-track"])
+    device = pick_device(args.device)
+    seed_everything(args.seed)
+    loader, _ = make_loaders(prepare(args), args, torch.Generator().manual_seed(args.seed))
+    lrs, smooth = lr_range_test(args, loader, device)
+    k_min, k_steep = summarize(lrs, smooth)
+    stop = "loss passed 4x its minimum" if len(lrs) < 200 else "reached lr 10"
+    print(f"{args.optimizer} on {device}: {len(lrs)} steps from lr 1e-06, stopped at lr {lrs[-1]:.2g} ({stop})")
+    print(f"steepest drop at lr {lrs[k_steep]:.1e}   lowest loss {smooth[k_min]:.3f} at lr {lrs[k_min]:.2g}")
+    print(f"train.py default lr {args.lr:g} = {args.lr / lrs[k_steep]:.1f}x the steepest-drop lr")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(6.4, 3.8))
+    ax.plot(lrs, smooth)
+    ax.axvline(lrs[k_steep], ls="--", color="tab:green", label=f"steepest drop {lrs[k_steep]:.1e}")
+    ax.axvline(args.lr, ls=":", color="tab:red", label=f"train.py lr {args.lr:g}")
+    ax.set(xscale="log", xlabel="learning rate", ylabel="smoothed loss", title=f"LR range test ({device})")
+    ax.legend()
+    fig.tight_layout()
+    Path("reports").mkdir(exist_ok=True)
+    fig.savefig("reports/lr_find.png", dpi=110)
+    print("wrote reports/lr_find.png")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

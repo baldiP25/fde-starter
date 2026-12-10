@@ -1,0 +1,10 @@
+# answer_with_citations
+
+## 1.1.0 (DRAFT, never released) — the "Friday tweak" (Section 7 Video 7)
+- Friendlier, shorter answers: "Keep it short and warm: one sentence, like a helpful colleague. Skip the boilerplate."
+- Removed the line "Cite the source id of every document you used." (looked redundant next to the JSON format).
+- Video 7 run (5 cases × 5 runs, 2026-10-04): 24/25 passed (1.0.0: 25/25); Lena once answered a bare "16".
+  Not released: `registry.load("answer_with_citations@1.1.0")` raises PromptNotReleased.
+
+## 1.0.0 (2026-10-04, Section 7 Video 1)
+- Written from the five success criteria: correct, grounded, concise, safe, format.

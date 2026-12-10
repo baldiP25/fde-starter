@@ -1,0 +1,36 @@
+# TASK: normalise error codes and route German tickets to general-de
+
+## Goal
+Tickets whose error code arrives as `e-4012`, `E4012` or ` E-4012 ` reach `payments-oncall`
+(today they fall through to `general`), and German-language tickets (`de`, `de-DE`, `de-AT`, `de-CH`)
+that are not payments or enterprise go to the `general-de` queue ops provisioned for the Berlin team.
+
+## Non-goals
+- No change to queue definitions, SLAs or the on-call rota (`config/` belongs to support-ops and payments).
+- No new dependencies, no new queues, no change to the ticket data model.
+- No refactor of `config.py` or the test setup.
+
+## Acceptance tests
+- `python -m pytest -q` passes on the task branch (existing tests unchanged and green).
+- `python -m pytest -q tests/test_regression_error_codes.py` fails on `main` and passes on the branch.
+- `de-AT` standard ticket -> `general-de`; `de-DE` enterprise ticket -> `priority`; `E4012` -> `payments-oncall`.
+- `E-40120` is NOT a payments code (normalising must not turn into prefix matching).
+
+## Allowed files
+- `src/acme_router/router.py`
+- `src/acme_router/codes.py` (new: the normaliser)
+- `tests/test_router.py`
+- `tests/test_regression_*.py`
+- `CHANGELOG.md`
+
+## Forbidden actions
+- Editing anything under `config/`, `tests/conftest.py`, `pyproject.toml`, `AGENTS.md`.
+- `git push`, `git reset --hard`, committing with `--no-verify`, switching the main checkout off `main`.
+- Installing packages or any network call (`pip install`, `curl`, `wget`).
+- Deleting or weakening an existing test.
+
+## Branch
+`task/normalise-codes-de-queue`, in its own worktree (`git worktree add ../acme-wt-codes -b task/normalise-codes-de-queue`).
+
+## Budget
+One session, at most 5 files and 160 changed lines. Stop and write HANDOFF.md if it does not fit.

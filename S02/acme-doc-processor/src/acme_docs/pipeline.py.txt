@@ -1,0 +1,134 @@
+"""The pipeline: source -> summariser -> sink, assembled in one place (composition).
+
+Two kinds of work, two tools:
+  * CPU (hash, UTF-8 check, statistics): source.load() in a ProcessPoolExecutor, awaited
+    from the event loop with run_in_executor. Real parallelism, on several cores.
+  * Waiting (the LLM API): `concurrency` worker tasks on ONE event loop, fed by a bounded
+    asyncio.Queue. Many requests in flight, no threads.
+
+Graceful shutdown: when `stop` is set (SIGTERM/SIGINT), no new documents are started; the
+ones already at the API finish and are written; queued ones are left for the next run.
+
+Idempotent: documents whose SHA-256 is already in records.jsonl (`done`) are skipped, so a
+re-run after a crash or a shutdown only does the missing work. Duplicates are skipped too. Per-document problems (DocumentError) are quarantined
+with their reason and the run goes on. Anything else is systemic (bad key, disk full): the
+TaskGroup cancels every task and the error propagates.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from concurrent.futures import Executor
+from dataclasses import dataclass
+
+from acme_docs.errors import DocumentError
+from acme_docs.models import Document, FileInfo, make_record
+from acme_docs.sinks import Sink
+from acme_docs.sources import DocumentSource
+from acme_docs.summarise import Summariser
+
+log = logging.getLogger(__name__)
+_DONE = None
+
+
+@dataclass
+class RunStats:
+    processed: int = 0
+    already_done: int = 0         # SHA-256 already in records.jsonl (resume)
+    duplicates: int = 0
+    quarantined: int = 0
+    not_started: int = 0          # left in the queue by a graceful shutdown
+
+
+def quarantine_record(err: DocumentError) -> dict[str, str]:
+    return {"id": err.doc_id, "reason": err.reason, "detail": err.detail, "error": type(err).__name__}
+
+
+class Pipeline:
+    """Every collaborator comes in through the constructor: swap any of them in a test.
+
+    pool: where source.load() runs. A ProcessPoolExecutor in production; None means the
+    event loop's default thread pool (fine for tests and tiny inputs).
+    """
+
+    def __init__(self, source: DocumentSource, summariser: Summariser, sink: Sink, quarantine: Sink,
+                 concurrency: int = 8, pool: Executor | None = None, cpu_slots: int = 8,
+                 stop: asyncio.Event | None = None, done: set[str] | None = None) -> None:
+        self.source = source
+        self.summariser = summariser
+        self.sink = sink
+        self.quarantine = quarantine
+        self.concurrency = concurrency
+        self.pool = pool
+        self.cpu_slots = cpu_slots
+        self.stop = stop or asyncio.Event()
+        self.in_flight = 0
+        self.stats = RunStats()
+        self.seen: dict[str, str] = {}             # sha256 -> first doc id (only the loop thread touches it)
+        self.done = done or set()                  # sha256 of records written by earlier runs
+
+    async def run(self) -> RunStats:
+        queue: asyncio.Queue[Document | None] = asyncio.Queue(maxsize=self.concurrency * 2)
+        slots = asyncio.Semaphore(self.cpu_slots)  # bound the CPU stage too
+        async with asyncio.TaskGroup() as tg:
+            for i in range(self.concurrency):
+                tg.create_task(self._worker(queue), name=f"worker-{i}")
+            async with asyncio.TaskGroup() as loaders:
+                for ref in self.source.iter_refs():
+                    await slots.acquire()
+                    if self.stop.is_set():
+                        slots.release()
+                        break
+                    loaders.create_task(self._load(ref, queue, slots))
+            for _ in range(self.concurrency):
+                await queue.put(_DONE)             # one stop signal per worker
+        return self.stats
+
+    async def _load(self, ref: FileInfo, queue: asyncio.Queue[Document | None], slots: asyncio.Semaphore) -> None:
+        """Load one document in the pool, then queue it. The slot is held until the document is
+        queued, so at most `cpu_slots` loaded documents wait for the queue (bounded memory)."""
+        loop = asyncio.get_running_loop()
+        try:
+            try:
+                doc = await loop.run_in_executor(self.pool, self.source.load, ref)
+            except DocumentError as err:
+                self._quarantine(err)
+                return
+            if doc.sha256 in self.done:
+                self.stats.already_done += 1
+                return
+            if (first := self.seen.get(doc.sha256)) is not None:
+                self.stats.duplicates += 1
+                log.info("duplicate of %s, skipped", first, extra={"doc_id": doc.id})
+                return
+            self.seen[doc.sha256] = doc.id
+            await queue.put(doc)                   # waits while the queue is full: backpressure
+        finally:
+            slots.release()
+
+    async def _worker(self, queue: asyncio.Queue[Document | None]) -> None:
+        while (doc := await queue.get()) is not _DONE:
+            if self.stop.is_set():                 # shutting down: don't start new work
+                self.stats.not_started += 1
+                continue
+            t0 = time.perf_counter()
+            self.in_flight += 1
+            try:
+                summary = await self.summariser.summarise(doc)
+            except DocumentError as err:
+                self._quarantine(err)
+                continue
+            finally:
+                self.in_flight -= 1
+            ms = int((time.perf_counter() - t0) * 1000)
+            self.sink.write(make_record(doc, summary, latency_ms=ms))
+            self.stats.processed += 1
+            log.info("%-8s %-24s %5.1f s", summary.department, summary.doc_type[:24], ms / 1000,
+                     extra={"doc_id": doc.id})
+
+    def _quarantine(self, err: DocumentError) -> None:
+        self.quarantine.write(quarantine_record(err))
+        self.stats.quarantined += 1
+        log.warning("quarantined: %s (%s)", err.reason, err.detail, extra={"doc_id": err.doc_id})

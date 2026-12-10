@@ -1,0 +1,101 @@
+"""Turn raw client timings into serving metrics.
+
+Definitions follow NVIDIA GenAI-Perf / AIPerf (docs/metrics-reference.md in ai-dynamo/aiperf):
+  TTFT  = first generated token arrives - request sent      (queueing + prefill + first step + network)
+  TTFO  = first *answer* token arrives  - request sent      (reasoning models think first)
+  E2E   = last generated token arrives  - request sent
+  ITL   = (E2E - TTFT) / (output_tokens - 1)                 (a.k.a. TPOT; excludes the first token)
+  output token throughput = all output tokens / benchmark duration
+  request throughput      = completed requests / benchmark duration
+  goodput                 = requests that met EVERY SLO / benchmark duration   (DistServe, Zhong et al. 2024)
+A request that never produced an answer (a reasoning model that spent its whole token budget thinking)
+is counted as "not answered" and is never good, however fast its first (reasoning) token was.
+Percentiles use linear interpolation between closest ranks (numpy's default).
+Timing is client-side: it includes the network and any queueing in front of the server.
+"""
+from __future__ import annotations
+
+import math
+
+
+def pct(values: list[float], p: float) -> float | None:
+    v = sorted(x for x in values if x is not None)
+    if not v:
+        return None
+    k = (len(v) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    return v[lo] + (v[hi] - v[lo]) * (k - lo)
+
+
+def per_request(r: dict) -> dict:
+    ok = r["error"] is None and r["status"] == 200 and r["t_first"] is not None
+    out = {"rid": r["rid"], "ok": ok, "status": r["status"], "error": r["error"],
+           "answered": ok and r.get("t_first_answer") is not None}
+    if not ok:
+        return out
+    last = r["chunk_times"][-1]
+    osl = r["completion_tokens"] or len(r["chunk_times"])
+    ttft = r["t_first"] - r["t_send"]
+    e2e = last - r["t_send"]
+    gaps = [b - a for a, b in zip(r["chunk_times"], r["chunk_times"][1:])]
+    out.update(
+        ttft=ttft,
+        ttfo=(r["t_first_answer"] - r["t_send"]) if r["t_first_answer"] else None,
+        e2e=e2e,
+        osl=osl,
+        isl=r["prompt_tokens"],
+        cached=r["cached_tokens"],
+        chunks=len(r["chunk_times"]),
+        itl=(e2e - ttft) / (osl - 1) if osl > 1 else None,
+        max_gap=max(gaps) if gaps else None,
+        gaps=gaps,
+    )
+    return out
+
+
+def meets(m: dict, slo: dict) -> bool:
+    """A request is good only if it succeeded and met every SLO in `slo`."""
+    if not m["ok"] or not m.get("answered", True):
+        return False
+    if "ttft_s" in slo and m["ttft"] > slo["ttft_s"]:
+        return False
+    if "itl_s" in slo and m["itl"] is not None and m["itl"] > slo["itl_s"]:
+        return False
+    if "e2e_s" in slo and m["e2e"] > slo["e2e_s"]:
+        return False
+    return True
+
+
+def summarize(raw: list[dict], duration_s: float, slo: dict) -> dict:
+    per = [per_request(r) for r in raw]
+    ok = [m for m in per if m["ok"]]
+    s = {
+        "requests": len(per),
+        "ok": len(ok),
+        "failed": len(per) - len(ok),
+        "answered": sum(1 for m in per if m.get("answered")),
+        "http_429": sum(1 for m in per if m["status"] == 429),
+        "duration_s": duration_s,
+        "output_tokens": sum(m["osl"] for m in ok),
+        "output_tok_s": sum(m["osl"] for m in ok) / duration_s if duration_s > 0 else 0.0,
+        "req_s": len(ok) / duration_s if duration_s > 0 else 0.0,
+        "good": sum(1 for m in per if meets(m, slo)),
+    }
+    s["goodput_req_s"] = s["good"] / duration_s if duration_s > 0 else 0.0
+    s["good_frac"] = s["good"] / len(per) if per else 0.0
+    for key in ("ttft", "ttfo", "itl", "e2e", "osl", "isl", "cached", "max_gap"):
+        vals = [m[key] for m in ok if m.get(key) is not None]
+        if vals:
+            s[key] = {"p50": pct(vals, 50), "p90": pct(vals, 90), "p95": pct(vals, 95), "p99": pct(vals, 99),
+                      "mean": sum(vals) / len(vals), "min": min(vals), "max": max(vals), "n": len(vals)}
+    gaps = [g for m in ok for g in m["gaps"]]
+    if gaps:
+        s["chunk_gap"] = {"p50": pct(gaps, 50), "p90": pct(gaps, 90), "p99": pct(gaps, 99), "n": len(gaps)}
+    s["tokens_per_chunk"] = (sum(m["osl"] for m in ok) / sum(m["chunks"] for m in ok)) if ok else None
+    return s
+
+
+def get(s: dict, key: str, q: str = "p50") -> float:
+    """s['ttft']['p50'] or NaN when missing (for printing)."""
+    v = (s.get(key) or {}).get(q)
+    return float("nan") if v is None else v

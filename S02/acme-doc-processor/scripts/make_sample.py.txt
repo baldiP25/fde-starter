@@ -1,0 +1,42 @@
+"""Copy 10 real records from out/records.jsonl into fixtures/records.sample.jsonl.
+
+The sample is committed: Section 3's API loads it as its document store, so it must be
+REAL processor output (run `make run` first), not hand-written.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_IDS = [
+    "hr/handbook-2026.md|hr/old/handbook-2026.md", "hr/travel-policy.md", "hr/benefits-faq.md",
+    "eng/runbook-payments.md", "eng/oncall.csv", "eng/api-error-codes.md",
+    "finance/q3-report.md", "finance/expense-policy.md",
+    "comms/all-hands-2026-08.md", "comms/all-hands-2026-09.md",
+]
+
+
+def main() -> int:
+    src = ROOT / "out" / "records.jsonl"
+    if not src.exists():
+        print("no out/records.jsonl: run `make run` first", file=sys.stderr)
+        return 1
+    by_id = {r["id"]: r for r in map(json.loads, src.read_text(encoding="utf-8").splitlines()) if r}
+    # "a|b": identical files (same SHA-256); whichever the run processed first holds the record.
+    picked = [next((by_id[i] for i in alts.split("|") if i in by_id), None) for alts in SAMPLE_IDS]
+    missing = [alts for alts, r in zip(SAMPLE_IDS, picked) if r is None]
+    if missing:
+        print(f"not in out/records.jsonl yet: {missing}", file=sys.stderr)
+        return 1
+    out = ROOT / "fixtures" / "records.sample.jsonl"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in picked), encoding="utf-8")
+    print(f"wrote {len(SAMPLE_IDS)} records to {out.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

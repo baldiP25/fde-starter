@@ -1,0 +1,133 @@
+"""Architecture 2, `agent`: one ReAct-style agent as a LangGraph graph (Videos 4, 5 and 7).
+
+agent (one model call, the seven tools bound) -> tools (run every proposed call through the registry)
+-> inspect (duplicate-call detector: the 2nd identical call gets a nudge, the 3rd stops the run;
+step budget) -> agent ... -> END on a final answer.
+The same graph, with a different tool subset and prompt, is each worker of the `multi` team.
+"""
+from __future__ import annotations
+
+import json
+import operator
+from typing import Annotated, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from acme_agents.arch.common import AGENT_TOOLS, MAX_STEPS, Run, system_for
+from acme_agents.tools.registry import clean_name
+
+NUDGE = ("[inspector] You already made this exact call and got this result. Change the arguments, "
+         "use another tool, or answer with what you know.")
+
+
+class AgentState(TypedDict, total=False):
+    messages: Annotated[list[dict], operator.add]     # OpenAI-format messages, appended
+    steps: int
+    seen: dict                                         # "name|canonical args" -> count
+    answer: str
+    stop_reason: str
+    tool_results: Annotated[list[dict], operator.add]  # raw results (a worker hands these back)
+    nudged_empty: bool
+
+
+def build_agent(run: Run, who: str, tools: list[str], max_steps: int = MAX_STEPS):
+    schemas = run.tool_schemas(tools)
+
+    def agent(s: AgentState) -> dict:
+        turn = run.model(f"step {s.get('steps', 0) + 1}" if who == "agent" else f"{who} s{s.get('steps', 0) + 1}",
+                         s["messages"], tools=schemas)
+        msg = dict(turn.message)
+        msg["content"] = turn.content or ""
+        upd: dict = {"messages": [msg], "steps": s.get("steps", 0) + 1}
+        if not turn.tool_calls:
+            if not (turn.content or "").strip() and not s.get("nudged_empty"):
+                upd["messages"].append({"role": "user", "content": "Your last reply was empty. Reply now with your final answer."})
+                upd |= {"stop_reason": "empty_retry", "nudged_empty": True}
+                return upd
+            upd |= {"answer": (turn.content or "").strip(), "stop_reason": "final_answer"}
+        return upd
+
+    def after_agent(s: AgentState) -> str:
+        if s.get("stop_reason") == "final_answer":
+            return END
+        if s.get("stop_reason") == "empty_retry":
+            return "budget"
+        return "tools"
+
+    def tools_node(s: AgentState) -> dict:
+        last = s["messages"][-1]
+        out, results = [], []
+        for c in last.get("tool_calls", []):
+            name = clean_name(c["function"]["name"])
+            try:
+                args = json.loads(c["function"].get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {"_raw": c["function"].get("arguments")}
+            res = run.tool(who, name, args, key=f"{run.session.run_id}:{c['id']}") if name in tools else \
+                {"ok": False, "error": {"code": "unknown_tool", "message": f"no tool named {name}",
+                                        "hint": f"available: {', '.join(tools)}", "retryable": True}}
+            results.append({"tool": name, "args": args, "result": res})
+            out.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(res, ensure_ascii=False)})
+        return {"messages": out, "tool_results": results}
+
+    def inspect(s: AgentState) -> dict:
+        seen = dict(s.get("seen") or {})
+        msgs = s["messages"]
+        i = len(msgs) - 1
+        while i >= 0 and msgs[i].get("role") == "tool":
+            i -= 1
+        last_calls = msgs[i].get("tool_calls", []) if i >= 0 else []
+        nudge = False
+        for c in last_calls:
+            try:
+                canon = json.dumps(json.loads(c["function"].get("arguments") or "{}"), sort_keys=True)
+            except json.JSONDecodeError:
+                canon = c["function"].get("arguments")
+            key = f"{clean_name(c['function']['name'])}|{canon}"
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] >= 3:
+                run.log(kind="stop", who=who, reason="repeated_action")
+                return {"seen": seen, "stop_reason": "repeated_action"}
+            nudge |= seen[key] == 2
+        upd: dict = {"seen": seen}
+        if nudge:
+            upd["messages"] = [{"role": "user", "content": NUDGE}]
+            run.log(kind="note", who=who, text="inspect: repeated call -> nudge")
+        return upd
+
+    def budget(s: AgentState) -> dict:
+        if s.get("steps", 0) >= max_steps:
+            run.log(kind="stop", who=who, reason="max_steps")
+            return {"stop_reason": "max_steps"}
+        return {"stop_reason": ""}
+
+    def after_inspect(s: AgentState) -> str:
+        return END if s.get("stop_reason") == "repeated_action" else "budget"
+
+    def after_budget(s: AgentState) -> str:
+        return END if s.get("stop_reason") == "max_steps" else "agent"
+
+    g = StateGraph(AgentState)
+    g.add_node("agent", agent)
+    g.add_node("tools", tools_node)
+    g.add_node("inspect", inspect)
+    g.add_node("budget", budget)
+    g.add_edge(START, "agent")
+    g.add_conditional_edges("agent", after_agent, {"tools": "tools", "budget": "budget", END: END})
+    g.add_edge("tools", "inspect")
+    g.add_conditional_edges("inspect", after_inspect, {"budget": "budget", END: END})
+    g.add_conditional_edges("budget", after_budget, {"agent": "agent", END: END})
+    return g.compile()
+
+
+def run_agent_arch(run: Run, message: str) -> dict:
+    graph = build_agent(run, "agent", AGENT_TOOLS)
+    system = system_for(run.user, "Acme's incident desk assistant") + (
+        " When the work is done, reply with the final answer for the user; for an incident, a short update "
+        "for Marco (at most 80 words) with the status, the runbook step and the ticket id.")
+    out = graph.invoke({"messages": [{"role": "system", "content": system}, {"role": "user", "content": message}], "steps": 0},
+                       {"recursion_limit": 4 * MAX_STEPS + 10})
+    reason = out.get("stop_reason") or "final_answer"
+    if reason == "final_answer":
+        run.log(kind="stop", who="agent", reason=reason)
+    return {"answer": out.get("answer", ""), "stop_reason": reason}

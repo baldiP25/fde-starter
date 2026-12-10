@@ -1,0 +1,176 @@
+"""The service: POST /ask, a small web page, and permission-checked PDF links.
+
+    python -m app.api.main          # http://127.0.0.1:8000
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated
+
+import pymupdf
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+from qdrant_client import models
+
+from app.api.auth import AuthError, directory, issue_token, verify_token
+from app.config import settings
+from app.index.store import Store, acl_filter
+from app.models import User
+from app.service import ask as run_ask
+
+STATIC = Path(__file__).parent / "static"
+_lock = threading.Lock()          # embedded Qdrant: one request at a time touches the store
+_store: Store | None = None
+_recent: dict[str, tuple[str, list[str]]] = {}   # trace_id -> (user, cited chunk ids), for page highlights
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global _store
+    _store = Store()
+    if not _store.exists():
+        raise RuntimeError("index is empty: run `make ingest` first")
+    yield
+    _store.client.close()
+
+
+app = FastAPI(title="Acme RAG", version="1.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+# ---- who is asking ----------------------------------------------------------------------
+def verified_user(authorization: Annotated[str | None, Header()] = None) -> User:
+    """Bearer token in the Authorization header only: tokens in URLs end up in access logs."""
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    try:
+        return verify_token(token)
+    except AuthError:
+        raise HTTPException(status_code=401, detail="invalid or missing token") from None
+
+
+CurrentUser = Annotated[User, Depends(verified_user)]
+
+
+# ---- /ask -------------------------------------------------------------------------------
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")          # a "groups" field in the body is rejected
+    question: str = Field(min_length=1, max_length=1000)
+
+
+class CitationOut(BaseModel):
+    id: str
+    title: str
+    page: int
+    url: str
+
+
+class AskResponse(BaseModel):
+    answer: str
+    citations: list[CitationOut]
+    trace_id: str
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest, request: Request, user: CurrentUser) -> AskResponse:
+    base = str(request.base_url).rstrip("/")
+    with _lock:
+        res = run_ask(req.question, user, _store, base_url=base)    # groups come from the token
+    _recent[res.trace_id] = (user.name, [c.chunk_id for c in res.answer.citations])
+    cites = [CitationOut(id=c.id, title=c.title, page=c.page, url=c.url) for c in res.answer.citations]
+    return AskResponse(answer=res.answer.answer, citations=cites, trace_id=res.trace_id)
+
+
+@app.get("/me")
+def me(user: CurrentUser) -> dict:
+    return {"user": user.name, "groups": list(user.groups)}
+
+
+# ---- documents, permission-checked --------------------------------------------------------
+def _can_read(doc_id: str, user: User) -> bool:
+    flt = acl_filter(user.groups)
+    flt.must.append(models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id)))  # type: ignore[union-attr]
+    with _lock:
+        return _store.client.count(_store.collection, count_filter=flt).count > 0
+
+
+def _pdf_or_404(doc_id: str, user: User) -> Path:
+    path = settings.pdf_dir / f"{doc_id}.pdf"
+    # Same 404 whether the file doesn't exist or you may not read it: no hints.
+    if not path.is_file() or not _can_read(doc_id, user):
+        raise HTTPException(status_code=404, detail="not found")
+    return path
+
+
+@app.get("/docs/{doc_id}.pdf")
+def pdf(doc_id: str, user: CurrentUser) -> FileResponse:
+    return FileResponse(_pdf_or_404(doc_id, user), media_type="application/pdf")
+
+
+@app.get("/docs/{doc_id}/page/{page}.png")
+def page_png(doc_id: str, page: int, user: CurrentUser, trace: str | None = None) -> Response:
+    """A page image; with ?trace=<trace_id> (your own), the chunks that answer cited are highlighted."""
+    path = _pdf_or_404(doc_id, user)
+    doc = pymupdf.open(path)
+    if not 1 <= page <= doc.page_count:
+        raise HTTPException(status_code=404, detail="not found")
+    pg = doc[page - 1]
+    owner, cited = _recent.get(trace or "", ("", []))
+    if owner == user.name:
+        for cid in cited:
+            with _lock:
+                chunk = _store.get(cid)
+            if chunk and chunk.doc_id == doc_id and chunk.page == page and chunk.bbox:
+                x0, y0, x1, y1 = chunk.bbox
+                pg.draw_rect(pymupdf.Rect(x0 - 4, y0 - 3, x1 + 4, y1 + 3), color=(0.95, 0.65, 0.1),
+                             fill=(1.0, 0.85, 0.2), fill_opacity=0.28, width=1.5)
+    png = pg.get_pixmap(dpi=110).tobytes("png")
+    return Response(png, media_type="image/png")
+
+
+# ---- dev helpers and the page -------------------------------------------------------------
+@app.get("/dev/token")
+def dev_token(user: str) -> dict:
+    """Local development only (ACME_DEV_TOKENS=1): lets the web page sign in as a test user."""
+    if not settings.dev_tokens:
+        raise HTTPException(status_code=404, detail="not found")
+    try:
+        return {"token": issue_token(user)}
+    except AuthError:
+        raise HTTPException(status_code=404, detail="not found") from None
+
+
+@app.get("/dev/users")
+def dev_users() -> list[str]:
+    if not settings.dev_tokens:
+        raise HTTPException(status_code=404, detail="not found")
+    return sorted(directory().users)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)
+
+
+@app.get("/healthz")
+def healthz() -> dict:
+    return {"ok": True}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+def main() -> None:
+    import uvicorn
+    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")), log_level="info")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,112 @@
+"""The triage envelope: label taxonomy, the policy catalogue, parsing and validation.
+
+Every answer is ONE JSON object:
+    {"category": ..., "priority": ..., "team": ..., "reply": ..., "policy_refs": [...]}
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+from triage.config import POLICIES
+
+CATEGORIES = ("network", "access", "endpoint", "payments", "security", "hr", "travel", "privacy")
+PRIORITIES = ("P1", "P2", "P3", "P4")
+TEAMS = ("IT-Network", "IT-Access", "IT-Endpoint", "Payments-OnCall", "Finance-Billing",
+         "Security-Ops", "HR-Ops", "Payroll", "Travel-Desk", "Privacy-Office")
+KEYS = ("category", "priority", "team", "reply", "policy_refs")
+REPLY_MAX_WORDS = 60
+
+
+@dataclass(frozen=True)
+class Policy:
+    id: str
+    title: str
+    owner: str
+    text: str                     # the body, without the header lines
+
+
+@lru_cache(maxsize=1)
+def policies() -> dict[str, Policy]:
+    """policies/*.md: first lines are 'id:', 'title:', 'owner:', then a blank line and the body."""
+    out: dict[str, Policy] = {}
+    for f in sorted(POLICIES.glob("*.md")):
+        head, _, body = f.read_text().partition("\n\n")
+        meta = dict(line.split(":", 1) for line in head.splitlines() if ":" in line)
+        p = Policy(meta["id"].strip(), meta["title"].strip(), meta["owner"].strip(), body.strip())
+        out[p.id] = p
+    return out
+
+
+def catalogue() -> str:
+    return "\n".join(f"{p.id}  {p.title}" for p in policies().values())
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
+
+
+def parse_json(text: str) -> dict[str, Any] | None:
+    """The first JSON object in a model reply (code fences tolerated), or None."""
+    s = _FENCE.sub("", text.strip())
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(s[start:i + 1])
+                except json.JSONDecodeError:
+                    return None
+                return obj if isinstance(obj, dict) else None
+    return None
+
+
+def validate(obj: dict[str, Any] | None) -> list[str]:
+    """Schema errors for an envelope (empty list = valid)."""
+    if obj is None:
+        return ["not a JSON object"]
+    errs = [f"missing {k}" for k in KEYS if k not in obj]
+    if obj.get("category") not in CATEGORIES:
+        errs.append(f"bad category {obj.get('category')!r}")
+    if obj.get("priority") not in PRIORITIES:
+        errs.append(f"bad priority {obj.get('priority')!r}")
+    if obj.get("team") not in TEAMS:
+        errs.append(f"bad team {obj.get('team')!r}")
+    reply = obj.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        errs.append("empty reply")
+    elif len(reply.split()) > REPLY_MAX_WORDS:
+        errs.append(f"reply longer than {REPLY_MAX_WORDS} words")
+    refs = obj.get("policy_refs")
+    if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+        errs.append("policy_refs is not a list of strings")
+    else:
+        unknown = [r for r in refs if r not in policies()]
+        if unknown:
+            errs.append(f"unknown policy id {unknown[0]!r}")
+    return errs
+
+
+def envelope(category: str, priority: str, team: str, reply: str, refs: list[str]) -> str:
+    """The canonical serialisation used for training targets (compact, fixed key order)."""
+    return json.dumps({"category": category, "priority": priority, "team": team,
+                       "reply": reply, "policy_refs": refs}, ensure_ascii=False)

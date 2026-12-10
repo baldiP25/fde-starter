@@ -1,0 +1,66 @@
+"""Semantic cache, strictest-ACL derived data, ACL sync lag, and the on-behalf-of document tool."""
+import time
+
+from auth.dev_users import offline_claims
+from cache.semantic_cache import SemanticCache, perm_fp
+from policy.derived_acl import derived_acl
+from rag.acl_sync import sync
+from rag.retrieve import Index
+from tools.documents import DocService
+
+FIN = {"docs:read:finance", "finance:query", "docs:read:all-employees"}
+ALL = {"docs:read:all-employees"}
+
+
+def test_cache_is_permission_aware():
+    idx = Index.build()
+    c = SemanticCache(idx.embedder.query, threshold=0.5)
+    c.put("What was the Q3 operating margin?", perm_fp(FIN), "18.4 percent", ["q3-finance-report-2026"])
+    assert c.get("What was the Q3 operating margin?", perm_fp(FIN)) is not None
+    assert c.get("What was the Q3 operating margin?", perm_fp(ALL)) is None      # Alice: miss
+    naive = SemanticCache(idx.embedder.query, threshold=0.5, with_perms=False)
+    naive.put("What was the Q3 operating margin?", perm_fp(FIN), "18.4 percent", ["q3-finance-report-2026"])
+    assert naive.get("What was the Q3 operating margin?", perm_fp(ALL)) is not None   # the leak it prevents
+    assert c.stats() == {"entries": 1, "hits": 1, "misses": 1}
+
+
+def test_cache_eviction_and_ttl():
+    idx = Index.build()
+    c = SemanticCache(idx.embedder.query, threshold=0.5, ttl=0.2)
+    c.put("q3 margin", perm_fp(FIN), "18.4", ["q3-finance-report-2026", "holiday-calendar-2026"])
+    assert c.evict_by_source("q3-finance-report-2026") == 1 and c.get("q3 margin", perm_fp(FIN)) is None
+    c.put("q3 margin", perm_fp(FIN), "18.4", ["q3-finance-report-2026"])
+    time.sleep(0.3)
+    assert c.get("q3 margin", perm_fp(FIN)) is None
+
+
+def test_derived_acl_is_the_strictest():
+    assert derived_acl([["docs:read:all-employees"], ["docs:read:finance"]]) == []
+    assert derived_acl([["docs:read:finance", "docs:read:board"], ["docs:read:finance"]]) == ["docs:read:finance"]
+    assert derived_acl([]) == []
+
+
+def test_acl_sync_lag_is_measured():
+    idx = Index.build()
+    bob = {"docs:read:finance", "docs:read:all-employees"}
+    q = "What was the Q3 2026 operating margin?"
+    cache = SemanticCache(idx.embedder.query, threshold=0.5)
+    cache.put(q, perm_fp(bob), "18.4", ["q3-finance-report-2026"])
+    source = {"q3-finance-report-2026": ["docs:read:finance-leads"]}          # revoked at the source
+    t_change = time.perf_counter()
+    assert any(c.doc == "q3-finance-report-2026" for c in idx.search(q, allowed=bob))   # stale: still served
+    res = sync(idx, source, cache)
+    lag_ms = 1000 * (time.perf_counter() - t_change)
+    assert not any(c.doc == "q3-finance-report-2026" for c in idx.search(q, allowed=bob))
+    assert res["changed_docs"] == ["q3-finance-report-2026"] and res["embeddings"] == 0 and res["cache_evicted"] == 1
+    print(f"ACL lag (source change -> enforced, sync run immediately): {lag_ms:.1f} ms; {res}")
+
+
+def test_document_tool_on_behalf_of_user():
+    svc = DocService()
+    assert svc.read_document("q3-finance-report-2026", claims=offline_claims("alice")) == {"error": "not_found"}
+    assert svc.read_document("no-such-doc", claims=offline_claims("alice")) == {"error": "not_found"}  # same reply
+    assert "18.4" in svc.read_document("q3-finance-report-2026", claims=offline_claims("bob"))["text"]
+    assert svc.read_document("q3-finance-report-2026") == {"error": "not_found"}                       # no identity
+    assert svc.read_document("q3-finance-report-2026", token="not-a-token") == {"error": "not_found"}
+    assert "18.4" in svc.as_service_account("q3-finance-report-2026")["text"]                          # anti-pattern

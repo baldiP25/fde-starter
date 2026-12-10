@@ -1,0 +1,35 @@
+# infra/stacks/budgets.py -- reference, not run in this course (Section 4, Video 3).
+from aws_cdk import Stack, aws_budgets as budgets
+from constructs import Construct
+
+
+def alert(kind: str, pct: int) -> budgets.CfnBudget.NotificationWithSubscribersProperty:
+    """One e-mail notification: kind is "ACTUAL" or "FORECASTED"."""
+    return budgets.CfnBudget.NotificationWithSubscribersProperty(
+        notification=budgets.CfnBudget.NotificationProperty(
+            notification_type=kind,
+            comparison_operator="GREATER_THAN",
+            threshold=pct,
+            threshold_type="PERCENTAGE",
+        ),
+        subscribers=[
+            budgets.CfnBudget.SubscriberProperty(subscription_type="EMAIL", address="bob@acme.example"),
+        ],
+    )
+
+
+class BudgetStack(Stack):
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+        budgets.CfnBudget(
+            self, "MonthlyBudget",
+            budget=budgets.CfnBudget.BudgetDataProperty(
+                budget_type="COST",
+                time_unit="MONTHLY",
+                budget_limit=budgets.CfnBudget.SpendProperty(amount=500, unit="USD"),  # illustrative amount
+            ),
+            notifications_with_subscribers=[
+                alert("ACTUAL", 50), alert("ACTUAL", 80),
+                alert("ACTUAL", 100), alert("FORECASTED", 100),
+            ],
+        )

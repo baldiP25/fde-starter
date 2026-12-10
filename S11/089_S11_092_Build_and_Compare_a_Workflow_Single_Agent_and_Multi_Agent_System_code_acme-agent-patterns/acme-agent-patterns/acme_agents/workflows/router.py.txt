@@ -1,0 +1,38 @@
+"""Routing (Section 11, Video 2): rules first, then an LLM with a one-line spec per route.
+
+Cheap, certain cases (an error code, a 5xx, "alert", "degraded", "down") never reach the model.
+Unparseable output or an unknown route goes to the human queue: never a guess.
+"""
+from __future__ import annotations
+
+import re
+
+from acme_agents.llm import Meter
+from acme_agents.workflows.common import ask, parse_json
+
+ROUTES = ["incident", "hr_policy", "finance", "out_of_scope"]
+BARE = 'Route the message. Reply with JSON only: {"route": "incident"|"hr_policy"|"finance"|"out_of_scope"}.'
+SPEC = BARE + """
+incident: something in Acme's production systems is broken, slow or alerting (errors, outages, pages, alerts, VPN).
+hr_policy: a question about Acme's HR handbook: leave, holidays, travel and expenses rules, allowances, overtime.
+finance: a question about Acme's financial results or forecasts: revenue, margin, costs, budgets.
+out_of_scope: anything else."""
+RULE = re.compile(r"\bE-\d{4}\b|\b5\d\ds?\b|\balert\b|\bdegraded\b|\bdown\b", re.I)
+
+
+def by_rules(message: str) -> str | None:
+    return "incident" if RULE.search(message) else None
+
+
+def from_reply(text: str | None) -> str:
+    r = (parse_json(text) or {}).get("route")
+    return r if r in ROUTES else "human_queue"           # unparseable or unknown -> human, never a guess
+
+
+def route(message: str, meter: Meter | None = None, llm=None) -> str:
+    """incident | hr_policy | finance | out_of_scope | human_queue"""
+    hit = by_rules(message)
+    if hit:
+        return hit
+    reply = (llm or ask)(SPEC, message, meter)
+    return from_reply(reply)

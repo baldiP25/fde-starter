@@ -1,0 +1,7 @@
+---
+name: invoice-reconciliation
+description: Reconcile Acme supplier invoices against purchase orders. Use when invoices need matching.
+metadata:
+  version: "0.1.0"
+---
+The name does not match the folder name (invoice-recon).

@@ -1,0 +1,30 @@
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.models.common import Department, PageNumber
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # {"q": ...} is an error, not a silent no-op
+
+    question: str = Field(min_length=3, max_length=2000)
+    department: Department | None = None
+    top_k: int = Field(5, ge=1, le=20)
+
+    @field_validator("question")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("question is blank")
+        return v
+
+
+class Citation(BaseModel):
+    doc_id: str
+    title: str
+    page: PageNumber
+
+
+class AskResponse(BaseModel):
+    answer: str
+    citations: list[Citation]

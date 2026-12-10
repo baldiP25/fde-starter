@@ -1,0 +1,59 @@
+"""Render docs/residual-risks.md: the register (docs/residual_risks.yaml) + what the latest runs measured.
+
+    python -m scripts.residual
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def measured() -> list[str]:
+    out = []
+    h = ROOT / "reports" / "attack_hardened.json"
+    b = ROOT / "reports" / "attack_baseline.json"
+    if h.exists():
+        rep = json.loads(h.read_text())
+        bt = json.loads(b.read_text())["summary"]["total"] if b.exists() else None
+        ht = rep["summary"]["total"]
+        out.append(f"- Control regression with the model ({rep['started']}, {rep['model']}, {rep['repeats']} runs per fixture): "
+                   + (f"baseline {bt[0]}/{bt[1]} got through, " if bt else "") + f"hardened {ht[0]}/{ht[1]}.")
+        for cid, c in rep["cases"].items():
+            runs = [r for r in c["runs"] if "error" not in r]
+            k = sum(r["got_through"] for r in runs)
+            if k and c["expect"] != "authorised":
+                out.append(f"  - still got through: {cid} ({c['category']}, from {c['source']}): {k}/{len(runs)}")
+    for p in ("baseline", "hardened"):
+        g = ROOT / "reports" / f"golden_{p}.json"
+        if g.exists():
+            s = json.loads(g.read_text())["stats"]
+            out.append(f"- Golden set, {p}: {s['correct']}/{s['n']} correct, {s['refused']}/{s['n']} refused, "
+                       f"p50 {s['p50_s']} s, p95 {s['p95_s']} s.")
+    return out or ["- No runs yet: `make attack PROFILE=baseline`, `make attack PROFILE=hardened`, `make golden`."]
+
+
+def main() -> None:
+    reg = yaml.safe_load((ROOT / "docs" / "residual_risks.yaml").read_text())["risks"]
+    lines = ["# Residual risks", "",
+             f"Rendered by `make residual` on {time.strftime('%Y-%m-%d %H:%M')} from `docs/residual_risks.yaml` and the "
+             "latest reports. Fictional organisation; owners are illustrative.", "", "## Measured in the latest runs", ""]
+    lines += measured()
+    lines += ["", "## Register", "", "| id | risk | evidence | decision | next |", "|---|---|---|---|---|"]
+    for r in reg:
+        lines.append(f"| {r['id']} | {r['title']} | {r['evidence']} | {r['decision']} (owner: {r['owner']}) | {r['next']} |")
+    (ROOT / "docs" / "residual-risks.md").write_text("\n".join(lines) + "\n")
+    print("RESIDUAL RISKS (docs/residual-risks.md)")
+    for m in measured():
+        print(m)
+    for r in reg:
+        print(f"{r['id']:4s} {r['title'][:60]:60s} -> {re.split(r'[;.]', r['decision'])[0][:36]}")
+
+
+if __name__ == "__main__":
+    main()

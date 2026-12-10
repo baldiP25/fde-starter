@@ -1,0 +1,111 @@
+"""Install, update, uninstall and verify skills in a FAKE host folder (a sandbox, never a real ~/.claude).
+
+The fake host copies the layout Claude Code documents (checked 2026-11-02):
+    <host>/project/.claude/skills/<name>/SKILL.md     project scope (one repository)
+    <host>/user/.claude/skills/<name>/SKILL.md        user ("personal") scope (every project)
+and its precedence for a name clash: personal over project. A lock file <host>/skills-lock.json records, per
+skill: name, scope, version, source and the SHA-256 of every file, so `verify` can prove what is installed is
+what was reviewed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from .frontmatter import list_files
+from .validate import NAME_RE, validate
+
+SCOPES = {"project": Path("project/.claude/skills"), "user": Path("user/.claude/skills")}
+PRECEDENCE = ["user", "project"]          # first wins on a name clash (mock of Claude Code: personal > project)
+LOCK = "skills-lock.json"
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+class LifecycleError(Exception):
+    pass
+
+
+def sha256(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def digests(folder: Path) -> dict[str, str]:
+    return {rel: sha256(folder / rel) for rel in list_files(folder)}
+
+
+def read_lock(host: Path) -> dict:
+    p = Path(host) / LOCK
+    return json.loads(p.read_text()) if p.exists() else {"skills": {}}
+
+
+def write_lock(host: Path, lock: dict) -> None:
+    lock["skills"] = dict(sorted(lock["skills"].items()))
+    (Path(host) / LOCK).write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
+
+
+def key(scope: str, name: str) -> str:
+    return f"{scope}:{name}"
+
+
+def skill_dir(host: Path, scope: str, name: str) -> Path:
+    if scope not in SCOPES:
+        raise LifecycleError(f"unknown scope '{scope}' (project or user)")
+    if not NAME_RE.match(name or ""):
+        raise LifecycleError(f"refusing unsafe skill name '{name}'")
+    return Path(host) / SCOPES[scope] / name
+
+
+def parse_version(v: str) -> tuple[int, int, int]:
+    # TODO 15: "1.2.3" -> (1, 2, 3); anything else ("1.0", "v1.0.0", "") raises LifecycleError.
+    raise NotImplementedError("TODO 15: parse_version")
+
+
+def install(src: Path | str, host: Path | str, scope: str = "project") -> dict:
+    # TODO 16: validate(src) must be ok (else LifecycleError naming the error codes) and have metadata.version;
+    #          refuse if already installed in that scope ("... use update"); copy the folder (skip __pycache__);
+    #          add the lock entry {"name", "scope", "version", "source": src.name, "files": digests(dest)};
+    #          return the entry.
+    raise NotImplementedError("TODO 16: install")
+
+
+def update(src: Path | str, host: Path | str, scope: str = "project") -> tuple[str, str]:
+    # TODO 17: must be installed ("... use install"); new version strictly greater ("... must be greater");
+    #          validate first; copy to a staging folder, then swap; refresh the lock entry; return (old, new).
+    raise NotImplementedError("TODO 17: update")
+
+
+def uninstall(name: str, host: Path | str, scope: str = "project") -> None:
+    # TODO 18: use skill_dir() (it refuses unsafe names); error if not installed; remove the folder and the entry.
+    raise NotImplementedError("TODO 18: uninstall")
+
+
+@dataclass(frozen=True)
+class Finding:
+    status: str        # OK | MODIFIED | MISSING | EXTRA_FILE | UNTRACKED
+    scope: str
+    name: str
+    detail: str = ""
+
+    def __str__(self) -> str:
+        return f"{self.status:10} {self.scope}:{self.name}" + (f"  {self.detail}" if self.detail else "")
+
+
+def verify(host: Path | str) -> list[Finding]:
+    # TODO 19: per lock entry (sorted): MISSING (folder gone), MODIFIED (a file changed or vanished; name them in
+    #          detail), EXTRA_FILE (a file not in the lock), else OK. Then UNTRACKED for any skill folder in
+    #          either scope that has no lock entry.
+    raise NotImplementedError("TODO 19: verify")
+
+
+def resolve(host: Path | str, name: str) -> tuple[str | None, list[str]]:
+    # TODO 20: (the scope whose copy loads, [scopes it shadows]) using PRECEDENCE; (None, []) if not installed.
+    raise NotImplementedError("TODO 20: resolve")
+
+
+def installed(host: Path | str) -> list[dict]:
+    return list(read_lock(Path(host))["skills"].values())

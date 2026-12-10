@@ -1,0 +1,25 @@
+"""Settings: where the repo is, which endpoint and models, and the API key (from .env, never printed)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env", override=False)  # an exported NVIDIA_API_KEY wins over the file
+
+BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+PRIMARY_MODEL = "openai/gpt-oss-20b"
+FALLBACK_MODEL = "nvidia/nemotron-3-super-120b-a12b"
+
+
+class MissingKey(RuntimeError):
+    pass
+
+
+def api_key() -> str:
+    key = os.environ.get("NVIDIA_API_KEY", "").strip()
+    if not key or key.startswith("nvapi-REPLACE"):
+        raise MissingKey("NVIDIA_API_KEY is not set: copy .env.example to .env and paste your key there")
+    return key

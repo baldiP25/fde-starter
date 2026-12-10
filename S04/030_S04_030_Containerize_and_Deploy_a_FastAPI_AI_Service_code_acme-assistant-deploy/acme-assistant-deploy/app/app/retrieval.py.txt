@@ -1,0 +1,43 @@
+"""A deliberately tiny keyword retriever over the documents' key facts.
+
+Good enough to ground answers in this section; real retrieval (embeddings, hybrid search,
+reranking) replaces it in Section 8. It only ever sees documents the caller may read.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+STOPWORDS = frozenset(
+    "the a an and or of to in on for with is are was were be do does did i me my we our you your "
+    "how many much what which who whom when where why can could should would will get got have has "
+    "this that these those there it its from by at as about any".split()
+)
+
+
+def tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+(?:-[0-9]+)?", text.lower())
+    return {w for w in words if w not in STOPWORDS and (len(w) >= 3 or any(c.isdigit() for c in w))}
+
+
+@dataclass(frozen=True)
+class Hit:
+    doc_id: str
+    title: str
+    page: int
+    text: str
+    score: int
+
+
+def search(facts: Iterable[tuple[str, str, int, str]], question: str, k: int = 5) -> list[Hit]:
+    """facts: (doc_id, title, page, text). Keeps the best hits: score >= 60 % of the top score."""
+    q = tokens(question)
+    hits = [Hit(d, t, p, x, len(q & tokens(f"{t} {x}"))) for d, t, p, x in facts]
+    hits = [h for h in hits if h.score > 0]
+    if not hits:
+        return []
+    best = max(h.score for h in hits)
+    hits = [h for h in hits if h.score >= 0.6 * best]
+    return sorted(hits, key=lambda h: (-h.score, h.doc_id, h.page))[:k]

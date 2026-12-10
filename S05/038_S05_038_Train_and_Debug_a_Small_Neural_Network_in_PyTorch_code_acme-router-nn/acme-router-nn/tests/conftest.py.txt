@@ -1,0 +1,22 @@
+"""Tests run from the repo root; generate the (deterministic) data if `make data` hasn't run yet."""
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def data_ready():
+    os.chdir(ROOT)
+    if not Path("data/tickets.csv").exists() or not Path("data/splits.json").exists():
+        sys.path.insert(0, str(ROOT / "data"))
+        import make_tickets
+
+        from acme_router import data
+
+        make_tickets.main("data/tickets.csv")
+        data.main()

@@ -1,0 +1,56 @@
+# ADR 0001: Agent architecture per Acme task
+
+Status: accepted (s11-final, bench of 2026-10-05)
+
+Evidence: Section 11 Video 9's runs (one agent with five tools vs a supervisor with an incident worker
+and a policy worker; same model `openai/gpt-oss-20b`, same tools, 6 Acme tasks, 4 runs each, real runs
+on 2026-10-04; summary in `docs/evidence/s11-v9-summary.md`). To be updated with the `s11-final` bench
+(`make bench`, 24 tasks × 3 architectures).
+
+## Context
+
+The Acme Incident Desk answers HR and finance questions and handles incidents for Priya, Marco, Lena,
+Bob and Alice. We can build each task as a workflow, a single agent, or a supervisor with workers. More
+agents buy separate contexts, parallel breadth and ownership; they cost tokens, latency and lossy
+handoffs (Anthropic, "How we built our multi-agent research system", June 2025; Cemri et al. 2025,
+arXiv:2503.13657; Cognition, "Don't Build Multi-Agents", June 2025).
+
+## Decision
+
+| Task | Shape | Evidence |
+|---|---|---|
+| Lena / Bob / Alice policy and finance questions | **single agent** (or the router → RAG chain of Videos 2 and 5) | a team needs 2 → 4 model calls and ≈1.6–1.8× the tokens for the same answer; Alice was refused by every shape (12/12); the permission is enforced in the tool (acme-rag filters by the caller's token) |
+| Priya's incident update (E-4012) | **single agent** with tight budgets | a coupled task: the teams were ≈2× slower (median 21.4 s and 24.7 s vs 12.2 s) and one team run dropped the backup-acquirer step |
+| Marco's status board (several independent services) | **supervisor with parallel fan-out** | 4/4 complete in a median 14.6 s vs one agent's 2/4 in 29.4 s, at ×1.2 tokens; only with the three fixes: one `delegate` call fans out, an equal step budget, workers return report + raw tool results |
+| Marco's cross-domain review (HR + finance + engineering, different permissions) | candidate for multi-agent, for isolation | decide on the bench: a worker holding Bob's finance data that the others never see is a security argument, not a speed one |
+
+## The s11-final bench
+
+The same 24 Acme tasks through the workflow, the single agent and the supervisor team (Video 10).
+`make bench && make report && make adr` writes the measured table here.
+
+<!-- bench:start -->
+Measured on 2026-10-05 with `make bench` (72 runs, `openai/gpt-oss-20b`; full report: `reports/compare.md`). Per family: successes, mean tokens per task.
+
+| family | workflow | agent | multi | pick |
+|---|---|---|---|---|
+| incident | 8/8 · 1,199 tok | 7/8 · 7,436 tok | 5/8 · 11,314 tok | **workflow** |
+| policy | 6/6 · 254 tok | 5/6 · 1,999 tok | 6/6 · 2,511 tok | **workflow** |
+| finance | 4/4 · 240 tok | 4/4 · 2,015 tok | 4/4 · 2,700 tok | **workflow** |
+| multi-part | 1/4 · 871 tok | 3/4 · 7,079 tok | 3/4 · 17,924 tok | **agent** |
+| out-of-scope | 2/2 · 280 tok | 2/2 · 1,060 tok | 2/2 · 575 tok | **workflow** |
+
+Overall: workflow 21/24, agent 21/24, multi 20/24.
+Video 9's test, team accuracy >= single agent at <= 1.2x tokens: team 20/24 vs single 21/24 at 1.7x tokens -> **not met: keep the single agent**.
+<!-- bench:end -->
+
+## What would change our mind
+
+- Team accuracy ≥ single agent at ≤ 1.2× the tokens on the `s11-final` bench.
+- The single agent overflows its context (tool results truncated, facts dropped) on real tasks.
+- A permission boundary that must be enforced by isolation (one worker may see data another must not).
+
+## Consequences
+
+Start every new Acme task as a workflow or a single agent with budgets and stop reasons. Split into a
+supervisor only when one of the measurements above says so, and keep the bench as the regression test.

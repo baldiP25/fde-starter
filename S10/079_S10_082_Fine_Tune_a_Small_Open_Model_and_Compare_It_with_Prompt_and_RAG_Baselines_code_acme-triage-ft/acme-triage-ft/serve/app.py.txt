@@ -1,0 +1,77 @@
+"""make serve: the fine-tuned triage model behind a small FastAPI app (and a web page at /).
+
+POST /triage {"ticket": "...", "rag": true}
+  -> {"envelope": {...}, "valid": true, "errors": [], "context": ["NET-VPN-03", ...],
+      "latency_ms": 840, "prompt_tokens": 412, "output_tokens": 71, "model": "..."}
+
+Loads models/acme-triage-fused (make fuse). Set MODEL=... to serve something else, e.g. the base
+model to compare. MLX runs one request at a time, so requests are serialised with a lock.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from triage import rag
+from triage.config import FUSED, ROOT
+from triage.local_model import LocalModel
+from triage.prompts import SHORT, messages
+from triage.schema import parse_json, policies, validate
+
+STATIC = Path(__file__).parent / "static"
+MODEL = os.environ.get("MODEL") or str(FUSED)
+if MODEL == str(FUSED) and not (FUSED / "config.json").exists():
+    raise SystemExit("no fused model - run `make fuse` first (or set MODEL=...)")
+
+app = FastAPI(title="Acme triage (fine-tuned)")
+_model = LocalModel(MODEL)
+_lock = threading.Lock()
+# A fine-tuned model was trained with the one-line prompt; any other model gets the full prompt.
+STYLE = "short" if Path(MODEL).resolve() == FUSED.resolve() else "long"
+print(f"serving {Path(MODEL).relative_to(ROOT) if MODEL.startswith(str(ROOT)) else MODEL} "
+      f"(prompt: {'one line' if STYLE == 'short' else 'full instructions'})", flush=True)
+
+
+class TriageRequest(BaseModel):
+    ticket: str = Field(min_length=1, max_length=4000)
+    rag: bool = True
+
+
+@app.get("/")
+def page() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "model": MODEL}
+
+
+@app.post("/triage")
+def triage(req: TriageRequest) -> dict:
+    t0 = time.perf_counter()
+    ctx = rag.retrieve([req.ticket])[0] if req.rag else None
+    msgs = messages(req.ticket, style=STYLE, context=ctx)
+    with _lock:
+        g = _model.generate(msgs, max_tokens=256)
+    obj = parse_json(g.text)
+    errs = validate(obj)
+    if obj is None and not g.text:
+        raise HTTPException(500, "empty generation")
+    refs = obj.get("policy_refs", []) if obj else []
+    pol = policies()
+    return {
+        "envelope": obj, "valid": not errs, "errors": errs, "raw": g.text,
+        "policy_titles": {r: pol[r].title for r in refs if isinstance(r, str) and r in pol},
+        "context": [p.policy_id for p in ctx] if ctx else [],
+        "excerpts": [p.text[:170] + ("…" if len(p.text) > 170 else "") for p in ctx] if ctx else [],
+        "latency_ms": round((time.perf_counter() - t0) * 1000), "prompt_tokens": g.prompt_tokens,
+        "output_tokens": g.output_tokens, "model": _model.name.replace(str(ROOT) + "/", ""),
+        "system_prompt": SHORT if STYLE == "short" else "(full instructions)",
+    }

@@ -1,0 +1,60 @@
+"""Two fictional Acme tools as NeMo Agent Toolkit functions.
+
+The data mirrors the acme-rag corpus (HR Handbook 2026, page 14; Payments Platform Runbook).
+Acme Corp and all of its data are fictional.
+"""
+from pydantic import Field
+
+from nat.plugin_api import Builder, FunctionBaseConfig, FunctionInfo, register_function
+
+LEAVE = {  # HR Handbook 2026, chapter 13, page 14
+    "united kingdom": ("12 weeks", "8 weeks before start"),
+    "germany": ("16 weeks", "7 weeks before start"),
+    "france": ("14 weeks", "8 weeks before start"),
+}
+
+ERRORS = {  # Payments Platform Runbook, error codes
+    "E-4010": ("Invalid card number", "Reject. Do not retry."),
+    "E-4011": ("Card expired", "Reject. Ask the customer for a new card."),
+    "E-4012": ("Issuer timeout: the card issuer did not answer within 8 seconds",
+               "Retry once after 30 seconds with the same idempotency key. "
+               "If E-4012 exceeds 5% of authorisations for 5 minutes, page the payments on-call engineer."),
+    "E-4013": ("Duplicate idempotency key", "Return the original result. Do not charge again."),
+    "E-5001": ("Acquirer unavailable", "Fail over to the backup acquirer."),
+}
+
+
+class LeavePolicyConfig(FunctionBaseConfig, name="acme_leave_policy"):
+    source: str = Field("HR Handbook 2026, page 14", description="Citation added to every answer")
+
+
+class ErrorCodeConfig(FunctionBaseConfig, name="acme_error_code"):
+    source: str = Field("Payments Platform Runbook", description="Citation added to every answer")
+
+
+@register_function(config_type=LeavePolicyConfig)
+async def acme_leave_policy(config: LeavePolicyConfig, builder: Builder):
+
+    async def _lookup(country: str) -> str:
+        """Look up Acme's fully paid parental leave for one country (for example: Germany)."""
+        row = LEAVE.get(country.strip().lower())
+        if row is None:
+            return f"No parental-leave entry for '{country}'. Known: United Kingdom, Germany, France."
+        weeks, notice = row
+        return f"{country.strip().title()}: {weeks} fully paid parental leave; notice {notice}. Source: {config.source}."
+
+    yield FunctionInfo.from_fn(_lookup, description=_lookup.__doc__)
+
+
+@register_function(config_type=ErrorCodeConfig)
+async def acme_error_code(config: ErrorCodeConfig, builder: Builder):
+
+    async def _lookup(code: str) -> str:
+        """Look up a payments gateway error code (for example: E-4012): meaning and action."""
+        key = code.strip().upper()
+        if key not in ERRORS:
+            return f"Unknown error code '{code}'."
+        meaning, action = ERRORS[key]
+        return f"{key}: {meaning}. Action: {action} Source: {config.source}."
+
+    yield FunctionInfo.from_fn(_lookup, description=_lookup.__doc__)

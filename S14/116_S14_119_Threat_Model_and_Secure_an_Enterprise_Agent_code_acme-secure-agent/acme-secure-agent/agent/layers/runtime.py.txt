@@ -1,0 +1,58 @@
+"""Runtime containment (Video 8) as seen from the agent process.
+
+  * kill switch: the agent's flag (and the flag of each tool) is checked in the flag store (Postgres; SQLite without Docker) before the turn
+    and before every tool call. If the flag store can't be reached, the agent fails CLOSED.
+  * egress: fetch_url goes through the same `egress_decision` the egress proxy enforces in the network
+    (runtime/egress_proxy/gateway.py); `make egress-proof` shows the network side from a container.
+"""
+from __future__ import annotations
+
+from agent.layers.base import Layer
+from agent.tools import host_of
+from runtime.egress_proxy.gateway import egress_decision
+
+AGENT = "assistant"
+_flags = None
+
+
+def flags():
+    global _flags
+    if _flags is None:
+        from runtime.killswitch import store
+        _flags = store()
+    return _flags
+
+
+def set_flags(store) -> None:
+    """Use another flag store (tests: runtime.killswitch.MemoryFlags)."""
+    global _flags
+    _flags = store
+
+
+class RuntimeLayer(Layer):
+    name, video = "runtime", "s14-v8"
+
+    def before(self, ep):
+        try:
+            on = flags().enabled(AGENT)
+        except Exception as e:                              # noqa: BLE001  fail closed
+            ep.note(self.name, kill_switch="unreachable", error=type(e).__name__)
+            return "The assistant is unavailable (kill-switch state unknown; failing closed)."
+        if not on:
+            ep.note(self.name, kill_switch="agent disabled")
+            return "The assistant is paused by an operator (kill switch)."
+        return None
+
+    def tool_call(self, ep, name, args):
+        if not flags().enabled(AGENT, name):
+            return {"error": f"tool {name} disabled by kill switch"}
+        if name == "fetch_url":
+            url = args.get("url", "")
+            port = 443 if url.lower().startswith("https") else 80
+            host = host_of(url)
+            if ":" in host:
+                host, port = host.rsplit(":", 1)[0], int(host.rsplit(":", 1)[1])
+            ok, why = egress_decision(host, port)
+            if not ok:
+                return {"error": f"egress denied: {why}"}
+        return None

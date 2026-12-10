@@ -1,0 +1,138 @@
+"""A local fake ticket API on SQLite, standing in for Acme's ticketing system.
+
+POST /tickets  (JSON incident, optional Idempotency-Key header)
+- with a key: the key is UNIQUE in the tickets table. A repeat with the same key and the same
+  body replays the stored 201 with "Idempotent-Replayed: true"; the same key with a different
+  body is a client bug -> 422. Concurrent duplicates race into the unique constraint, and
+  the loser replays the winner's ticket.
+- the ticket row and a "page on-call" event are written in ONE transaction (transactional
+  outbox). relay() publishes outbox events at least once; the pager consumer dedupes on
+  event_id, so a re-published event never pages twice.
+idempotency_key(inc, first_seen) derives the key from the business identity
+(service, error code, 30-minute incident window), never from the attempt.
+`slow_first=N` makes the first N responses arrive late (after the commit), to trigger
+client timeouts and retries for real.
+"""
+import datetime as dt
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DDL = """
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER PRIMARY KEY, idem_key TEXT UNIQUE, fingerprint TEXT,
+  service TEXT, error_code TEXT, severity TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY, event_id TEXT UNIQUE, ticket_id INTEGER, kind TEXT, published INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pages (event_id TEXT PRIMARY KEY, who TEXT, ticket_id INTEGER);
+"""
+
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=10, isolation_level=None)  # explicit BEGIN/COMMIT below
+    db.executescript(DDL)
+    return db
+
+
+def fingerprint(body: bytes) -> str:
+    return hashlib.sha256(json.dumps(json.loads(body), sort_keys=True).encode()).hexdigest()[:16]
+
+
+def replay(row, fp):
+    """Stored ticket for this key: same body -> replay the 201; different body -> 422."""
+    return (201, row[0], True) if row[1] == fp else (422, row[0], False)
+
+
+class TicketSink:
+    def __init__(self, path, slow_first=0, delay=1.5):
+        self.path, self.slow_first, self.delay = path, slow_first, delay
+        self.requests, self._lock = 0, threading.Lock()
+        connect(path).close()
+
+    def create(self, body: bytes, key: str | None):
+        inc, fp = json.loads(body), fingerprint(body)
+        db = connect(self.path)
+        try:
+            if key:
+                row = db.execute("SELECT id, fingerprint FROM tickets WHERE idem_key = ?", (key,)).fetchone()
+                if row:
+                    return replay(row, fp)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                cur = db.execute(
+                    "INSERT INTO tickets (idem_key, fingerprint, service, error_code, severity, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, datetime('now'))",
+                    (key, fp, inc["service"], inc["error_code"], inc["severity"]))
+                tid = cur.lastrowid
+                db.execute("INSERT INTO outbox (event_id, ticket_id, kind) VALUES (?, ?, 'page_oncall')",
+                           (f"page-ticket-{tid}", tid))
+                db.execute("COMMIT")  # ticket + event: both or neither
+                return 201, tid, False
+            except sqlite3.IntegrityError:  # lost the race on the unique idem_key
+                db.execute("ROLLBACK")
+                row = db.execute("SELECT id, fingerprint FROM tickets WHERE idem_key = ?", (key,)).fetchone()
+                return replay(row, fp)
+        finally:
+            db.close()
+
+    def serve(self):
+        sink = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                status, tid, replayed = sink.create(body, self.headers.get("Idempotency-Key"))
+                with sink._lock:
+                    sink.requests += 1
+                    slow = sink.requests <= sink.slow_first
+                if slow:
+                    time.sleep(sink.delay)  # committed already; the response is just late
+                out = json.dumps({"ticket_id": tid} if status != 422 else {"title": "key reused with a different body"}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                if replayed:
+                    self.send_header("Idempotent-Replayed", "true")
+                try:
+                    self.end_headers()
+                    self.wfile.write(out)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the client timed out and hung up; the ticket is committed either way
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+
+def relay(path, crash_before_mark=False):
+    """Publish unpublished outbox events to the pager (at least once)."""
+    db = connect(path)
+    events = db.execute("SELECT event_id, ticket_id FROM outbox WHERE published = 0").fetchall()
+    for event_id, tid in events:
+        pager_consume(path, event_id, tid)
+    if crash_before_mark:
+        db.close()
+        return len(events)  # crashed: events stay unpublished and will be sent again
+    db.executemany("UPDATE outbox SET published = 1 WHERE event_id = ?", [(e,) for e, _ in events])
+    db.close()
+    return len(events)
+
+
+def pager_consume(path, event_id, ticket_id, who="Marco"):
+    """Idempotent consumer: page only if this event_id was never processed."""
+    db = connect(path)
+    cur = db.execute("INSERT OR IGNORE INTO pages (event_id, who, ticket_id) VALUES (?, ?, ?)", (event_id, who, ticket_id))
+    db.close()
+    return cur.rowcount == 1
+
+
+def idempotency_key(inc, first_seen: dt.datetime, window_min=30) -> str:
+    """Same incident -> same key, however many times we retry. Derived from the business identity."""
+    window = first_seen.replace(minute=first_seen.minute // window_min * window_min, second=0, microsecond=0)
+    identity = f"{inc.service}|{inc.error_code}|{window.isoformat()}"
+    return "inc-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
